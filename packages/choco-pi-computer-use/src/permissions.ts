@@ -85,7 +85,7 @@ export async function ensurePermissions(
     const choice = await ctx.ui.select(
       bridge.copy.prompt(status, helperPath, bridge.permissionHint),
       options,
-      { signal },
+      { signal, blockedKind: "permission" },
     );
     throwIfAborted(signal);
     if (!choice || choice === "Cancel") throw new Error(bridge.copy.incompleteError(helperPath));

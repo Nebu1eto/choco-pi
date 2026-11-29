@@ -91,10 +91,14 @@ export const IMPORTABLE_SETTINGS = {
     maxDelayMs: opt(num()),
   }),
   hideThinkingBlock: bool(),
-  showCacheMissNotices: bool(),
+  notices: obj({
+    cacheMisses: opt(bool()),
+    cacheWarming: opt(bool()),
+    compactionCosts: opt(bool()),
+    reasoningDrops: opt(bool()),
+  }),
   quietStartup: union([bool(), lit("header")]),
   collapseChangelog: bool(),
-  enableInstallTelemetry: bool(),
   enableSkillCommands: bool(),
   terminal: obj({
     showImages: opt(bool()),
@@ -175,6 +179,7 @@ export const EXCLUDED_SETTINGS = {
   httpProxy: "a URL that can carry credentials",
   queueMode: "a deprecated setting",
   websockets: "a deprecated setting",
+  showCacheMissNotices: "a deprecated setting",
 } satisfies Record<string, string>;
 const excludedReasons = new Map(Object.entries(EXCLUDED_SETTINGS));
 

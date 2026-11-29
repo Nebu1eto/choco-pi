@@ -48,7 +48,6 @@ const SeedFileSchema = obj({
     fuzzyFileMentions: seedEntry(bool()),
     cacheWarming: seedEntry(oneOf(["off", "streaming", "idle"])),
     quietStartup: seedEntry(union([bool(), lit("header")])),
-    enableInstallTelemetry: seedEntry(bool()),
     terminal: seedEntry(
       obj({
         showImages: opt(bool()),

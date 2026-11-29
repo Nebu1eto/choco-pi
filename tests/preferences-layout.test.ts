@@ -75,9 +75,8 @@ function realPiSelector(): RuntimeValue {
       cacheWarmingMode: "off",
       hideThinkingBlock: false,
       mermaidRenderingMode: "final",
-      showCacheMissNotices: false,
+      notices: {},
       collapseChangelog: false,
-      enableInstallTelemetry: false,
       doubleEscapeAction: "tree",
       treeFilterMode: "default",
       showHardwareCursor: false,
@@ -277,7 +276,7 @@ test("the Session tab groups context limits and every compaction row", () => {
   const session = PREFERENCES_LAYOUT.find((tab) => tab.id === "session");
   assert.ok(session, "the layout has a Session tab");
   const group = (label: string) => session.groups.find((entry) => entry.label === label)?.rows;
-  assert.deepEqual(group("Context"), ["contextSoftCap", "cache-miss-notices"]);
+  assert.deepEqual(group("Context"), ["contextSoftCap", "notices"]);
   assert.deepEqual(group("Compaction"), [
     "autocompact",
     "autoCompactionPoint",

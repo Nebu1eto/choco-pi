@@ -21,10 +21,6 @@
       "since": 1,
       "value": "header"
     },
-    "enableInstallTelemetry": {
-      "since": 1,
-      "value": false
-    },
     "terminal": {
       "since": 1,
       "value": {

@@ -359,7 +359,7 @@ export function withSectionFooter(
 ): string[] {
   const copy = [...lines];
   for (let index = copy.length - 1; index >= 0; index -= 1) {
-    if (copy[index]?.includes("Enter/Space")) {
+    if (copy[index]?.includes(" to change · ")) {
       copy[index] = safeThemeFg(
         theme,
         "muted",

@@ -147,7 +147,7 @@ test("agent settings default under CHOCO_PI_HOME in standalone mode and ~/.pi in
 });
 
 test("active host readiness accepts only stable releases in the supported patch line", async () => {
-  const supported = new Set(["1.6.0", "1.6.1", "1.6.10"]);
+  const supported = new Set(["1.7.0", "1.7.1", "1.7.10"]);
   for (const version of [
     "1.0.4",
     "1.4.0",
@@ -158,11 +158,14 @@ test("active host readiness accepts only stable releases in the supported patch 
     "1.6.1",
     "1.6.10",
     "1.7.0",
+    "1.7.1",
+    "1.7.10",
+    "1.8.0",
     "2.0.0",
-    "1.6.1-rc.1",
-    "1.6.0+local",
-    "1.06.0",
-    "1.6.01",
+    "1.7.1-rc.1",
+    "1.7.0+local",
+    "1.07.0",
+    "1.7.01",
     "garbage",
   ]) {
     const { options } = fixture({

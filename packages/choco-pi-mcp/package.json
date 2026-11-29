@@ -26,19 +26,19 @@
     "@choco-pi/shared": "workspace:*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "~1.6.0",
-    "@earendil-works/pi-coding-agent": "~1.6.0",
-    "@earendil-works/pi-schema": "~1.6.0",
-    "@earendil-works/pi-tui": "~1.6.0",
+    "@earendil-works/pi-ai": "~1.7.0",
+    "@earendil-works/pi-coding-agent": "~1.7.0",
+    "@earendil-works/pi-schema": "~1.7.0",
+    "@earendil-works/pi-tui": "~1.7.0",
     "@types/node": "20.19.43",
     "tsx": "4.21.0",
     "typescript": "5.9.3"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "~1.6.0",
-    "@earendil-works/pi-coding-agent": "~1.6.0",
-    "@earendil-works/pi-schema": "~1.6.0",
-    "@earendil-works/pi-tui": "~1.6.0",
+    "@earendil-works/pi-ai": "~1.7.0",
+    "@earendil-works/pi-coding-agent": "~1.7.0",
+    "@earendil-works/pi-schema": "~1.7.0",
+    "@earendil-works/pi-tui": "~1.7.0",
     "typebox": "^1.3.29"
   },
   "peerDependenciesMeta": {

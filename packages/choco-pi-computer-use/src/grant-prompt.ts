@@ -160,7 +160,7 @@ async function askOnce(
   const choice = await ui.select(
     title,
     [GRANT_OPTION_SESSION, GRANT_OPTION_ALWAYS, GRANT_OPTION_DENY],
-    signal ? { signal } : undefined,
+    signal ? { signal, blockedKind: "permission" } : { blockedKind: "permission" },
   );
   if (signal?.aborted) return skipped("aborted");
   if (sessionGrantGeneration() !== generation) return skipped("stale_session");

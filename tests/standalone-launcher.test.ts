@@ -394,7 +394,7 @@ async function fakeBun(directory: string, version: string): Promise<string> {
       "#!/bin/sh",
       `if [ "$1" = --no-env-file ] && [ "$2" = -e ]; then printf '%s\\n%s' '${version}' "$0"; exit 0; fi`,
       `[ "$1" != --version ] || { echo '${version}'; exit 0; }`,
-      'for a; do [ "$a" != --version ] || { echo 1.6.0; exit 0; }; done',
+      'for a; do [ "$a" != --version ] || { echo 1.7.0; exit 0; }; done',
       'printf \'%s\\n\' BUN "NODE=$CHOCO_PI_NODE" "$@"',
       "",
     ].join("\n"),

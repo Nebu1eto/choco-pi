@@ -79,7 +79,7 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
     id: SESSION_SECTION_ID,
     label: "Session",
     groups: [
-      { label: "Context", rows: ["contextSoftCap", "cache-miss-notices"] },
+      { label: "Context", rows: ["contextSoftCap", "notices"] },
       {
         label: "Compaction",
         rows: [
@@ -231,7 +231,6 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
 export const PREFERENCES_HIDDEN_ROWS: readonly string[] = [
   "tui-mode",
   "fullscreen-exit-output",
-  "install-telemetry",
   "collapse-changelog",
   "transport",
   "http-idle-timeout",

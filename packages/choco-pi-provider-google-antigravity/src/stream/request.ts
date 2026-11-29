@@ -136,7 +136,7 @@ export function buildAntigravityRequest(input: BuildRequestInput): BuiltRequest 
   const resolution = resolveRuntimeModel(model.id, requestedThinkingLevel(model, options));
   const identity = conversationIdentity(options?.sessionId);
   const gemini = resolution.family === "gemini";
-  const strict = gemini && supportsGoogleStrictToolSampling(model.id);
+  const strict = gemini && supportsGoogleStrictToolSampling(model);
 
   let contents = convertMessages(model, context);
   const systemPrompt = sanitizeSurrogates(getCurrentSystemPrompt(context.messages));
