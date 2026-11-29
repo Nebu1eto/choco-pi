@@ -22,7 +22,7 @@ const loadToolProvider = memoizedImport(() => import("../../adapter/codex-tool-p
 const loadWebRunBackend = memoizedImport(() => import("./backend.ts"));
 
 export const WEB_SEARCH_UNSUPPORTED_MESSAGE =
-  "web_run/imagegen requires an OpenAI Responses provider or /login openai (Sign in with ChatGPT)";
+  "web_run requires an OpenAI Responses provider or /login openai (Sign in with ChatGPT)";
 
 const SEND_NATIVE_WEB_SEARCH_HISTORY = false;
 

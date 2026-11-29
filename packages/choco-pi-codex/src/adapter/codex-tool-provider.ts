@@ -19,7 +19,7 @@ import {
 } from "./prompt/codex-model.ts";
 
 export const CODEX_TOOL_PROVIDER_UNSUPPORTED_MESSAGE =
-  "web_run/imagegen requires an OpenAI Responses provider or /login openai (Sign in with ChatGPT)";
+  "web_run requires an OpenAI Responses provider or /login openai (Sign in with ChatGPT)";
 
 export const CODEX_TOOL_PROVIDER_LOGIN_HINT =
   "run /login openai (Sign in with ChatGPT) or configure an openai API key; legacy fallback: /login openai-codex";
@@ -83,10 +83,8 @@ const PREFERRED_TOOL_MODEL_IDS = [
 export function resolveCodexApiProviderBaseUrl(modelBaseUrl: string | undefined): string {
   const base = modelBaseUrl?.trim() || DEFAULT_CODEX_BASE_URL;
   const normalized = base.replace(/\/+$/, "");
-  try {
-    const url = new URL(normalized);
-    if (url.pathname === "" || url.pathname === "/") return `${normalized}/api/codex`;
-  } catch {}
+  const url = URL.parse(normalized);
+  if (url && (url.pathname === "" || url.pathname === "/")) return `${normalized}/api/codex`;
   if (normalized.endsWith("/codex/responses")) return normalized.slice(0, -"/responses".length);
   if (normalized.endsWith("/codex")) return normalized;
   if (normalized.endsWith("/backend-api") || normalized.endsWith("/api"))

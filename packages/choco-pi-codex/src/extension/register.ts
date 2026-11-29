@@ -4,6 +4,7 @@ import type { CodeModeRegistration } from "@choco-pi/code-mode/tools/code-mode/t
 import { registerNativeFeatures } from "./native-features.ts";
 import { registerCodeModeProxyProvider } from "../providers/code-mode-proxy-provider.ts";
 import { registerOpenAICodexCustomProvider } from "../providers/openai-codex-provider-registration.ts";
+import { registerOpenAIPlatformImages } from "../images/openai-image-models.ts";
 import { registerApplyPatchDisplayBroker } from "@choco-pi/code-mode/tools/apply-patch/display-broker";
 import { registerCodexCommand } from "../ui/settings/command.ts";
 import { registerCodexCodeMode } from "@choco-pi/code-mode/adapter/code-mode";
@@ -79,6 +80,7 @@ export async function registerCodexConversion(pi: ExtensionAPI): Promise<void> {
   pi.on("session_start", (_event, ctx) => {
     const registry = ctx.modelRegistry;
     findModel = (provider, id) => registry.find(provider, id);
+    registerOpenAIPlatformImages((name, config) => pi.registerProvider(name, config), registry);
     unpublishBudget ??= publishNativeCompactionBudgetHook(budgetHook);
     if (configReaderPublished)
       unpublishConfigReader ??= publishCodexCompactionConfigReaderIfVacant();

@@ -115,16 +115,7 @@ const FIRST_PARTY_TOOL_INVENTORY = new Map<string, readonly string[]>([
   ["advisor", ["advisor"]],
   [
     "codex",
-    [
-      "exec",
-      "wait",
-      "apply_patch",
-      "exec_command",
-      "write_stdin",
-      "view_image",
-      "web_run",
-      "imagegen",
-    ],
+    ["exec", "wait", "apply_patch", "exec_command", "write_stdin", "view_image", "web_run"],
   ],
   ["goal", ["get_goal", "create_goal", "update_goal"]],
   [

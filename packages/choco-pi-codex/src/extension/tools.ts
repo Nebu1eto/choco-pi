@@ -10,7 +10,6 @@ import {
 } from "@choco-pi/code-mode/tools/apply-patch/tool";
 import { registerExecCommandTool } from "@choco-pi/code-mode/tools/exec/command-tool";
 import { registerWriteStdinTool } from "@choco-pi/code-mode/tools/exec/write-stdin-tool";
-import { registerImageGenerationTool } from "../tools/imagegen/tool.ts";
 import { registerViewImageTool } from "@choco-pi/code-mode/tools/view-image/tool";
 import { registerWebSearchTool } from "../tools/web-run/tool.ts";
 import { openAIImageDescribeFallback } from "../providers/openai-codex/view-image-fallback.ts";
@@ -82,17 +81,6 @@ export function registerCodexTools(
       registerWebSearchTool(pi, WEB_SEARCH_TOOL_NAME, {
         customRustBinariesDir: config.tools.customRustBinariesDir,
         model: () => runtime.state.config.openai.webSearchModel,
-        allowConfiguredProvider,
-        allowCodexProviderFallback,
-        ...renderOptions(config),
-      });
-    }
-    if (
-      (!config.voiceFeaturesOnly && config.tools.imageGeneration) ||
-      config.tools.imageGenerationOnly
-    ) {
-      registerImageGenerationTool(pi, {
-        customRustBinariesDir: config.tools.customRustBinariesDir,
         allowConfiguredProvider,
         allowCodexProviderFallback,
         ...renderOptions(config),

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -34,10 +34,6 @@ import {
 } from "../src/adapter/codex-tool-provider.ts";
 import { OPENAI_PLATFORM_BASE_URL } from "../src/adapter/openai-sign-in.ts";
 import { createCodexWebRunSearchAdapter } from "../src/extension/search-adapter.ts";
-import {
-  createImageGenerationTool,
-  OPENAI_SIGN_IN_IMAGEGEN_UNVERIFIED_NOTE,
-} from "../src/tools/imagegen/tool.ts";
 import { describeImageContentForTextModel } from "../src/providers/openai-codex/view-image-fallback.ts";
 import {
   CodexWebRunTransportError,
@@ -412,48 +408,6 @@ test("native search adapter degrades to unavailable with the reason for openai",
       error instanceof Error && error.message === OPENAI_PLATFORM_WEB_RUN_UNSUPPORTED_REASON,
   );
   assert.deepEqual(host.registry.authProviders, []);
-});
-
-const MOCK_IMAGEGEN = `#!/bin/sh
-printf 'base=%s account=[%s]' "$PI_CODEX_BASE_URL" "$PI_CODEX_ACCOUNT_ID" >&2
-exit 3
-`;
-
-test("imagegen uses the openai credential and labels sign-in as unverified", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "choco-pi-imagegen-bin-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(root, { recursive: true });
-  const binary = join(root, process.platform === "win32" ? "imagegen.exe" : "imagegen");
-  await writeFile(binary, MOCK_IMAGEGEN, "utf8");
-  await chmod(binary, 0o700);
-  const tool = createImageGenerationTool({ customRustBinariesDir: root });
-
-  const signIn = await createHost(t, openAIModel(), {
-    available: [openAIModel(), legacyModel()],
-    openAIOAuth: true,
-  });
-  await assert.rejects(
-    tool.execute("call", { prompt: "a cat" }, undefined, undefined, signIn.context),
-    (error) =>
-      error instanceof Error &&
-      error.message.includes(`base=${OPENAI_PLATFORM_BASE_URL} account=[]`) &&
-      error.message.includes(OPENAI_SIGN_IN_IMAGEGEN_UNVERIFIED_NOTE),
-  );
-  assert.deepEqual(signIn.registry.authProviders, ["openai"]);
-
-  const apiKey = await createHost(t, foreignModel(), { available: [openAIModel()] });
-  const fallbackTool = createImageGenerationTool({
-    customRustBinariesDir: root,
-    allowCodexProviderFallback: true,
-  });
-  await assert.rejects(
-    fallbackTool.execute("call", { prompt: "a cat" }, undefined, undefined, apiKey.context),
-    (error) =>
-      error instanceof Error &&
-      error.message.includes(`base=${OPENAI_PLATFORM_BASE_URL}`) &&
-      !error.message.includes(OPENAI_SIGN_IN_IMAGEGEN_UNVERIFIED_NOTE),
-  );
-  assert.deepEqual(apiKey.registry.authProviders, ["openai"]);
 });
 
 test("view_image description calls api.openai.com Responses with an openai model", async (t) => {

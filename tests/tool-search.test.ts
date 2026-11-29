@@ -205,7 +205,6 @@ test("the native tier contains only core calls and rich-artifact tools", () => {
       "tool_search",
       "agent_browser",
       "view_image",
-      "image_gen__imagegen",
     ],
   );
 });

@@ -1,4 +1,5 @@
 import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
+import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import type { CodeModeToolPreflightRunner } from "./nested-tool-preflight.ts";
@@ -149,4 +150,5 @@ export type RuntimeResponse = (
   traces?: RuntimeToolTrace[] | undefined;
   droppedTraceCount?: number | undefined;
   notebookMemory?: NotebookMemoryUsage | undefined;
+  usage?: Usage | undefined;
 };

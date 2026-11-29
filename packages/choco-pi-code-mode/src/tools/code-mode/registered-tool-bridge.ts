@@ -36,7 +36,6 @@ export const BRIDGE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   "view_image",
   "web__run",
   "web_run",
-  "image_gen__imagegen",
   "Agent",
   "get_subagent_result",
   "steer_subagent",

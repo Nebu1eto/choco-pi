@@ -10,12 +10,10 @@
   "tools": {
     "customRustBinariesDir": "",
     "webRun": true,
-    "imageGeneration": true,
     "viewImageFallback": true,
     "applyPatchOnly": true,
     "viewImageOnly": true,
-    "webRunOnly": true,
-    "imageGenerationOnly": true
+    "webRunOnly": true
   },
   "ui": {
     "statusLine": false,

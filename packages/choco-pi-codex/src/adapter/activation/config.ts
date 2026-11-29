@@ -39,12 +39,10 @@ export interface CodexConversionConfig {
   tools: {
     customRustBinariesDir: string;
     webRun: boolean;
-    imageGeneration: boolean;
     viewImageFallback: boolean;
     applyPatchOnly: boolean;
     viewImageOnly: boolean;
     webRunOnly: boolean;
-    imageGenerationOnly: boolean;
   };
   ui: {
     statusLine: boolean;
@@ -79,12 +77,10 @@ export const DEFAULT_CODEX_CONVERSION_CONFIG: CodexConversionConfig = {
   tools: {
     customRustBinariesDir: "",
     webRun: true,
-    imageGeneration: true,
     viewImageFallback: false,
     applyPatchOnly: false,
     viewImageOnly: false,
     webRunOnly: false,
-    imageGenerationOnly: false,
   },
   ui: {
     statusLine: true,
@@ -212,10 +208,6 @@ export function normalizeCodexConversionConfig(value: BoundaryValue): CodexConve
     tools: {
       customRustBinariesDir: normalizeCustomRustBinariesDir(tools["customRustBinariesDir"]),
       webRun: bool(tools["webRun"], DEFAULT_CODEX_CONVERSION_CONFIG.tools["webRun"]),
-      imageGeneration: bool(
-        tools["imageGeneration"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.tools["imageGeneration"],
-      ),
       viewImageFallback: bool(
         tools["viewImageFallback"],
         DEFAULT_CODEX_CONVERSION_CONFIG.tools["viewImageFallback"],
@@ -229,10 +221,6 @@ export function normalizeCodexConversionConfig(value: BoundaryValue): CodexConve
         DEFAULT_CODEX_CONVERSION_CONFIG.tools["viewImageOnly"],
       ),
       webRunOnly: bool(tools["webRunOnly"], DEFAULT_CODEX_CONVERSION_CONFIG.tools["webRunOnly"]),
-      imageGenerationOnly: bool(
-        tools["imageGenerationOnly"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.tools["imageGenerationOnly"],
-      ),
     },
     ui: {
       statusLine: bool(ui["statusLine"], DEFAULT_CODEX_CONVERSION_CONFIG.ui["statusLine"]),

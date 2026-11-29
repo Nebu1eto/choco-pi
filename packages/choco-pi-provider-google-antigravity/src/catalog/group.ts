@@ -9,6 +9,8 @@ export const CATALOG_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max
 export type CatalogLevel = (typeof CATALOG_LEVELS)[number];
 export const ANTIGRAVITY_FAMILIES = ["gemini", "claude", "gpt-oss"] as const;
 export type AntigravityFamily = (typeof ANTIGRAVITY_FAMILIES)[number];
+export const ANTIGRAVITY_IMAGES_API = "google-antigravity-images";
+type ProviderImageModelConfig = Extract<ProviderModelConfig, { type: "image" }>;
 
 const CatalogVariantSchema = obj({
   level: opt(oneOf(CATALOG_LEVELS)),
@@ -30,8 +32,14 @@ const CatalogModelSchema = obj({
   variants: arr(CatalogVariantSchema, { minItems: 1 }),
 });
 
+const CatalogImageModelSchema = obj({
+  id: str({ minLength: 1 }),
+  name: str({ minLength: 1 }),
+});
+
 export const AntigravityCatalogSchema = obj({
   models: arr(CatalogModelSchema),
+  imageModels: opt(arr(CatalogImageModelSchema)),
   webSearchModelIds: arr(str()),
   defaultModelId: opt(str()),
 });
@@ -39,12 +47,14 @@ export const isAntigravityCatalog = compile(AntigravityCatalogSchema).check;
 
 export type CatalogVariant = Static<typeof CatalogVariantSchema>;
 export type CatalogModel = Static<typeof CatalogModelSchema>;
+export type CatalogImageModel = Static<typeof CatalogImageModelSchema>;
 export type AntigravityCatalog = Static<typeof AntigravityCatalogSchema>;
 
 const isCatalogLevel = compile(oneOf(CATALOG_LEVELS)).check;
 const LEVEL_SUFFIX = /^(.+)-(minimal|low|medium|high|xhigh|max)$/u;
 const DISPLAY_LEVEL = /\s*\((?:minimal|low|medium|high|xhigh|extra high|max)\)\s*$/iu;
 const RUNTIME_ID = /^[a-z0-9][a-z0-9._-]*$/u;
+const IMAGE_MODEL_ID = /-image(?:-|$)/u;
 const DEFAULT_CONTEXT_WINDOW = 131_072;
 const DEFAULT_MAX_OUTPUT = 8192;
 const XHIGH_WIRE_LEVEL = 100;
@@ -60,6 +70,9 @@ export function withoutHiddenModels(catalog: AntigravityCatalog): AntigravityCat
     return variants.length > 0 ? [{ ...model, variants }] : [];
   });
   const visible: AntigravityCatalog = { models, webSearchModelIds: catalog.webSearchModelIds };
+  if (catalog.imageModels !== undefined) {
+    visible.imageModels = catalog.imageModels.filter((model) => !isHiddenModelId(model.id));
+  }
   if (catalog.defaultModelId !== undefined && !isHiddenModelId(catalog.defaultModelId)) {
     visible.defaultModelId = catalog.defaultModelId;
   }
@@ -185,6 +198,28 @@ function variantOf(
   return variant;
 }
 
+function isUsable(details: AntigravityModelDetails | undefined): boolean {
+  if (!details) return true;
+  return (
+    !details.isInternal && !details.disabled && details.apiProvider !== "API_PROVIDER_INTERNAL"
+  );
+}
+
+function imageModelsOf(response: FetchAvailableModelsResponse): CatalogImageModel[] {
+  const ids =
+    response.imageGenerationModelIds ??
+    Object.keys(response.models).filter((id) => IMAGE_MODEL_ID.test(id));
+  const models: CatalogImageModel[] = [];
+  for (const id of new Set(ids)) {
+    const details = response.models[id];
+    if (!RUNTIME_ID.test(id) || isHiddenModelId(id) || !isUsable(details)) continue;
+    if (details === undefined && response.imageGenerationModelIds === undefined) continue;
+    const fallback = FALLBACK_IMAGE_MODELS.find((model) => model.id === id);
+    models.push({ id, name: details?.displayName?.trim() || fallback?.name || id });
+  }
+  return models;
+}
+
 export function buildAntigravityCatalog(
   response: FetchAvailableModelsResponse,
 ): AntigravityCatalog {
@@ -236,6 +271,7 @@ export function buildAntigravityCatalog(
   }
   const catalog: AntigravityCatalog = {
     models,
+    imageModels: imageModelsOf(response),
     webSearchModelIds: [...(response.webSearchModelIds ?? [])],
   };
   if (response.defaultAgentModelId) catalog.defaultModelId = response.defaultAgentModelId;
@@ -264,8 +300,20 @@ function thinkingLevelMap(model: CatalogModel): PiThinkingLevelMap {
   };
 }
 
+function imageModelConfig(model: CatalogImageModel): ProviderImageModelConfig {
+  return {
+    type: "image",
+    id: model.id,
+    name: model.name,
+    api: ANTIGRAVITY_IMAGES_API,
+    input: ["text", "image"],
+    output: ["text", "image"],
+    cost: costForAntigravityModel(model.id, "gemini"),
+  };
+}
+
 export function catalogToProviderModels(catalog: AntigravityCatalog): ProviderModelConfig[] {
-  return catalog.models.map((model) => {
+  const chat = catalog.models.map((model) => {
     const config: ProviderModelConfig = {
       id: model.id,
       name: model.name,
@@ -279,6 +327,8 @@ export function catalogToProviderModels(catalog: AntigravityCatalog): ProviderMo
     if (model.reasoning) config.thinkingLevelMap = thinkingLevelMap(model);
     return config;
   });
+  const images = (catalog.imageModels ?? FALLBACK_IMAGE_MODELS).map(imageModelConfig);
+  return [...chat, ...images];
 }
 
 function fallbackModel(
@@ -305,6 +355,10 @@ function fallbackModel(
     }),
   };
 }
+
+export const FALLBACK_IMAGE_MODELS: readonly CatalogImageModel[] = [
+  { id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image" },
+];
 
 export const FALLBACK_CATALOG: AntigravityCatalog = {
   models: [

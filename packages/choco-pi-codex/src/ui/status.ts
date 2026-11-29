@@ -89,7 +89,6 @@ export function renderCodexStatus(
         additionalProvider: plan.configuredProvider,
         fast: fastActive,
         webSearch: plan.toolNames.includes("web_run"),
-        imageGeneration: plan.toolNames.includes("imagegen"),
         compaction: plan.nativeCompaction,
         weeklyUsageLeft: state.weeklyUsageLeft,
         ...conditionalProperties(Boolean(isResponsesContext(ctx)), {

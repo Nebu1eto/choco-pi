@@ -108,7 +108,6 @@ function eligibilityInputs(state: EligibilityState, alias: string | undefined): 
     applyPatchOnly: config.tools.applyPatchOnly,
     viewImageOnly: config.tools.viewImageOnly,
     webRunOnly: config.tools.webRunOnly,
-    imageGenerationOnly: config.tools.imageGenerationOnly,
     alias,
   });
 }

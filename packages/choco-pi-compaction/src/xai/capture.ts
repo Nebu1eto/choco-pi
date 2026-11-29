@@ -3,6 +3,7 @@ import type {
   AssistantMessageEventStream,
   Message,
   Model,
+  Provider,
   SimpleStreamOptions,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -18,6 +19,7 @@ import type { Static } from "@earendil-works/pi-schema";
 import {
   alignKeyedWire,
   freezeJson,
+  type NativeProviderLookup,
   type WireKey,
   wireKey,
   type WireMapping,
@@ -30,6 +32,7 @@ import {
 } from "../background/contract.ts";
 import { isString, nonEmptyStr } from "../guards.ts";
 import { isXaiDetails } from "./details.ts";
+import { overlayNativeProvider } from "../shared/native-overlay.ts";
 import {
   endpointOf,
   laneRuntime,
@@ -521,9 +524,23 @@ export function registerXaiCapture(
   pi: ExtensionAPI,
   provider: string,
   options: XaiCapturingOptions = {},
+  registry?: NativeProviderLookup,
 ): void {
-  pi.registerProvider(provider, {
-    api: "openai-responses",
-    streamSimple: createXaiCapturingStreamSimple(options),
+  const capture = createXaiCapturingStreamSimple(options);
+  const native = registry?.getRegisteredNativeProvider(provider);
+  if (native !== undefined) {
+    pi.registerProvider(capturingNativeProvider(native, capture));
+    return;
+  }
+  pi.registerProvider(provider, { api: "openai-responses", streamSimple: capture });
+}
+
+function capturingNativeProvider(native: Provider, capture: XaiProviderStream): Provider {
+  return overlayNativeProvider(native, {
+    stream: (model, context, options) => native.stream(model, context, options),
+    streamSimple: (model, context, options) =>
+      isResponsesModel(model)
+        ? capture(model, context, options)
+        : native.streamSimple(model, context, options),
   });
 }

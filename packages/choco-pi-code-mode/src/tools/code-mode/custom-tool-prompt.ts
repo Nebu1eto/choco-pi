@@ -20,7 +20,8 @@ Code: fresh restricted JS in every cell with no Deno, console, imports, Node, fi
 Source preflight rejects malformed restricted JavaScript, unsupported restricted globals, and unconditional top-level tools.<name> typos absent from both code mode and direct Pi tools; guarded or real unbridged references run to the runtime guard; command strings and non-zero exec_command exits are not rewritten
 Optional // @exec: {"yield_time_ms":10000,"max_output_tokens":1000}; defaults 30000 ms/10000 tokens; every code-mode wait caps at 300000 ms
 Optional first-line // @description: short intent for the collapsed code call; otherwise the first exec_command description labels it
-Await work; bare values are discarded. Restricted globals: tools, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS; do not declare a local tools variable that shadows the injected namespace. text(value) and notify(value) EMIT output and return nothing — never nest them in an expression, use String()/JSON.stringify() to build one; yield_control() yields
+Await work; bare values are discarded. Restricted globals: tools, models, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS; do not declare a local tools variable that shadows the injected namespace. text(value) and notify(value) EMIT output and return nothing — never nest them in an expression, use String()/JSON.stringify() to build one; yield_control() yields
+Images: const [model] = await models.getAvailableOfType("image"); const result = await models.generateImages(model, {input: [{type: "text", text: prompt}, ...optional {type: "image", data, mimeType} references]}, {aspectRatio?, size?}); it never throws on provider errors, so check result.stopReason and result.errorMessage, then show each image block of result.output with image(block) or generatedImage(block); at most 4 model calls run at once per cell
 ${CODE_MODE_RUNTIME_CONTRACTS}`;
 
 export const WAIT_DESCRIPTION =

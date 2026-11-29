@@ -66,7 +66,10 @@ function emptyMessage(model: Model<Api>): AssistantMessage {
   };
 }
 
-function requestHeaders(token: string, ...sources: (ProviderHeaders | undefined)[]): Headers {
+export function requestHeaders(
+  token: string,
+  ...sources: (ProviderHeaders | undefined)[]
+): Headers {
   const headers = new Headers(antigravityHeaders(token));
   for (const source of sources) {
     for (const [name, value] of Object.entries(source ?? {})) {
@@ -114,7 +117,7 @@ function readChunk(
   });
 }
 
-function retryDelayFor(
+export function retryDelayFor(
   error: AntigravityError,
   attempt: number,
   maxRetries: number,

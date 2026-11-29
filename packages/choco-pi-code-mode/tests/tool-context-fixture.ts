@@ -9,6 +9,7 @@ export interface ToolContextFixtureOptions {
   tools?: ExtensionToolContext["tools"];
   executeTool?: ExtensionToolContext["executeTool"];
   sessionManager?: ExtensionToolContext["sessionManager"];
+  modelRegistry?: ExtensionToolContext["modelRegistry"];
 }
 
 export function createToolContextFixture(
@@ -16,6 +17,7 @@ export function createToolContextFixture(
 ): ExtensionToolContext {
   const callable = options.tools ?? [];
   const sessionManager = options.sessionManager;
+  const modelRegistry = options.modelRegistry;
   return {
     get ui(): ExtensionToolContext["ui"] {
       return unexpectedHostService("ui");
@@ -27,7 +29,7 @@ export function createToolContextFixture(
       return sessionManager ?? unexpectedHostService("sessionManager");
     },
     get modelRegistry(): ExtensionToolContext["modelRegistry"] {
-      return unexpectedHostService("modelRegistry");
+      return modelRegistry ?? unexpectedHostService("modelRegistry");
     },
     model: undefined,
     scopedModels: [],

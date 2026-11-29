@@ -97,15 +97,8 @@ function representativeModels(): RepresentativeModel[] {
       model: requireModel(openAICodexModelsWithDaybreak(), "gpt-5.6-sol"),
       transport: "responses-lite",
       codexTransport: true,
-      nestedTools: [...SHARED_NESTED_TOOLS, "image_gen__imagegen"],
-      promptTools: [
-        "apply_patch",
-        "exec_command",
-        "image_gen__imagegen",
-        "view_image",
-        "web__run",
-        "write_stdin",
-      ],
+      nestedTools: [...SHARED_NESTED_TOOLS],
+      promptTools: ["apply_patch", "exec_command", "view_image", "web__run", "write_stdin"],
     },
     {
       label: "anthropic Claude",
@@ -295,7 +288,6 @@ test("the full Codex extension registers its public tools in prompt-cache order"
     "write_stdin",
     "view_image",
     "web_run",
-    "imagegen",
   ]);
   assert.deepEqual(loaded.commandNames, ["codex"]);
 });
@@ -325,7 +317,6 @@ for (const representative of representativeModels()) {
       "apply_patch",
       "view_image",
       "web_run",
-      "imagegen",
     ]);
     assert.equal(buildCodexSystemPrompt("BASE PROMPT", { mode: plan.prompt }), "BASE PROMPT");
   });
@@ -338,7 +329,6 @@ for (const representative of representativeModels()) {
       "write_stdin",
       "view_image",
       "web_run",
-      "imagegen",
     ]);
     const plan = syncAdapter(host.api, host.context, host.runtime.state);
     assert.equal(plan.kind, "code");

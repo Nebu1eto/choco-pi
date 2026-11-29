@@ -31,7 +31,6 @@ const CODEX_TOOL_ORDER = [
   "write_stdin",
   "view_image",
   "web_run",
-  "imagegen",
 ];
 const SESSION_TOOLS = ["read", "bash", "edit", "write", "web_search", "tool_search"];
 
@@ -150,13 +149,10 @@ test("choco-pi-codex alone still composes Code Mode itself", async () => {
 
 test("reversed load order keeps every tool single: Codex leaves Code Mode to the standalone", async () => {
   const host = await loadTogether([codeModeExtension, codexExtension]);
-  assert.deepEqual(host.toolsByExtension, [
-    ["exec", "wait"],
-    ["web_run", "imagegen"],
-  ]);
+  assert.deepEqual(host.toolsByExtension, [["exec", "wait"], ["web_run"]]);
   const registered = host.registeredTools();
   assert.equal(registered.length, new Set(registered).size);
-  for (const name of ["exec", "wait", "web_run", "imagegen"]) assert.ok(registered.includes(name));
+  for (const name of ["exec", "wait", "web_run"]) assert.ok(registered.includes(name));
 });
 
 test("a host without an event bus has no slot owner", () => {

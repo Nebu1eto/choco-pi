@@ -266,11 +266,14 @@ function bindAnthropicReplay(
 }
 
 function bindXaiReplay(rt: HostRuntime, target: ReplayTarget): void {
-  const { sessionId, sessionManager } = target;
+  const { sessionId, sessionManager, ctx } = target;
   const producing = rt.xaiMode === "server-side";
   const lookup = producing ? undefined : findActiveXaiCheckpoint(sessionManager.getBranch());
   if (!producing && (lookup === undefined || lookup.kind === "none")) return;
-  rt.xaiReplayUnbinds.set(sessionId, rt.xaiReplay.bindSession(sessionId, sessionManager));
+  rt.xaiReplayUnbinds.set(
+    sessionId,
+    rt.xaiReplay.bindSession(sessionId, sessionManager, ctx?.modelRegistry),
+  );
   if (lookup === undefined || lookup.kind === "none") return;
   const entryId = lookup.kind === "active" ? lookup.checkpoint.entryId : lookup.entryId;
   announceReplayKept(rt, target, "xai", entryId);

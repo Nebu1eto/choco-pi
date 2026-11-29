@@ -1,4 +1,5 @@
 import type { BoundaryValue } from "../boundary.ts";
+import type { Usage } from "@earendil-works/pi-ai";
 import { isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
 import { DEFAULT_CODE_MODE_OUTPUT_TOKENS, MAX_CODE_MODE_OUTPUT_TOKENS } from "./host-protocol.ts";
 import type {
@@ -19,6 +20,14 @@ interface CodeModeToolResultDetails {
 }
 
 const MAX_OUTPUT_IMAGE_COUNT = 4;
+
+interface CodeModeToolResult {
+  content: Array<
+    { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+  >;
+  details: CodeModeToolResultDetails;
+  usage?: Usage;
+}
 const MAX_OUTPUT_IMAGE_CHARS = 16 * 1024 * 1024;
 
 export function toCodeModeToolResult(response: RuntimeResponse, maxTokens?: number) {
@@ -76,13 +85,15 @@ export function toCodeModeToolResult(response: RuntimeResponse, maxTokens?: numb
   if (response.droppedTraceCount) details.droppedTraceCount = response.droppedTraceCount;
   if (response.notebookMemory) details.notebookMemory = response.notebookMemory;
   if (scriptError) details.scriptError = scriptError;
-  return {
+  const result: CodeModeToolResult = {
     content: [
       { type: "text" as const, text: status },
       ...truncateTextContent(output, outputTokens * 4),
     ],
     details,
   };
+  if (response.usage) result.usage = response.usage;
+  return result;
 }
 
 export function formatNotebookMemory(memory: NotebookMemoryUsage): string {

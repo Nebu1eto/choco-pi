@@ -16,7 +16,7 @@ interface SourceToken {
 }
 
 const RESTRICTED_CAPABILITIES =
-  "Restricted code mode is fresh JavaScript with tools, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS, text(), notify(), and yield_control(); it has no Deno, console, imports, Node, filesystem/network, or browser globals. Notebook cells instead use persistent Deno TypeScript with console, imports/npm, Deno, and Web APIs.";
+  "Restricted code mode is fresh JavaScript with tools, models, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS, text(), notify(), and yield_control(); it has no Deno, console, imports, Node, filesystem/network, or browser globals. Notebook cells instead use persistent Deno TypeScript with console, imports/npm, Deno, and Web APIs.";
 
 const UNAVAILABLE_GLOBALS = new Map<string, string>([
   [

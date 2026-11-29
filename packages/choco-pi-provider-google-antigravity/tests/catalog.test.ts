@@ -36,6 +36,8 @@ import { fixture } from "./helpers.ts";
 
 afterEach(() => setActiveCatalog(undefined));
 
+const FALLBACK_PROVIDER_IDS = catalogToProviderModels(FALLBACK_CATALOG).map((model) => model.id);
+
 async function capturedModels(): Promise<FetchAvailableModelsResponse> {
   const value: unknown = JSON.parse(await fixture("fetch-available-models.json"));
   assert.ok(fetchAvailableModelsValidator.check(value));
@@ -72,6 +74,9 @@ test("24 agent runtime ids collapse to 8 base models with advertised levels only
     24,
   );
   assert.deepEqual(catalog.webSearchModelIds, ["gemini-3.5-flash-lite"]);
+  assert.deepEqual(catalog.imageModels, [
+    { id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image" },
+  ]);
   const byId = new Map(catalog.models.map((model) => [model.id, model]));
   assert.equal(byId.get("gemini-4-neon")?.name, "Gemini 4 Neon");
   assert.equal(byId.get("gpt-oss-120b")?.name, "GPT-OSS 120B");
@@ -83,7 +88,9 @@ test("24 agent runtime ids collapse to 8 base models with advertised levels only
 });
 
 test("Pi sees only advertised thinking levels and never off", async () => {
-  const models = catalogToProviderModels(buildAntigravityCatalog(await capturedModels()));
+  const all = catalogToProviderModels(buildAntigravityCatalog(await capturedModels()));
+  const models = all.filter((config) => config.type !== "image");
+  assert.equal(models.length, 8);
   const supported = Object.fromEntries(
     models.map((config) => [config.id, getSupportedThinkingLevels(asModel(config))]),
   );
@@ -166,7 +173,7 @@ test("a persisted catalog with Orchestrator entries never resurfaces them", asyn
     const models = await refresh(run);
     assert.deepEqual(
       models.map((model) => model.id),
-      FALLBACK_CATALOG.models.map((model) => model.id),
+      FALLBACK_PROVIDER_IDS,
     );
     assert.deepEqual(
       getActiveCatalog()
@@ -289,7 +296,7 @@ test("refreshModels: offline and credential-less starts use the fallback list", 
   const offline = await refresh(context({ allowNetwork: false, refresh: "r" }, []));
   assert.deepEqual(
     offline.map((model) => model.id),
-    FALLBACK_CATALOG.models.map((model) => model.id),
+    FALLBACK_PROVIDER_IDS,
   );
   await refresh(context({ allowNetwork: true }, []));
   assert.equal(fetched, 0);
@@ -308,7 +315,7 @@ test("refreshModels: fetch, persist, reuse while fresh, refetch when stale or th
   });
   const published: ModelsPublication[] = [];
   const models = await refresh(context({ allowNetwork: true, refresh: "refresh-a" }, published));
-  assert.equal(models.length, 8);
+  assert.equal(models.length, 9);
   assert.deepEqual(tokens, ["fake-access@aicode-consumers"]);
   const persisted = published[0]?.persist;
   assert.ok(persisted);
@@ -318,10 +325,10 @@ test("refreshModels: fetch, persist, reuse while fresh, refetch when stale or th
 
   setActiveCatalog(undefined);
   now += CATALOG_TTL_MS - 1;
-  assert.equal((await refresh(context({ allowNetwork: false, stored }, []))).length, 8);
+  assert.equal((await refresh(context({ allowNetwork: false, stored }, []))).length, 9);
   assert.equal(
     (await refresh(context({ allowNetwork: true, refresh: "refresh-a", stored }, []))).length,
-    8,
+    9,
   );
   assert.equal(tokens.length, 1);
   assert.equal(getActiveCatalog().models.length, 8);
@@ -349,7 +356,7 @@ test("refreshModels: failures keep the last good catalog; aborts propagate", asy
   const kept = await failing(
     context({ allowNetwork: true, refresh: "r", stored: structuredClone(stored) }, []),
   );
-  assert.equal(kept.length, 8);
+  assert.equal(kept.length, 9);
   const controller = new AbortController();
   const aborting = createAntigravityRefreshModels({
     fetchCatalog: async () => {
@@ -375,7 +382,7 @@ test("refreshModels: a failed fetch never falls back to another credential's per
       throw new AntigravityError({ kind: "server" });
     },
   });
-  const fallbackIds = FALLBACK_CATALOG.models.map((model) => model.id);
+  const fallbackIds = FALLBACK_PROVIDER_IDS;
   const other = await failing(
     context({ allowNetwork: true, refresh: "refresh-b", stored: structuredClone(stored) }, []),
   );
@@ -395,7 +402,7 @@ test("refreshModels: a failed fetch never falls back to another credential's per
   const same = await failing(
     context({ allowNetwork: true, refresh: "refresh-a", stored: structuredClone(stored) }, []),
   );
-  assert.equal(same.length, 8, "the same credential keeps its last good catalog");
+  assert.equal(same.length, 9, "the same credential keeps its last good catalog");
 });
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -454,7 +461,7 @@ test("shared slot: our cache is fresh by its own checked_at, never by the top-le
     };
     const published: ModelsPublication[] = [];
     const models = await refresh(context({ allowNetwork: true, refresh: "r", stored }, published));
-    assert.equal(models.length, 8);
+    assert.equal(models.length, 9);
     assert.equal(getActiveCatalog().models.length, 8);
     assert.deepEqual(persists(published), [], "a cache hit persists nothing");
   }
@@ -485,7 +492,7 @@ test("shared slot: persisting keeps every foreign top-level field of the snapsho
         context({ allowNetwork: true, refresh: "r", stored: structuredClone(stored) }, published),
       )
     ).length,
-    8,
+    9,
   );
   const [persisted, ...rest] = persists(published);
   assert.ok(persisted);
@@ -517,7 +524,7 @@ test("shared slot: persisting keeps every foreign top-level field of the snapsho
         context({ allowNetwork: true, refresh: "r", stored: structuredClone(persisted) }, next),
       )
     ).length,
-    8,
+    9,
   );
   assert.equal(fetched, 0, "the rewritten entry is our fresh cache");
   assert.deepEqual(persists(next), []);
@@ -618,7 +625,7 @@ for (const status of [200, 304] as const) {
         ours,
       );
       fetchesPerRun.push(fetched - before);
-      assert.equal(models.length, 8, `run ${run} serves the live catalog, not the fallback`);
+      assert.equal(models.length, 9, `run ${run} serves the live catalog, not the fallback`);
       assert.equal(getActiveCatalog().models.length, 8);
     }
     assert.deepEqual(
@@ -655,7 +662,7 @@ test("legacy entry: offline and on failure it serves its catalog; online it refe
   assert.equal(
     (await refresh(context({ allowNetwork: false, stored: structuredClone(legacy) }, offline)))
       .length,
-    8,
+    9,
   );
   assert.equal(fetched, 0);
   const failed: ModelsPublication[] = [];
@@ -665,7 +672,7 @@ test("legacy entry: offline and on failure it serves its catalog; online it refe
         context({ allowNetwork: true, refresh: "r", stored: structuredClone(legacy) }, failed),
       )
     ).length,
-    8,
+    9,
     "a legacy catalog stays the fallback for its credential",
   );
   assert.equal(fetched, 1, "a legacy entry is stale even with a fresh top-level checkedAt");
@@ -703,7 +710,7 @@ test("every fallback and captured catalog model receives API token pricing", asy
 
   const captured = catalogToProviderModels(buildAntigravityCatalog(await capturedModels()));
   const byId = new Map(captured.map((model) => [model.id, model]));
-  assert.equal(byId.size, 8);
+  assert.equal(byId.size, 9);
   for (const model of captured) {
     assert.ok(model.cost.input > 0, `${model.id} input cost should be > 0`);
     assert.ok(model.cost.output > 0, `${model.id} output cost should be > 0`);

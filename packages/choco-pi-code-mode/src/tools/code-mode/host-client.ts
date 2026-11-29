@@ -10,6 +10,7 @@ import {
 } from "./host-protocol.ts";
 import { MAX_CODE_MODE_WAIT_MS } from "../exec/shell.ts";
 import { CodeModeHostSession } from "./host-session.ts";
+import { modelsGlobalPreamble, modelsToolDefinition } from "./model-globals.ts";
 import { directToolYieldTime, scopeAllToolsToDeferredCustom } from "./tool-source.ts";
 import type { CodeModeToolDefinition, RuntimeResponse, ToolExecutionContext } from "./types.ts";
 
@@ -65,7 +66,9 @@ export class CodeModeHostClient {
     const id = this.session.nextRequestId();
     const initial = this.session.expectInitial(id);
     void initial.catch(() => undefined);
-    const toolSet = new Map(tools.map((tool) => [tool.name, tool]));
+    const cellTools = context.extensionContext ? [...tools, modelsToolDefinition()] : tools;
+    const toolSet = new Map(cellTools.map((tool) => [tool.name, tool]));
+    const scoped = scopeAllToolsToDeferredCustom(code, tools, context.extensionContext);
     const started = this.session.requestWithId(
       id,
       {
@@ -73,8 +76,8 @@ export class CodeModeHostClient {
         sessionId: this.session.id,
         request: {
           tool_call_id: `exec-${id}`,
-          enabled_tools: tools.map(toWireToolDefinition),
-          source: scopeAllToolsToDeferredCustom(code, tools, context.extensionContext),
+          enabled_tools: cellTools.map(toWireToolDefinition),
+          source: context.extensionContext ? `${modelsGlobalPreamble()}${scoped}` : scoped,
           yield_time_ms: effectiveYieldTimeMs,
           max_output_tokens: maxOutputTokens,
         },

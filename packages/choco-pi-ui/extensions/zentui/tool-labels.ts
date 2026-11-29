@@ -25,8 +25,6 @@ export const DEFAULT_TOOL_LABELS = {
   synthetic_web_search: "Web: Searching",
   agent_browser: "Browser: Automating",
 
-  imagegen: "Image: Generating",
-  image_gen__imagegen: "Image: Generating",
   view_image: "Image: Viewing",
 
   tool_search: "Tools: Searching",
@@ -97,8 +95,6 @@ export const DEFAULT_FINISHED_TOOL_LABELS = {
   synthetic_web_search: "Web: Searched",
   agent_browser: "Browser: Automated",
 
-  imagegen: "Image: Generated",
-  image_gen__imagegen: "Image: Generated",
   view_image: "Image: Viewed",
 
   tool_search: "Tools: Searched",

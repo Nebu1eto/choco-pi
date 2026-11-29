@@ -195,11 +195,11 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
       { label: "Skills", rows: ["skill-commands"] },
       {
         label: "Codex tools",
-        rows: ["viewImageFallback", "webRun", "webSearchModel", "imageGeneration"],
+        rows: ["viewImageFallback", "webRun", "webSearchModel"],
       },
       {
         label: "Activate only",
-        rows: ["applyPatchOnly", "viewImageOnly", "webRunOnly", "imageGenerationOnly"],
+        rows: ["applyPatchOnly", "viewImageOnly", "webRunOnly"],
       },
       { label: "Config", rows: ["additionalProviders", "editConfig"] },
     ],

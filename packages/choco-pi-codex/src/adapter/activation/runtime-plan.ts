@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { supportsViewImageInputs } from "@choco-pi/code-mode/tool-support";
-import { supportsNativeImageGeneration, supportsNativeWebSearch } from "../tool-support.ts";
+import { supportsNativeWebSearch } from "../tool-support.ts";
 import {
   canonicalCodexAliasModelKey,
   type CodexLikeModelDescriptor,
@@ -18,7 +18,6 @@ import {
   APPLY_PATCH_TOOL_NAME,
   CODE_MODE_TOOL_NAMES,
   CORE_ADAPTER_TOOL_NAMES,
-  IMAGE_GENERATION_TOOL_NAME,
   NOTEBOOK_MODE_TOOL_NAMES,
   SHELL_ADAPTER_TOOL_NAMES,
   VIEW_IMAGE_TOOL_NAME,
@@ -79,7 +78,6 @@ const ALL_ADAPTER_TOOL_NAMES = [
   ...CORE_ADAPTER_TOOL_NAMES,
   ...NOTEBOOK_MODE_TOOL_NAMES,
   WEB_SEARCH_TOOL_NAME,
-  IMAGE_GENERATION_TOOL_NAME,
   VIEW_IMAGE_TOOL_NAME,
 ];
 
@@ -120,9 +118,7 @@ function codeModeTransport(
 
 function hasExtras(config: CodexConversionConfig): boolean {
   const tools = config.tools;
-  return (
-    tools.applyPatchOnly || tools.viewImageOnly || tools.webRunOnly || tools.imageGenerationOnly
-  );
+  return tools.applyPatchOnly || tools.viewImageOnly || tools.webRunOnly;
 }
 
 export function usesCodexProviderFallback(config: CodexConversionConfig): boolean {
@@ -148,8 +144,6 @@ function extraToolNames(
     (supportsNativeWebSearch(ctx.model) || codexBacked)
   )
     names.push(WEB_SEARCH_TOOL_NAME);
-  if (config.tools.imageGenerationOnly && (supportsNativeImageGeneration(ctx.model) || codexBacked))
-    names.push(IMAGE_GENERATION_TOOL_NAME);
   return names;
 }
 
@@ -162,8 +156,6 @@ function normalToolNames(
   const names = [...CORE_ADAPTER_TOOL_NAMES];
   if (legacyWebRun && config.tools.webRun && (supportsNativeWebSearch(ctx.model) || codexBacked))
     names.push(WEB_SEARCH_TOOL_NAME);
-  if (config.tools.imageGeneration && (supportsNativeImageGeneration(ctx.model) || codexBacked))
-    names.push(IMAGE_GENERATION_TOOL_NAME);
   if (supportsViewImageInputs(ctx.model) || config.tools.viewImageFallback)
     names.push(VIEW_IMAGE_TOOL_NAME);
   return names;
@@ -253,7 +245,6 @@ export function resolveCodexRuntimePlan(
     APPLY_PATCH_TOOL_NAME,
     VIEW_IMAGE_TOOL_NAME,
     ...(config.tools.webRun ? [WEB_SEARCH_TOOL_NAME] : []),
-    ...(config.tools.imageGeneration ? [IMAGE_GENERATION_TOOL_NAME] : []),
   ];
   const base = {
     ownedToolNames,

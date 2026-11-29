@@ -254,7 +254,7 @@ function resolveProviderIds(
 }
 
 export function registerCodeModeProxyProvider(
-  pi: ExtensionAPI,
+  pi: Pick<ExtensionAPI, "registerProvider" | "unregisterProvider">,
   getConfig: () => CodexConversionConfig,
   getExecutionMode: () => ExecutionMode | undefined = () => undefined,
 ): CodeModeProxyProviderRegistration {

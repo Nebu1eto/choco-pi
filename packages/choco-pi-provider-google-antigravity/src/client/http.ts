@@ -31,6 +31,8 @@ export interface PostV1InternalOptions<T> {
   fetch?: FetchLike | undefined;
   endpoints?: readonly string[] | undefined;
   userAgent?: string | undefined;
+  headers?: Headers | undefined;
+  onResponse?: ((response: Response) => void | Promise<void>) | undefined;
 }
 
 export function v1InternalUrl(endpoint: string, method: string, query?: string): string {
@@ -65,22 +67,37 @@ async function attempt<T>(
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const failure = (cause: unknown): Error => {
+    if (options.signal?.aborted) return abortReason(options.signal);
+    if (timeout.aborted) {
+      return antigravityNetworkError(`request timed out after ${timeoutMs}ms`, cause);
+    }
+    return antigravityNetworkError(cause instanceof Error ? cause.message : "fetch failed", cause);
+  };
   let response: Response;
-  let text: string;
   try {
     response = await fetchImpl(url, {
       method: "POST",
-      headers: antigravityHeaders(options.token, options.userAgent),
+      headers: options.headers ?? antigravityHeaders(options.token, options.userAgent),
       body,
       signal,
     });
+  } catch (cause) {
+    throw failure(cause);
+  }
+  if (options.onResponse) {
+    try {
+      await options.onResponse(response);
+    } catch (error) {
+      response.body?.cancel().catch(() => undefined);
+      throw error;
+    }
+  }
+  let text: string;
+  try {
     text = await response.text();
   } catch (cause) {
-    if (options.signal?.aborted) throw abortReason(options.signal);
-    if (timeout.aborted) {
-      throw antigravityNetworkError(`request timed out after ${timeoutMs}ms`, cause);
-    }
-    throw antigravityNetworkError(cause instanceof Error ? cause.message : "fetch failed", cause);
+    throw failure(cause);
   }
   if (!response.ok) {
     throw antigravityErrorFromHttp(response.status, text, response.headers.get("retry-after"));
@@ -105,9 +122,17 @@ export async function postV1Internal<T>(
   body: JsonValue,
   options: PostV1InternalOptions<T>,
 ): Promise<T> {
+  return postV1InternalText(method, JSON.stringify(body), options);
+}
+
+/** Posts an already serialized JSON body to a v1internal method with endpoint fallback. */
+export async function postV1InternalText<T>(
+  method: string,
+  payload: string,
+  options: PostV1InternalOptions<T>,
+): Promise<T> {
   const endpoints = options.endpoints ?? ANTIGRAVITY_ENDPOINTS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_V1INTERNAL_TIMEOUT_MS;
-  const payload = JSON.stringify(body);
   let last: AntigravityError | undefined;
   for (const endpoint of endpoints) {
     if (options.signal?.aborted) throw abortReason(options.signal);

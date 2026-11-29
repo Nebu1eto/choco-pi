@@ -9,7 +9,6 @@ This is the maintainer checklist for syncing the bundled provider with Pi and Op
 - Exact apply-patch source revision: [`src/tools/rust/UPSTREAM.apply-patch`](src/tools/rust/UPSTREAM.apply-patch)
 - Exact image utility source revision: [`src/tools/rust/crates/codex-utils-image/UPSTREAM`](src/tools/rust/crates/codex-utils-image/UPSTREAM)
 - Exact standalone web-search source revision: [`src/tools/web-run/rust/UPSTREAM`](src/tools/web-run/rust/UPSTREAM)
-- Exact standalone image-generation source revision: [`src/tools/imagegen/rust/UPSTREAM`](src/tools/imagegen/rust/UPSTREAM)
 
 ## Implemented portable behavior
 
@@ -85,7 +84,7 @@ Do not invent a migration based on comments alone. Revisit when Codex changes th
 
 ### Hosted tools
 
-Current Codex uses hosted Responses `web_search` only outside Lite. Image generation and Lite web search are client-executed standalone tools. This package follows the standalone path: `web_run` sends every search and navigation command through Codex `alpha/search`, while `imagegen` uses the native image endpoint.
+Current Codex uses hosted Responses `web_search` only outside Lite. Image generation and Lite web search are client-executed standalone tools. This package follows the standalone path: `web_run` sends every search and navigation command through Codex `alpha/search`. Image generation is a Pi image model (`gpt-image-1.5`, APIs `openai-codex-images` and `openai-images` in `src/images/`) that calls the Codex `/images/generations` and `/images/edits` endpoints, not an agent tool.
 
 Do not add hosted file search, code interpreter, computer use, MCP, or image generation merely because the wider Responses API offers them. Reconsider only when Codex itself exposes them through the same model/provider path.
 

@@ -25,7 +25,6 @@ export function buildStatusText(
     mode?: "normal" | "code" | "notebook" | undefined;
     verbosity?: string | undefined;
     webSearch?: boolean | undefined;
-    imageGeneration?: boolean | undefined;
     fast: boolean;
     useOnAllModels: boolean;
     additionalProvider?: boolean | undefined;
@@ -43,7 +42,6 @@ export function buildStatusText(
     options.useOnAllModels ? "all models" : undefined,
     options.additionalProvider ? "additional provider" : undefined,
     options.webSearch ? "web search" : undefined,
-    options.imageGeneration ? "image gen" : undefined,
     options.compaction ? "compact v2" : undefined,
     options.fast ? "fast" : undefined,
     options.weeklyUsageLeft === undefined
@@ -71,6 +69,5 @@ export const APPLY_PATCH_TOOL_NAME = "apply_patch";
 export const CORE_ADAPTER_TOOL_NAMES = [...SHELL_ADAPTER_TOOL_NAMES, APPLY_PATCH_TOOL_NAME];
 export const CODE_MODE_TOOL_NAMES = ["exec", "wait"];
 export const NOTEBOOK_MODE_TOOL_NAMES = [...CODE_MODE_TOOL_NAMES, "notebook"];
-export const IMAGE_GENERATION_TOOL_NAME = "imagegen";
 export const VIEW_IMAGE_TOOL_NAME = "view_image";
 export const WEB_SEARCH_TOOL_NAME = "web_run";

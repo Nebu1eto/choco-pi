@@ -7,22 +7,17 @@ import {
 } from "../adapter/activation/runtime-plan.ts";
 import type { AdapterState } from "../adapter/activation/state.ts";
 import {
-  codeModeImageResult,
   codeModeWebResult,
   toNestedTool,
 } from "@choco-pi/code-mode/adapter/code-mode/nested-tool-adapter";
 import type { CodeModePorts } from "@choco-pi/code-mode/ports";
-import { supportsNativeImageGeneration } from "../adapter/tool-support.ts";
 import { consumeAsyncCodeModeCall } from "../providers/openai-codex/native-features.ts";
 import { openAIImageDescribeFallback } from "../providers/openai-codex/view-image-fallback.ts";
 import type { ProgrammaticCodeModeToolDefinition } from "@choco-pi/code-mode/tools/code-mode/types";
-import { createImageGenerationTool } from "../tools/imagegen/tool.ts";
 import { createWebSearchTool, type WebSearchToolOptions } from "../tools/web-run/tool.ts";
 
 const WEB_RUN_USAGE =
   'await tools.web__run({ search_query?: [{ q: string, recency?: number, domains?: string[] }], image_query?: [{ q: string }], open?: [{ ref_id: string, lineno?: number }], click?: [{ ref_id: string, id: number }], find?: [{ ref_id: string, pattern: string }], response_length?: "short" | "medium" | "long" }) // turn… ref_ids only for web__run; final answers cite result URLs with Markdown links, never turn… or cite…';
-const IMAGEGEN_USAGE =
-  'await tools.image_gen__imagegen({ prompt: string, action?: "generate" | "edit", images?: string[] })';
 
 export function createCodeModeWebSearchTool(
   config: CodexConversionConfig,
@@ -40,7 +35,6 @@ export function createCodeModeWebSearchTool(
 
 export function createCodexOptionalNestedTools(
   state: AdapterState,
-  ctx: ExtensionContext | undefined,
 ): ProgrammaticCodeModeToolDefinition[] {
   const config = state.config;
   const allowConfiguredProvider = (model: ExtensionContext["model"]) => {
@@ -58,35 +52,6 @@ export function createCodexOptionalNestedTools(
       ),
     );
   }
-  if (
-    config.tools.imageGeneration &&
-    (!ctx || supportsNativeImageGeneration(ctx.model) || allowConfiguredProvider(ctx.model))
-  ) {
-    const imagegen = createImageGenerationTool({
-      customRustBinariesDir: config.tools.customRustBinariesDir,
-      allowConfiguredProvider,
-      promptSnippet: false,
-      customRendering: config.ui.toolRenaming,
-    });
-    tools.push(
-      toNestedTool(
-        { ...imagegen, name: "image_gen__imagegen", label: "image_gen__imagegen" },
-        IMAGEGEN_USAGE,
-        {},
-        {
-          toolName: { namespace: "image_gen", name: "imagegen" },
-          resultValue(result) {
-            const outputHint =
-              result.content
-                .filter((item) => item.type === "text")
-                .map((item) => item.text)
-                .join("\n") || undefined;
-            return codeModeImageResult(result, outputHint);
-          },
-        },
-      ),
-    );
-  }
   return tools;
 }
 
@@ -98,7 +63,7 @@ export function createCodexCodeModePorts(state: () => AdapterState): CodeModePor
         resolveCodexRuntimePlanForState(ctx, state()).kind === "notebook" ? "notebook" : "code",
     },
     describeImage: openAIImageDescribeFallback,
-    optionalNestedTools: (ctx) => createCodexOptionalNestedTools(state(), ctx),
+    optionalNestedTools: () => createCodexOptionalNestedTools(state()),
     consumeAsyncCall: consumeAsyncCodeModeCall,
   };
 }

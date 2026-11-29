@@ -20,6 +20,7 @@ import {
   opaqueProviderOf,
 } from "./opaque-checkpoint.ts";
 import type { CompactionOwner } from "./ownership.ts";
+import { overlayNativeProvider } from "./shared/native-overlay.ts";
 
 export {
   clearOpaqueBlock,
@@ -488,17 +489,7 @@ function refuse(
 }
 
 function enforcingProvider(native: Provider, provider: string, gate: StreamGate): Provider {
-  const wrapper: Provider = {
-    get id() {
-      return native.id;
-    },
-    get name() {
-      return native.name;
-    },
-    get auth() {
-      return native.auth;
-    },
-    getModels: () => native.getModels(),
+  return overlayNativeProvider(native, {
     stream: (model, context, options) => {
       gate(provider, model, options);
       return native.stream(model, context, options);
@@ -507,35 +498,5 @@ function enforcingProvider(native: Provider, provider: string, gate: StreamGate)
       gate(provider, model, options);
       return native.streamSimple(model, context, options);
     },
-  };
-  if ("baseUrl" in native) {
-    Object.defineProperty(wrapper, "baseUrl", {
-      get: () => native.baseUrl,
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  if ("headers" in native) {
-    Object.defineProperty(wrapper, "headers", {
-      get: () => native.headers,
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  if (native.getAllModels !== undefined) wrapper.getAllModels = native.getAllModels.bind(native);
-  if (native.refreshModels !== undefined) wrapper.refreshModels = native.refreshModels.bind(native);
-  if (native.filterModels !== undefined) wrapper.filterModels = native.filterModels.bind(native);
-  if (native.filterAllModels !== undefined) {
-    wrapper.filterAllModels = native.filterAllModels.bind(native);
-  }
-  if (native.fetchDeferred !== undefined) wrapper.fetchDeferred = native.fetchDeferred.bind(native);
-  if (native.cancelDeferred !== undefined) {
-    wrapper.cancelDeferred = native.cancelDeferred.bind(native);
-  }
-  if (native.generateImages !== undefined) {
-    wrapper.generateImages = native.generateImages.bind(native);
-  }
-  if (native.classify !== undefined) wrapper.classify = native.classify.bind(native);
-  Object.setPrototypeOf(wrapper, native);
-  return wrapper;
+  });
 }

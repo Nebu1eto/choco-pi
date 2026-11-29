@@ -9,7 +9,6 @@ interface ToolDirectoryMap {
 const TOOL_DIRS: ToolDirectoryMap = {
   apply_patch: "apply-patch",
   exec_bridge: "exec",
-  imagegen: "imagegen",
   view_image: "view-image",
   web_run: "web-run",
 };

@@ -8,6 +8,7 @@ import {
 import { compile, lit, obj, opt, str, tuple, unknown } from "@earendil-works/pi-schema";
 
 import type { AnthropicServerSideSession } from "../anthropic/mode.ts";
+import type { NativeProviderLookup } from "../anthropic/capture.ts";
 import { normalizeBaseUrl } from "../anthropic/capability.ts";
 import { REASONS, ownedReasonOf } from "../background/lane-journal.ts";
 import type { AnnouncedRecord } from "../background-host/notices.ts";
@@ -318,7 +319,11 @@ export interface XaiReplayBinderOptions {
 }
 
 export interface XaiReplayBinder {
-  bindSession(sessionId: string, sessionManager: SessionSource): () => void;
+  bindSession(
+    sessionId: string,
+    sessionManager: SessionSource,
+    registry?: NativeProviderLookup,
+  ): () => void;
   readonly active: () => boolean;
   readonly isBound: (sessionId: string) => boolean;
   readonly handler: (
@@ -344,11 +349,15 @@ export function createXaiReplayBinder(
     if (options.session.disable(binding.sessionId, code)) options.onDisabled(ctx, code);
   };
 
-  const bindSession = (sessionId: string, sessionManager: SessionSource): (() => void) => {
+  const bindSession = (
+    sessionId: string,
+    sessionManager: SessionSource,
+    registry?: NativeProviderLookup,
+  ): (() => void) => {
     if (!captureRegistered) {
       captureRegistered = true;
       for (const provider of options.providers) {
-        registerXaiCapture(pi, provider, options.capture ?? {});
+        registerXaiCapture(pi, provider, options.capture ?? {}, registry);
       }
     }
     const token = {};

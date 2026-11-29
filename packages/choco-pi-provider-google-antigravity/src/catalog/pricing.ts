@@ -71,6 +71,11 @@ const GOOGLE_COSTS: ReadonlyMap<string, Readonly<ModelCost>> = new Map([
   ["gemini-flash-lite-latest", GEMINI_3_1_FLASH_LITE_COST],
   ["gemini-pro-latest", GEMINI_3_1_PRO_COST],
   ["gemini-robotics-er-2-preview", { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 }],
+  [
+    "gemini-3.1-flash-image",
+    { input: 0.5, output: 3, cacheRead: 0, cacheWrite: 0, imageOutput: 60 },
+  ],
+  ["gemini-3-pro-image", { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0, imageOutput: 120 }],
 ]);
 
 const CLAUDE_OPUS_LEGACY_COST: Readonly<ModelCost> = {
@@ -135,6 +140,7 @@ function cloneCost(cost: Readonly<ModelCost>): ModelCost {
       cacheWrite: tier.cacheWrite,
     }));
   }
+  if (cost.imageOutput !== undefined) copy.imageOutput = cost.imageOutput;
   return copy;
 }
 

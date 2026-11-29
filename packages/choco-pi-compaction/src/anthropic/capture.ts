@@ -22,6 +22,7 @@ import { OPAQUE_GUARD_NOTICE, opaqueProviderOf } from "../opaque-checkpoint.ts";
 import { pendingOpaqueBlock } from "../opaque-guard.ts";
 import { isAnthropicDetails } from "./details.ts";
 import { sha256 } from "../shared/details.ts";
+import { overlayNativeProvider } from "../shared/native-overlay.ts";
 import {
   endpointOf,
   laneRuntime,
@@ -767,53 +768,13 @@ export interface NativeProviderLookup {
 }
 
 function capturingNativeProvider(native: Provider, capture: ProviderStream): Provider {
-  const wrapper: Provider = {
-    get id() {
-      return native.id;
-    },
-    get name() {
-      return native.name;
-    },
-    get auth() {
-      return native.auth;
-    },
-    getModels: () => native.getModels(),
+  return overlayNativeProvider(native, {
     stream: (model, context, options) => native.stream(model, context, options),
     streamSimple: (model, context, options) =>
       model.api === "anthropic-messages"
         ? capture(model, context, options)
         : native.streamSimple(model, context, options),
-  };
-  if ("baseUrl" in native) {
-    Object.defineProperty(wrapper, "baseUrl", {
-      get: () => native.baseUrl,
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  if ("headers" in native) {
-    Object.defineProperty(wrapper, "headers", {
-      get: () => native.headers,
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  if (native.getAllModels !== undefined) wrapper.getAllModels = native.getAllModels.bind(native);
-  if (native.refreshModels !== undefined) wrapper.refreshModels = native.refreshModels.bind(native);
-  if (native.filterModels !== undefined) wrapper.filterModels = native.filterModels.bind(native);
-  if (native.filterAllModels !== undefined) {
-    wrapper.filterAllModels = native.filterAllModels.bind(native);
-  }
-  if (native.fetchDeferred !== undefined) wrapper.fetchDeferred = native.fetchDeferred.bind(native);
-  if (native.cancelDeferred !== undefined) {
-    wrapper.cancelDeferred = native.cancelDeferred.bind(native);
-  }
-  if (native.generateImages !== undefined) {
-    wrapper.generateImages = native.generateImages.bind(native);
-  }
-  if (native.classify !== undefined) wrapper.classify = native.classify.bind(native);
-  Object.setPrototypeOf(wrapper, native);
-  return wrapper;
+  });
 }
 
 export function registerAnthropicCapture(

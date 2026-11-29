@@ -79,18 +79,12 @@ export function migrateCodexConversionConfigIfNeeded(value: BoundaryValue): Conf
         : isBoolean(value["webSearch"])
           ? value["webSearch"]
           : DEFAULT_CODEX_CONVERSION_CONFIG.tools["webRun"],
-      imageGeneration: adapterProviderCodexToolsDisabled
-        ? false
-        : isBoolean(value["imageGeneration"])
-          ? value["imageGeneration"]
-          : DEFAULT_CODEX_CONVERSION_CONFIG.tools["imageGeneration"],
       viewImageFallback: DEFAULT_CODEX_CONVERSION_CONFIG.tools["viewImageFallback"],
       applyPatchOnly: isBoolean(value["applyPatchOnly"])
         ? value["applyPatchOnly"]
         : DEFAULT_CODEX_CONVERSION_CONFIG.tools["applyPatchOnly"],
       viewImageOnly: DEFAULT_CODEX_CONVERSION_CONFIG.tools["viewImageOnly"],
       webRunOnly: DEFAULT_CODEX_CONVERSION_CONFIG.tools["webRunOnly"],
-      imageGenerationOnly: DEFAULT_CODEX_CONVERSION_CONFIG.tools["imageGenerationOnly"],
     },
     ui: {
       statusLine: isBoolean(value["statusLine"])

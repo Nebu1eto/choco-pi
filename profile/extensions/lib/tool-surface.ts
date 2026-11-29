@@ -31,7 +31,6 @@ export const ALWAYS_ACTIVE_TOOL_NAMES = [
   "tool_search",
   "agent_browser",
   "view_image",
-  "image_gen__imagegen",
 ] as const;
 
 export const LEAN_SURFACE_SYMBOL = Symbol.for("choco-pi.tool-search.lean-surface");

@@ -1,7 +1,11 @@
 import { lazyStream } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { antigravityOAuth } from "../../src/auth/oauth.ts";
-import { FALLBACK_CATALOG, catalogToProviderModels } from "../../src/catalog/group.ts";
+import {
+  ANTIGRAVITY_IMAGES_API,
+  FALLBACK_CATALOG,
+  catalogToProviderModels,
+} from "../../src/catalog/group.ts";
 import { createAntigravityRefreshModels } from "../../src/catalog/refresh.ts";
 import { registerAntigravityCompactionTokenCounter } from "../../src/compaction/token-counter.ts";
 import { bindCompactionTokenCounter } from "@choco-pi/shared/compaction-token-counter-slot";
@@ -25,6 +29,14 @@ export function googleAntigravityProviderConfig(): ProviderConfig {
         undefined,
         options?.signal,
       ),
+    images: {
+      [ANTIGRAVITY_IMAGES_API]: {
+        generateImages: async (model, context, options) => {
+          const { generateAntigravityImages } = await import("../../src/images/index.ts");
+          return generateAntigravityImages(model, context, options);
+        },
+      },
+    },
   };
 }
 

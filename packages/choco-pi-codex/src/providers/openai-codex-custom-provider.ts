@@ -16,6 +16,11 @@ import { noThrowCodexDiagnosticsSink } from "./openai-codex/diagnostic-failure.t
 import { DEFAULT_CODEX_BASE_URL } from "./openai-codex/constants.ts";
 import { buildRequestBody } from "./openai-codex/request-body.ts";
 import { openAICodexModelsWithDaybreak } from "./openai-codex/model-catalog.ts";
+import {
+  lazyOpenAICodexImages,
+  OPENAI_CODEX_IMAGES_API,
+  openAICodexImageModelConfig,
+} from "../images/openai-image-models.ts";
 import { supportsResponsesLiteModel } from "./openai-codex/responses-lite-model.ts";
 import {
   applyResponsesLiteRequest,
@@ -302,7 +307,8 @@ export function registerOpenAICodexCustomProvider(
   pi.registerProvider("openai-codex", {
     api: "openai-codex-responses",
     baseUrl: DEFAULT_CODEX_BASE_URL,
-    models: openAICodexModelsWithDaybreak(),
+    models: [...openAICodexModelsWithDaybreak(), openAICodexImageModelConfig()],
+    images: { [OPENAI_CODEX_IMAGES_API]: lazyOpenAICodexImages },
     oauth: openaiCodexNativeOAuthProvider,
     streamSimple: (model, context, streamOptions) =>
       createOpenAICodexProviderStream(model, context, streamOptions, options),

@@ -59,15 +59,6 @@ export function buildToolsSettings(
         },
       }),
     ),
-    toggle(
-      "imageGeneration",
-      "Image generation",
-      config.tools.imageGeneration,
-      (enabled, current) => ({
-        ...current,
-        tools: { ...current.tools, imageGeneration: enabled },
-      }),
-    ),
     setting({
       id: "activateOnlyHeader",
       label: theme.fg("dim", "Activate Only"),
@@ -85,15 +76,6 @@ export function buildToolsSettings(
       ...current,
       tools: { ...current.tools, webRunOnly: enabled },
     })),
-    toggle(
-      "imageGenerationOnly",
-      "imagegen",
-      config.tools.imageGenerationOnly,
-      (enabled, current) => ({
-        ...current,
-        tools: { ...current.tools, imageGenerationOnly: enabled },
-      }),
-    ),
     setting({
       id: "customRustBinariesHelp",
       label: theme.fg("dim", "For compatibility with custom Rust binaries, edit:"),

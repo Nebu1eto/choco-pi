@@ -21,9 +21,16 @@ test("the provider registers as google with oauth, fallback models and its own t
   assert.equal(config?.oauth?.name, "Google Antigravity");
   assert.equal(config?.oauth?.isSubscription, true);
   assert.ok(config?.streamSimple && config.refreshModels);
+  assert.ok(config.images?.["google-antigravity-images"]);
   assert.deepEqual(
     config?.models?.map((model) => model.id),
-    ["gemini-4-neon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"],
+    [
+      "gemini-4-neon",
+      "gemini-3.8-flash",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "gemini-3.1-flash-image",
+    ],
   );
 });
 

@@ -1,6 +1,7 @@
 import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
 import { runCustomTool } from "./custom-tool-runner.ts";
 import { isCustomToolDefinition, type DelegateRequestMessage } from "./host-protocol.ts";
+import { CodeModeModelCalls, MODELS_TOOL_NAME } from "./model-globals.ts";
 import { runCodeModeToolPreflight } from "./nested-tool-preflight.ts";
 import { codeModeNameForToolIdentity } from "./tool-identity.ts";
 import { CodeModeTraceStore } from "./trace-store.ts";
@@ -25,6 +26,7 @@ export class CodeModeDelegateRuntime {
   private readonly controllers = new Map<string, DelegateController>();
   private readonly notifications = new Map<string, string[]>();
   private readonly traces = new CodeModeTraceStore();
+  private readonly models = new CodeModeModelCalls();
   private readonly cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly send: SendMessage;
 
@@ -56,6 +58,7 @@ export class CodeModeDelegateRuntime {
         this.cleanupTimers.delete(cellId);
         this.notifications.delete(cellId);
         this.traces.delete(cellId);
+        this.models.delete(cellId);
       }, 1_000),
     );
   }
@@ -66,6 +69,7 @@ export class CodeModeDelegateRuntime {
     this.cellContexts.clear();
     this.cellTools.clear();
     this.traces.clear();
+    this.models.clear();
     this.notifications.clear();
     for (const timer of this.cleanupTimers.values()) clearTimeout(timer);
     this.cleanupTimers.clear();
@@ -138,13 +142,13 @@ export class CodeModeDelegateRuntime {
     this.cleanupTimers.delete(response.cellId);
     const notifications = this.notifications.get(response.cellId) ?? [];
     this.notifications.delete(response.cellId);
-    const withTraces = this.traces.attach(response);
+    const withTraces = this.traces.attach(this.models.attach(response));
     if (notifications.length === 0) return withTraces;
     return {
       ...withTraces,
       contentItems: [
         ...notifications.map((text) => ({ type: "input_text" as const, text })),
-        ...response.contentItems,
+        ...withTraces.contentItems,
       ],
     };
   }
@@ -196,6 +200,8 @@ export class CodeModeDelegateRuntime {
     const context = this.cellContexts.get(cellId);
     if (!tool) throw new Error(`Unknown custom tool: ${toolName}`);
     if (!context) throw new Error("Code-mode cell context is unavailable");
+    if (tool.name === MODELS_TOOL_NAME)
+      return this.invokeModels(cellId, context, input, traceId, controller);
     const trace = this.traces.start(
       cellId,
       `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
@@ -242,6 +248,33 @@ export class CodeModeDelegateRuntime {
       this.traces.emitUpdate(cellId, context);
       throw error;
     }
+  }
+
+  private invokeModels(
+    cellId: string,
+    context: ToolExecutionContext,
+    input: BoundaryValue,
+    traceId: string,
+    controller: AbortController,
+  ): Promise<BoundaryValue> {
+    const extensionContext = context.extensionContext;
+    if (!extensionContext) throw new Error("models.* needs a Pi session");
+    const catalog = extensionContext.modelRegistry;
+    return this.models.invoke(cellId, catalog, input, controller.signal, (name, model) => {
+      const trace = this.traces.start(
+        cellId,
+        `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
+        name,
+        model,
+      );
+      this.traces.emitUpdate(cellId, context);
+      return (outcome) => {
+        trace.status = outcome.status === "ok" ? "done" : "error";
+        if (outcome.status !== "ok")
+          trace.error = truncateTraceText(outcome.error ?? outcome.status, MAX_TRACE_ERROR_CHARS);
+        this.traces.emitUpdate(cellId, context);
+      };
+    });
   }
 
   private handleNotification(
