@@ -8,7 +8,7 @@ import type { OpenAICodexProviderOptions } from "./openai-codex-custom-provider.
 import {
   lazyOpenAICodexImages,
   OPENAI_CODEX_IMAGES_API,
-  openAICodexImageModelConfig,
+  openAICodexImageModelConfigs,
 } from "../images/openai-image-models.ts";
 
 const loadProvider = memoizedImport(() => import("./openai-codex-custom-provider.ts"));
@@ -44,7 +44,7 @@ export function registerOpenAICodexCustomProvider(
   pi.registerProvider("openai-codex", {
     api: "openai-codex-responses",
     baseUrl: DEFAULT_CODEX_BASE_URL,
-    models: [...openAICodexModelsWithDaybreak(), openAICodexImageModelConfig()],
+    models: [...openAICodexModelsWithDaybreak(), ...openAICodexImageModelConfigs()],
     images: { [OPENAI_CODEX_IMAGES_API]: lazyOpenAICodexImages },
     oauth: openaiCodexNativeOAuthProvider,
     streamSimple: (model, context, streamOptions) => {

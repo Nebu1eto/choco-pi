@@ -19,7 +19,7 @@ import { openAICodexModelsWithDaybreak } from "./openai-codex/model-catalog.ts";
 import {
   lazyOpenAICodexImages,
   OPENAI_CODEX_IMAGES_API,
-  openAICodexImageModelConfig,
+  openAICodexImageModelConfigs,
 } from "../images/openai-image-models.ts";
 import { supportsResponsesLiteModel } from "./openai-codex/responses-lite-model.ts";
 import {
@@ -307,7 +307,7 @@ export function registerOpenAICodexCustomProvider(
   pi.registerProvider("openai-codex", {
     api: "openai-codex-responses",
     baseUrl: DEFAULT_CODEX_BASE_URL,
-    models: [...openAICodexModelsWithDaybreak(), openAICodexImageModelConfig()],
+    models: [...openAICodexModelsWithDaybreak(), ...openAICodexImageModelConfigs()],
     images: { [OPENAI_CODEX_IMAGES_API]: lazyOpenAICodexImages },
     oauth: openaiCodexNativeOAuthProvider,
     streamSimple: (model, context, streamOptions) =>

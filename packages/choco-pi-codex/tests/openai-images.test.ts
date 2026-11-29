@@ -5,6 +5,7 @@ import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CODEX_CONVERSION_CONFIG } from "../src/adapter/activation/config.ts";
 import {
   GPT_IMAGE_MODEL_ID,
+  GPT_IMAGE_TRANSPARENT_MODEL_ID,
   OPENAI_CODEX_IMAGES_API,
   OPENAI_IMAGES_API,
   registerOpenAIPlatformImages,
@@ -201,7 +202,10 @@ test("openai image registration keeps chat models and survives the Code Mode pro
     registry.getModelsOfType("chat", "openai").map((model) => model.id),
     chatIds,
   );
-  assert.ok(registry.getModelOfType("image", "openai", GPT_IMAGE_MODEL_ID));
+  assert.deepEqual(
+    registry.getModelsOfType("image", "openai").map((model) => model.id),
+    [GPT_IMAGE_MODEL_ID, GPT_IMAGE_TRANSPARENT_MODEL_ID],
+  );
 
   const config = {
     ...DEFAULT_CODEX_CONVERSION_CONFIG,
@@ -217,6 +221,7 @@ test("openai image registration keeps chat models and survives the Code Mode pro
   assert.equal(restored?.streamSimple, undefined);
   assert.ok(restored?.images?.[OPENAI_IMAGES_API]);
   assert.ok(registry.getModelOfType("image", "openai", GPT_IMAGE_MODEL_ID));
+  assert.ok(registry.getModelOfType("image", "openai", GPT_IMAGE_TRANSPARENT_MODEL_ID));
   assert.deepEqual(
     registry.getModelsOfType("chat", "openai").map((model) => model.id),
     chatIds,
