@@ -11,6 +11,7 @@
     "./codex-model": "./src/codex-model.ts",
     "./compaction-token-counter-slot": "./src/compaction-token-counter-slot.ts",
     "./lifecycle": "./src/lifecycle.ts",
+    "./mistral-model": "./src/mistral-model.ts",
     "./node-runtime": "./src/node-runtime.ts",
     "./pi-paths": "./src/pi-paths.ts",
     "./print-settle-wait": "./src/print-settle-wait.ts",

@@ -39,6 +39,7 @@ const NATIVE_ENTRIES: ReadonlySet<string> = new Set<string>([
   "profile/extensions/harness-check.ts",
   "profile/extensions/host-bridge.ts",
   "profile/extensions/mermaid-fallback.ts",
+  "profile/extensions/mistral-compat.ts",
   "profile/extensions/model-context-cap.ts",
   "profile/extensions/model-controls.ts",
   "profile/extensions/multiplexer-images.ts",
