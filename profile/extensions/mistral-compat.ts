@@ -8,7 +8,11 @@ import type {
   MessageEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { isMistralTarget, type MistralModelRef } from "@choco-pi/shared/mistral-model";
-import { hintMistralToolResult, normalizeMistralOverflow } from "./lib/mistral-compat.ts";
+import {
+  extendMistralSteer,
+  hintMistralToolResult,
+  normalizeMistralOverflow,
+} from "./lib/mistral-compat.ts";
 
 export function handleMistralMessageEnd(event: MessageEndEvent): MessageEndEventResult | undefined {
   const message = event.message;
@@ -42,21 +46,38 @@ function producerOf(
   return undefined;
 }
 
+function previousAssistant(
+  messages: readonly AgentMessage[],
+  index: number,
+): AssistantMessage | undefined {
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const message = messages[cursor];
+    if (message?.role === "assistant") return message;
+  }
+  return undefined;
+}
+
 export function createMistralContextHandler(getActiveTools: () => readonly string[]) {
   return (
     event: ContextEvent,
     ctx: { readonly model: MistralModelRef | undefined },
   ): ContextEventResult | undefined => {
-    if (!isMistralTarget(ctx.model, "tool_hints")) return undefined;
+    const hints = isMistralTarget(ctx.model, "tool_hints");
+    const steer = isMistralTarget(ctx.model, "turn_limit");
+    if (!hints && !steer) return undefined;
     const activeTools = getActiveTools();
     let changed = false;
     const messages = event.messages.map((message, index) => {
-      if (message.role !== "toolResult" || !isHintCandidate(message)) return message;
-      const producer = producerOf(event.messages, index, message.toolCallId);
-      const hinted = hintMistralToolResult(message, { activeTools, producer });
-      if (!hinted) return message;
+      let replaced: AgentMessage | undefined;
+      if (steer && message.role === "user") {
+        replaced = extendMistralSteer(message, previousAssistant(event.messages, index));
+      } else if (hints && message.role === "toolResult" && isHintCandidate(message)) {
+        const producer = producerOf(event.messages, index, message.toolCallId);
+        replaced = hintMistralToolResult(message, { activeTools, producer });
+      }
+      if (!replaced) return message;
       changed = true;
-      return hinted;
+      return replaced;
     });
     return changed ? { messages } : undefined;
   };

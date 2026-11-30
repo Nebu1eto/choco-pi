@@ -19,6 +19,7 @@ import { loadModelFallbacks } from "../profile/extensions/lib/usage-limit/fallba
 import {
   hintMistralToolResult,
   normalizeMistralOverflow,
+  SUBAGENT_TURN_LIMIT_STEER,
 } from "../profile/extensions/lib/mistral-compat.ts";
 import { createMistralContextHandler } from "../profile/extensions/mistral-compat.ts";
 
@@ -132,6 +133,22 @@ async function assertUnchanged(key: string): Promise<void> {
     const event = { type: "context" as const, messages: [targetProducer, message] };
     assert.equal(handler(event, { model: { provider, id } }), undefined, key);
   }
+  const steerTurn = {
+    type: "context" as const,
+    messages: [
+      { ...producer, provider: "mistral", model: "mistral-medium-latest" },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: SUBAGENT_TURN_LIMIT_STEER }],
+        timestamp: 3,
+      },
+    ],
+  };
+  assert.equal(
+    createMistralContextHandler(() => ["exec"])(steerTurn, { model: { provider, id } }),
+    undefined,
+    key,
+  );
   const listeners = new Set<AgentSessionEventListener>();
   const steers: string[] = [];
   let priorCalls = 0;

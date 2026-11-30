@@ -6,11 +6,9 @@ import {
   installRunnerTurnLimit,
   setGraceTurns,
   TURN_LIMIT_TOOL_BLOCK_REASON,
+  TURN_LIMIT_STEER as STEER,
   type TurnLimitSession,
 } from "../src/runner/turn-limit.ts";
-
-const STEER =
-  "You have reached your turn limit. Wrap up immediately — provide your final answer now.";
 
 type Hook = NonNullable<NonNullable<TurnLimitSession["agent"]>["beforeToolCall"]>;
 type HookContext = Parameters<Hook>[0];
@@ -114,7 +112,7 @@ test("calls by target producers are blocked from the second-to-last grace turn",
   const blockedTurns = decisions.flatMap((blocked, index) => (blocked ? [index + 1] : []));
   assert.deepEqual(blockedTurns, [19, 20]);
   assert.equal(fake.priorCalls(), 18);
-  assert.deepEqual(fake.steers, [STEER + "\nDo not call more tools."]);
+  assert.deepEqual(fake.steers, [STEER]);
   assert.equal(limit.getAborted(), true);
   limit.unsubscribe();
   assert.equal(fake.agent.beforeToolCall, fake.prior);

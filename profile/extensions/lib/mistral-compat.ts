@@ -2,6 +2,7 @@ import {
   isContextOverflow,
   type AssistantMessage,
   type ToolResultMessage,
+  type UserMessage,
 } from "@earendil-works/pi-ai";
 import { isMistralTarget } from "@choco-pi/shared/mistral-model";
 import { isString } from "@choco-pi/shared/runtime-values";
@@ -13,6 +14,12 @@ export const OVERFLOW_PREFIX = "context_length_exceeded: ";
 
 const MAX_LISTED_TOOLS = 12;
 const UNAWAITED_TOOL_CALL = /(?:^|[;{}])\s*tools\.([A-Za-z_$][\w$]*)\s*\(/;
+const LITERALS_AND_COMMENTS =
+  /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+
+export const SUBAGENT_TURN_LIMIT_STEER =
+  "You have reached your turn limit. Wrap up immediately — provide your final answer now.";
+const NO_MORE_TOOLS = "Do not call more tools.";
 
 export function normalizeMistralOverflow(message: AssistantMessage): AssistantMessage | undefined {
   if (message.stopReason !== "error") return undefined;
@@ -80,7 +87,7 @@ export function hintMistralToolResult(
   if (message.toolName !== "exec" || text !== "Script completed") return undefined;
   const code = call.arguments.code;
   if (!isString(code)) return undefined;
-  const unawaited = UNAWAITED_TOOL_CALL.exec(code);
+  const unawaited = UNAWAITED_TOOL_CALL.exec(code.replace(LITERALS_AND_COMMENTS, "0"));
   if (!unawaited) return undefined;
   return withHint(
     message,
@@ -89,4 +96,21 @@ export function hintMistralToolResult(
       unawaited[1] +
       "(...)))`.",
   );
+}
+
+export function extendMistralSteer(
+  message: UserMessage,
+  limitTurn: AssistantMessage | undefined,
+): UserMessage | undefined {
+  if (!limitTurn) return undefined;
+  if (!isMistralTarget({ provider: limitTurn.provider, id: limitTurn.model }, "turn_limit"))
+    return undefined;
+  const content = message.content;
+  const text = isString(content)
+    ? content
+    : content.length === 1 && content[0]?.type === "text"
+      ? content[0].text
+      : undefined;
+  if (text !== SUBAGENT_TURN_LIMIT_STEER) return undefined;
+  return { ...message, content: [{ type: "text", text: text + "\n" + NO_MORE_TOOLS }] };
 }

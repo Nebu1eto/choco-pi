@@ -7,6 +7,7 @@ import {
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import { TURN_LIMIT_STEER } from "../packages/choco-pi-subagents/src/runner/turn-limit.ts";
 import {
   createMistralContextHandler,
   handleMistralMessageEnd,
@@ -15,6 +16,7 @@ import {
   hintMistralToolResult,
   normalizeMistralOverflow,
   OVERFLOW_PREFIX,
+  SUBAGENT_TURN_LIMIT_STEER,
 } from "../profile/extensions/lib/mistral-compat.ts";
 
 const OVERFLOW_ERROR =
@@ -161,6 +163,7 @@ test("hints never fire for correct cells, other errors, or without Code Mode", (
     [silent, small('await tools.exec_command({cmd: "x"});'), ACTIVE],
     [silent, small('const r = tools.exec_command({cmd: "x"});'), ACTIVE],
     [silent, small('await\n  tools.exec_command({cmd: "x"});'), ACTIVE],
+    [silent, small("const example = '; tools.exec_command({})';"), ACTIVE],
   ];
   for (const [message, producer, activeTools] of cases) {
     assert.equal(
@@ -206,4 +209,34 @@ test("hints are added per request only when recipient and producer are targets",
   }
   const missingModel = contextOf(caller("mistral", "mistral-medium-latest"));
   assert.equal(contextHandler(missingModel, { model: undefined }), undefined);
+});
+
+function steerAfter(limitTurn: AssistantMessage, text = TURN_LIMIT_STEER): ContextEvent {
+  const steer = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: 3 };
+  return { type: "context", messages: [limitTurn, steer] };
+}
+
+test("the steer is extended per request only after a target limit turn sent to a target", () => {
+  assert.equal(SUBAGENT_TURN_LIMIT_STEER, TURN_LIMIT_STEER);
+  const target = { provider: "mistral", id: "mistral-small-latest" };
+  const extended = contextHandler(steerAfter(caller("mistral", "mistral-small-latest")), {
+    model: target,
+  });
+  const last = extended?.messages?.at(-1);
+  const text =
+    last?.role === "user" && Array.isArray(last.content) && last.content[0]?.type === "text"
+      ? last.content[0].text
+      : "";
+  assert.equal(text, TURN_LIMIT_STEER + "\nDo not call more tools.");
+  for (const [provider, id] of NON_TARGETS) {
+    const fromTarget = steerAfter(caller("mistral", "mistral-small-latest"));
+    assert.equal(
+      contextHandler(fromTarget, { model: { provider, id } }),
+      undefined,
+      provider + "/" + id,
+    );
+    assert.equal(contextHandler(steerAfter(caller(provider, id)), { model: target }), undefined);
+  }
+  const other = steerAfter(caller("mistral", "mistral-small-latest"), "Keep going.");
+  assert.equal(contextHandler(other, { model: target }), undefined);
 });
