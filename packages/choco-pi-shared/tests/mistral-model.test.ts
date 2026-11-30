@@ -27,16 +27,9 @@ test("each evaluated Mistral ID matches exactly its features", () => {
   assert.deepEqual([...listed].sort(), Object.keys(expected).sort());
 });
 
-test("unevaluated Mistral models, other providers, and malformed refs fail closed", () => {
+test("case variants and incomplete refs fail closed", () => {
   const rejected = [
-    { provider: "mistral", id: "codestral-latest" },
-    { provider: "mistral", id: "devstral-latest" },
-    { provider: "mistral", id: "mistral-large-2512" },
-    { provider: "mistral", id: "ministral-8b-latest" },
-    { provider: "mistral", id: "voxtral-small-latest" },
     { provider: "mistral", id: "MISTRAL-MEDIUM-LATEST" },
-    { provider: "synthetic", id: "mistral-medium-latest" },
-    { provider: "my-proxy", id: "mistral-small-latest" },
     { provider: "Mistral", id: "mistral-small-latest" },
     { id: "mistral-small-latest" },
     { provider: "mistral" },

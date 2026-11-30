@@ -1,9 +1,3 @@
-/**
- * Allowlist of Mistral models whose compatibility shims were evaluated against the live API.
- * Every Mistral-specific adjustment checks this gate first so that no other provider or model,
- * including unevaluated Mistral models, changes behavior.
- */
-
 export const MISTRAL_PROVIDER = "mistral";
 
 export type MistralFeature = "overflow" | "tool_hints" | "turn_limit";

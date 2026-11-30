@@ -21,7 +21,6 @@ import {
   normalizeMistralOverflow,
 } from "../profile/extensions/lib/mistral-compat.ts";
 
-// The Mistral shims must change nothing for any model other than the evaluated allowlist.
 const FEATURES: MistralFeature[] = ["overflow", "tool_hints", "turn_limit"];
 const ALLOWLIST = new Set(
   FEATURES.flatMap((feature) => [...MISTRAL_TARGETS[feature]].map((id) => "mistral/" + id)),
@@ -32,7 +31,6 @@ async function profileModels() {
     await readFile(new URL("../profile/model-guidance.md", import.meta.url), "utf8"),
   );
   assert.ok(guidance);
-  // An empty agent directory has no override, so this is exactly the repository table.
   const table = await loadModelFallbacks(await mkdtemp(join(tmpdir(), "mistral-isolation-")));
   const routed = new Set<string>([
     ...Object.values(table.tiers).flatMap((tier) => [

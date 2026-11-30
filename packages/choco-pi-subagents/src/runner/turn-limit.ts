@@ -68,7 +68,6 @@ export type TurnLimitSession = Pick<
 
 const TURN_LIMIT_STEER =
   "You have reached your turn limit. Wrap up immediately — provide your final answer now.";
-/** Second steer line, sent only to models in the Mistral `turn_limit` allowlist. */
 const TURN_LIMIT_NO_TOOLS = "Do not call more tools.";
 export const TURN_LIMIT_TOOL_BLOCK_REASON =
   "Turn limit reached: tool calls are disabled. Reply now with your final answer, using only what you already have.";
@@ -194,10 +193,6 @@ function enforceTurnLimit(
   }
 }
 
-/**
- * For allowlisted Mistral children only, refuse tool calls from the second-to-last grace turn on,
- * so the final turn before the hard stop must be an answer. Other models get no hook at all.
- */
 function installMistralToolBlock(
   session: TurnLimitSession,
   options: TurnLimitOptions,

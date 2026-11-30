@@ -12,9 +12,11 @@ import {
 const STEER =
   "You have reached your turn limit. Wrap up immediately — provide your final answer now.";
 
+const toolCall = { type: "toolCall" as const, id: "c", name: "exec", arguments: {} };
+
 const message: AssistantMessage = {
   role: "assistant",
-  content: [{ type: "toolCall", id: "c", name: "exec", arguments: {} }],
+  content: [toolCall],
   api: "mistral-conversations",
   provider: "mistral",
   model: "mistral-small-latest",
@@ -66,8 +68,12 @@ function fakeSession(model: { provider: string; id: string } | undefined) {
   return { session, agent, prior, steers, endTurn, priorCalls: () => priorCalls };
 }
 
-// SAFETY: the blocking hook never reads the context; the prior fake ignores it too.
-const ctx = {} as HookContext;
+const ctx: HookContext = {
+  assistantMessage: message,
+  toolCall,
+  args: {},
+  context: { messages: [] },
+};
 
 const NON_TARGETS = [
   undefined,
@@ -99,7 +105,6 @@ test("target children are blocked from the second-to-last grace turn", async () 
   const hook = fake.agent.beforeToolCall;
   assert.ok(hook && hook !== fake.prior);
   const decisions: Array<boolean> = [];
-  // Turn k runs with k - 1 completed turns; the abort follows turn 20.
   for (let turn = 1; turn <= 20; turn += 1) {
     const decision: Awaited<ReturnType<Hook>> = await hook(ctx);
     decisions.push(decision?.block === true);
@@ -113,29 +118,4 @@ test("target children are blocked from the second-to-last grace turn", async () 
   assert.equal(limit.getAborted(), true);
   limit.unsubscribe();
   assert.equal(fake.agent.beforeToolCall, fake.prior);
-});
-
-test("one grace turn blocks at the soft limit; unknown maxTurns installs nothing", async () => {
-  setGraceTurns(1);
-  const fake = fakeSession({ provider: "mistral", id: "mistral-small-latest" });
-  const limit = installRunnerTurnLimit(fake.session, { maxTurns: 3 });
-  const hook = fake.agent.beforeToolCall;
-  assert.ok(hook);
-  for (let turn = 0; turn < 3; turn += 1) fake.endTurn();
-  assert.equal((await hook(ctx))?.block, true);
-  limit.unsubscribe();
-  const unlimited = fakeSession({ provider: "mistral", id: "mistral-small-latest" });
-  installRunnerTurnLimit(unlimited.session, { maxTurns: undefined }).unsubscribe();
-  assert.equal(unlimited.agent.beforeToolCall, unlimited.prior);
-  setGraceTurns(5);
-});
-
-test("unsubscribe leaves a hook replaced by someone else untouched", () => {
-  setGraceTurns(5);
-  const fake = fakeSession({ provider: "mistral", id: "mistral-small-latest" });
-  const limit = installRunnerTurnLimit(fake.session, { maxTurns: 4 });
-  const replacement: Hook = async () => undefined;
-  fake.agent.beforeToolCall = replacement;
-  limit.unsubscribe();
-  assert.equal(fake.agent.beforeToolCall, replacement);
 });

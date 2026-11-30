@@ -8,7 +8,6 @@ import type {
 import { isMistralTarget, type MistralModelRef } from "@choco-pi/shared/mistral-model";
 import { hintMistralToolResult, normalizeMistralOverflow } from "./lib/mistral-compat.ts";
 
-/** The part of the extension context the handler reads; Pi's `ExtensionContext` satisfies it. */
 export interface MistralCompatContext {
   readonly model: MistralModelRef | undefined;
   readonly sessionManager: { getBranch(): readonly SessionEntry[] };
@@ -22,10 +21,6 @@ function newestAssistant(entries: readonly SessionEntry[]): AssistantMessage | u
   return undefined;
 }
 
-/**
- * Build the `message_end` handler for the evaluated Mistral models only (see @choco-pi/shared/mistral-model).
- * Every other provider and model returns before any work, so their messages are never replaced.
- */
 export function createMistralCompatHandler(getActiveTools: () => readonly string[]) {
   return (event: MessageEndEvent, ctx: MistralCompatContext): MessageEndEventResult | undefined => {
     const message = event.message;

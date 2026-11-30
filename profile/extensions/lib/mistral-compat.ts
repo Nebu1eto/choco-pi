@@ -6,20 +6,14 @@ import {
 import { isMistralTarget } from "@choco-pi/shared/mistral-model";
 import { isString } from "@choco-pi/shared/runtime-values";
 
-/** Mistral's current overflow error: HTTP 400 `invalid_request_prompt_too_long`, `Prompt N > M maximum context length`. */
 export const MISTRAL_OVERFLOW_PATTERN =
   /invalid_request_prompt_too_long|\bprompt \d+ > \d+ maximum context length/i;
 
-/** Prefix matched by pi-ai's generic `/context[_ ]length[_ ]exceeded/i` overflow pattern. */
 export const OVERFLOW_PREFIX = "context_length_exceeded: ";
 
 const MAX_LISTED_TOOLS = 12;
 const UNAWAITED_TOOL_CALL = /^[ \t]*tools\.([A-Za-z_$][\w$]*)[ \t]*\(/m;
 
-/**
- * Rewrite an evaluated Mistral model's overflow error so Pi's overflow detection recognizes it.
- * Returns undefined for every other message, including errors pi-ai already classifies.
- */
 export function normalizeMistralOverflow(message: AssistantMessage): AssistantMessage | undefined {
   if (message.stopReason !== "error") return undefined;
   if (!isMistralTarget({ provider: message.provider, id: message.model }, "overflow"))
@@ -59,17 +53,11 @@ function missingToolHint(name: string, activeTools: readonly string[]): string {
   );
 }
 
-/** Inputs for {@link hintMistralToolResult}; the caller has already gated the session model. */
 export interface ToolHintContext {
   readonly activeTools: readonly string[];
-  /** Newest assistant message on the branch, which issued the tool call. */
   readonly producer: AssistantMessage | undefined;
 }
 
-/**
- * Append a corrective hint to a tool result an evaluated Mistral model caused by misusing Code Mode.
- * Returns undefined unless Code Mode is active and the issuing assistant message is a target model.
- */
 export function hintMistralToolResult(
   message: ToolResultMessage,
   context: ToolHintContext,
