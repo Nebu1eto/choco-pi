@@ -67,8 +67,8 @@ function fakeSession() {
     },
     agent,
   };
-  const endTurn = () => {
-    const message = producer("mistral", "mistral-small-latest");
+  const endTurn = (provider = "mistral", model = "mistral-small-latest") => {
+    const message = producer(provider, model);
     for (const listener of listeners) listener({ type: "turn_end", message, toolResults: [] });
   };
   return { session, agent, prior, steers, endTurn, priorCalls: () => priorCalls };
@@ -85,7 +85,7 @@ test("calls by non-target producers pass through after the threshold, with the o
   setGraceTurns(5);
   const fake = fakeSession();
   const limit = installRunnerTurnLimit(fake.session, { maxTurns: 2 });
-  for (let turn = 0; turn < 6; turn += 1) fake.endTurn();
+  for (let turn = 0; turn < 6; turn += 1) fake.endTurn("anthropic", "claude-opus-5-5");
   const hook = fake.agent.beforeToolCall;
   assert.ok(hook);
   for (const [provider, model] of NON_TARGETS) {
@@ -114,7 +114,7 @@ test("calls by target producers are blocked from the second-to-last grace turn",
   const blockedTurns = decisions.flatMap((blocked, index) => (blocked ? [index + 1] : []));
   assert.deepEqual(blockedTurns, [19, 20]);
   assert.equal(fake.priorCalls(), 18);
-  assert.deepEqual(fake.steers, [STEER]);
+  assert.deepEqual(fake.steers, [STEER + "\nDo not call more tools."]);
   assert.equal(limit.getAborted(), true);
   limit.unsubscribe();
   assert.equal(fake.agent.beforeToolCall, fake.prior);

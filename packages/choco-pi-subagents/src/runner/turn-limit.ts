@@ -134,7 +134,7 @@ function onRunnerTurnEnd(
   if (options.onFinishAttempt && isFinishAttempt(message)) {
     handleFinishAttempt(session, options, state);
   }
-  enforceTurnLimit(session, options, state);
+  enforceTurnLimit(session, options, state, message);
 }
 
 function isFinishAttempt(message: TurnEndMessage): boolean {
@@ -174,13 +174,14 @@ function enforceTurnLimit(
   session: TurnLimitSession,
   options: TurnLimitOptions,
   state: TurnLimitState,
+  message: TurnEndMessage,
 ): void {
   if (options.maxTurns == null) return;
   if (!state.softLimitReached && state.turnCount >= options.maxTurns) {
     state.softLimitReached = true;
-    session.steer(
-      "You have reached your turn limit. Wrap up immediately — provide your final answer now.",
-    );
+    const steer =
+      "You have reached your turn limit. Wrap up immediately — provide your final answer now.";
+    session.steer(isTargetProducer(message) ? steer + "\nDo not call more tools." : steer);
   } else if (state.softLimitReached && state.turnCount >= options.maxTurns + graceTurns) {
     state.aborted = true;
     session.abort();
@@ -213,4 +214,11 @@ function installMistralToolBlock(
   return () => {
     if (agent.beforeToolCall === blocking) agent.beforeToolCall = prior;
   };
+}
+
+function isTargetProducer(message: TurnEndMessage | undefined): boolean {
+  return (
+    message?.role === "assistant" &&
+    isMistralTarget({ provider: message.provider, id: message.model }, "turn_limit")
+  );
 }
