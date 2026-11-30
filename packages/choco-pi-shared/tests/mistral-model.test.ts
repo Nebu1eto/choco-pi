@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isMistralTarget, MISTRAL_TARGETS, type MistralFeature } from "../src/mistral-model.ts";
+import { isMistralTarget, mistralTargetIds, type MistralFeature } from "../src/mistral-model.ts";
 
 const FEATURES: MistralFeature[] = ["overflow", "tool_hints", "turn_limit"];
 const expected = {
@@ -23,8 +23,10 @@ test("each evaluated Mistral ID matches exactly its features", () => {
       );
     }
   }
-  const listed = new Set(FEATURES.flatMap((feature) => [...MISTRAL_TARGETS[feature]]));
+  const listed = new Set(FEATURES.flatMap((feature) => mistralTargetIds(feature)));
   assert.deepEqual([...listed].sort(), Object.keys(expected).sort());
+  mistralTargetIds("overflow").push("codestral-latest");
+  assert.equal(isMistralTarget({ provider: "mistral", id: "codestral-latest" }, "overflow"), false);
 });
 
 test("case variants and incomplete refs fail closed", () => {

@@ -12,7 +12,7 @@ export const MISTRAL_OVERFLOW_PATTERN =
 export const OVERFLOW_PREFIX = "context_length_exceeded: ";
 
 const MAX_LISTED_TOOLS = 12;
-const UNAWAITED_TOOL_CALL = /^[ \t]*tools\.([A-Za-z_$][\w$]*)[ \t]*\(/m;
+const UNAWAITED_TOOL_CALL = /(?:^|[;{}])\s*tools\.([A-Za-z_$][\w$]*)\s*\(/;
 
 export function normalizeMistralOverflow(message: AssistantMessage): AssistantMessage | undefined {
   if (message.stopReason !== "error") return undefined;

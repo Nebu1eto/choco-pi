@@ -6,8 +6,11 @@ import {
   type AssistantMessage,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { createMistralCompatHandler } from "../profile/extensions/mistral-compat.ts";
+import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import {
+  createMistralContextHandler,
+  handleMistralMessageEnd,
+} from "../profile/extensions/mistral-compat.ts";
 import {
   hintMistralToolResult,
   normalizeMistralOverflow,
@@ -157,6 +160,7 @@ test("hints never fire for correct cells, other errors, or without Code Mode", (
     [result("exec", "Script completed\nhello", false), small(UNAWAITED), ACTIVE],
     [silent, small('await tools.exec_command({cmd: "x"});'), ACTIVE],
     [silent, small('const r = tools.exec_command({cmd: "x"});'), ACTIVE],
+    [silent, small('await\n  tools.exec_command({cmd: "x"});'), ACTIVE],
   ];
   for (const [message, producer, activeTools] of cases) {
     assert.equal(
@@ -167,59 +171,39 @@ test("hints never fire for correct cells, other errors, or without Code Mode", (
   }
 });
 
-const handler = createMistralCompatHandler(() => ACTIVE);
+const contextHandler = createMistralContextHandler(() => ACTIVE);
 
-function branch(producer: AssistantMessage): SessionEntry[] {
-  return [{ type: "message", id: "a", parentId: null, timestamp: "t", message: producer }];
+function contextOf(producer: AssistantMessage): ContextEvent {
+  return { type: "context", messages: [producer, result("bash", "Tool bash not found", true)] };
 }
 
-test("the extension replaces messages only for target sessions and target producers", () => {
-  const target = { provider: "mistral", id: "mistral-medium-latest" };
+test("message_end rewrites overflow errors and leaves tool results alone", () => {
+  const overflow = assistant("mistral", "mistral-medium-latest");
+  assert.ok(handleMistralMessageEnd({ type: "message_end", message: overflow }));
   const bashResult = result("bash", "Tool bash not found", true);
-  const targetBranch = branch(caller("mistral", "mistral-medium-latest"));
-  assert.ok(
-    handler(
-      { type: "message_end", message: bashResult },
-      { model: target, sessionManager: { getBranch: () => targetBranch } },
-    ),
-  );
-  assert.ok(
-    handler(
-      { type: "message_end", message: assistant("mistral", "mistral-medium-latest") },
-      { model: target, sessionManager: { getBranch: () => [] } },
-    ),
-  );
+  assert.equal(handleMistralMessageEnd({ type: "message_end", message: bashResult }), undefined);
+});
+
+test("hints are added per request only when recipient and producer are targets", () => {
+  const target = { provider: "mistral", id: "mistral-medium-latest" };
+  const hinted = contextHandler(contextOf(caller("mistral", "mistral-medium-latest")), {
+    model: target,
+  });
+  const last = hinted?.messages?.at(-1);
+  const text =
+    last?.role === "toolResult" && last.content[0]?.type === "text" ? last.content[0].text : "";
+  assert.match(text, /^Tool bash not found\n\[hint\] /);
   for (const [provider, id] of NON_TARGETS) {
-    const other = { provider, id };
-    const otherBranch = branch(caller(provider, id));
-    let walked = false;
-    const sessionManager = { getBranch: () => ((walked = true), otherBranch) };
+    const event = contextOf(caller("mistral", "mistral-medium-latest"));
+    const before = JSON.stringify(event.messages);
     assert.equal(
-      handler({ type: "message_end", message: bashResult }, { model: other, sessionManager }),
+      contextHandler(event, { model: { provider, id } }),
       undefined,
+      provider + "/" + id,
     );
-    assert.equal(
-      handler(
-        { type: "message_end", message: assistant(provider, id) },
-        { model: other, sessionManager },
-      ),
-      undefined,
-    );
-    assert.equal(walked, false, "non-target sessions never read the branch");
+    assert.equal(JSON.stringify(event.messages), before);
+    assert.equal(contextHandler(contextOf(caller(provider, id)), { model: target }), undefined);
   }
-  const switched = branch(caller("anthropic", "claude-opus-5-5"));
-  assert.equal(
-    handler(
-      { type: "message_end", message: bashResult },
-      { model: target, sessionManager: { getBranch: () => switched } },
-    ),
-    undefined,
-  );
-  assert.equal(
-    handler(
-      { type: "message_end", message: bashResult },
-      { model: undefined, sessionManager: { getBranch: () => targetBranch } },
-    ),
-    undefined,
-  );
+  const missingModel = contextOf(caller("mistral", "mistral-medium-latest"));
+  assert.equal(contextHandler(missingModel, { model: undefined }), undefined);
 });

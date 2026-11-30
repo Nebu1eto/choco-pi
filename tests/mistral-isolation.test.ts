@@ -7,7 +7,7 @@ import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai"
 import type { AgentSessionEventListener } from "@earendil-works/pi-coding-agent";
 import {
   isMistralTarget,
-  MISTRAL_TARGETS,
+  mistralTargetIds,
   type MistralFeature,
 } from "@choco-pi/shared/mistral-model";
 import {
@@ -20,10 +20,11 @@ import {
   hintMistralToolResult,
   normalizeMistralOverflow,
 } from "../profile/extensions/lib/mistral-compat.ts";
+import { createMistralContextHandler } from "../profile/extensions/mistral-compat.ts";
 
 const FEATURES: MistralFeature[] = ["overflow", "tool_hints", "turn_limit"];
 const ALLOWLIST = new Set(
-  FEATURES.flatMap((feature) => [...MISTRAL_TARGETS[feature]].map((id) => "mistral/" + id)),
+  FEATURES.flatMap((feature) => mistralTargetIds(feature).map((id) => "mistral/" + id)),
 );
 
 async function profileModels() {
@@ -91,17 +92,16 @@ async function assertUnchanged(key: string): Promise<void> {
     errorMessage: OVERFLOW,
   };
   assert.equal(normalizeMistralOverflow(overflow), undefined, key);
+  const toolCall = {
+    type: "toolCall" as const,
+    id: "c1",
+    name: "exec",
+    arguments: { code: 'tools.exec_command({cmd: "x"});' },
+  };
   const producer: AssistantMessage = {
     ...base,
     stopReason: "toolUse",
-    content: [
-      {
-        type: "toolCall",
-        id: "c1",
-        name: "exec",
-        arguments: { code: 'tools.exec_command({cmd: "x"});' },
-      },
-    ],
+    content: [toolCall],
   };
   const results: ToolResultMessage[] = [
     {
@@ -127,11 +127,18 @@ async function assertUnchanged(key: string): Promise<void> {
       undefined,
       key,
     );
+    const targetProducer = { ...producer, provider: "mistral", model: "mistral-medium-latest" };
+    const handler = createMistralContextHandler(() => ["exec", "wait"]);
+    const event = { type: "context" as const, messages: [targetProducer, message] };
+    assert.equal(handler(event, { model: { provider, id } }), undefined, key);
   }
   const listeners = new Set<AgentSessionEventListener>();
   const steers: string[] = [];
-  const prior: NonNullable<NonNullable<TurnLimitSession["agent"]>["beforeToolCall"]> = async () =>
-    undefined;
+  let priorCalls = 0;
+  const prior: NonNullable<NonNullable<TurnLimitSession["agent"]>["beforeToolCall"]> = async () => {
+    priorCalls += 1;
+    return undefined;
+  };
   const agent: NonNullable<TurnLimitSession["agent"]> = { beforeToolCall: prior };
   const session: TurnLimitSession = {
     subscribe: (listener: AgentSessionEventListener) => {
@@ -144,12 +151,14 @@ async function assertUnchanged(key: string): Promise<void> {
     abort: async () => {},
     clearQueue: () => ({ steering: [], followUp: [] }),
     agent,
-    model: { provider, id },
   };
   const limit = installRunnerTurnLimit(session, { maxTurns: 1 });
-  assert.equal(agent.beforeToolCall, prior, key);
-  for (const listener of listeners)
-    listener({ type: "turn_end", message: producer, toolResults: [] });
+  for (let turn = 0; turn < 6; turn += 1)
+    for (const listener of listeners)
+      listener({ type: "turn_end", message: producer, toolResults: [] });
+  const call = { assistantMessage: producer, toolCall, args: {}, context: { messages: [] } };
+  assert.equal(await agent.beforeToolCall?.(call), undefined, key);
+  assert.equal(priorCalls, 1, key);
   assert.deepEqual(
     steers,
     ["You have reached your turn limit. Wrap up immediately — provide your final answer now."],

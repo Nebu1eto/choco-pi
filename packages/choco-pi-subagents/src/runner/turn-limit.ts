@@ -1,5 +1,5 @@
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { isMistralTarget, type MistralModelRef } from "@choco-pi/shared/mistral-model";
+import { isMistralTarget } from "@choco-pi/shared/mistral-model";
 import { getAgentConfig } from "../agent-types.ts";
 
 let defaultMaxTurns: number | undefined;
@@ -63,12 +63,8 @@ export type TurnLimitSession = Pick<
   "subscribe" | "steer" | "abort" | "clearQueue"
 > & {
   readonly agent?: Pick<AgentSession["agent"], "beforeToolCall">;
-  readonly model?: MistralModelRef;
 };
 
-const TURN_LIMIT_STEER =
-  "You have reached your turn limit. Wrap up immediately — provide your final answer now.";
-const TURN_LIMIT_NO_TOOLS = "Do not call more tools.";
 export const TURN_LIMIT_TOOL_BLOCK_REASON =
   "Turn limit reached: tool calls are disabled. Reply now with your final answer, using only what you already have.";
 
@@ -183,9 +179,7 @@ function enforceTurnLimit(
   if (!state.softLimitReached && state.turnCount >= options.maxTurns) {
     state.softLimitReached = true;
     session.steer(
-      isMistralTarget(session.model, "turn_limit")
-        ? TURN_LIMIT_STEER + "\n" + TURN_LIMIT_NO_TOOLS
-        : TURN_LIMIT_STEER,
+      "You have reached your turn limit. Wrap up immediately — provide your final answer now.",
     );
   } else if (state.softLimitReached && state.turnCount >= options.maxTurns + graceTurns) {
     state.aborted = true;
@@ -199,16 +193,17 @@ function installMistralToolBlock(
   state: TurnLimitState,
 ): () => void {
   const agent = session.agent;
-  if (!agent || options.maxTurns == null || !isMistralTarget(session.model, "turn_limit")) {
+  if (!agent || options.maxTurns == null) {
     return () => {};
   }
   const maxTurns = options.maxTurns;
   const prior = agent.beforeToolCall;
   const blocking: NonNullable<typeof prior> = async (context, signal) => {
+    const producer = context.assistantMessage;
     if (
       state.softLimitReached &&
       state.turnCount >= maxTurns + Math.max(0, graceTurns - 2) &&
-      isMistralTarget(session.model, "turn_limit")
+      isMistralTarget({ provider: producer.provider, id: producer.model }, "turn_limit")
     ) {
       return { block: true, reason: TURN_LIMIT_TOOL_BLOCK_REASON };
     }

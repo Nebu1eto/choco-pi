@@ -1,4 +1,4 @@
-export const MISTRAL_PROVIDER = "mistral";
+const MISTRAL_PROVIDER = "mistral";
 
 export type MistralFeature = "overflow" | "tool_hints" | "turn_limit";
 
@@ -10,7 +10,7 @@ const MEDIUM_3_5 = [
 ] as const;
 const SMALL_2603 = ["mistral-small-latest", "mistral-small-2603"] as const;
 
-export const MISTRAL_TARGETS = {
+const TARGETS = {
   overflow: new Set<string>([...LARGE_4, ...MEDIUM_3_5, ...SMALL_2603]),
   tool_hints: new Set<string>([...MEDIUM_3_5, ...SMALL_2603]),
   turn_limit: new Set<string>([...MEDIUM_3_5, ...SMALL_2603]),
@@ -28,5 +28,10 @@ export function isMistralTarget(
   feature: MistralFeature,
 ): boolean {
   if (model?.provider !== MISTRAL_PROVIDER || model.id === undefined) return false;
-  return MISTRAL_TARGETS[feature].has(model.id);
+  return TARGETS[feature].has(model.id);
+}
+
+/** The allowlisted model IDs for a feature, as a new array that does not alias the allowlist. */
+export function mistralTargetIds(feature: MistralFeature): string[] {
+  return [...TARGETS[feature]];
 }
