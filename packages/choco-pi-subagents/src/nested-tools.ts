@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { bool, int, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
-import type { QueuedInputDisposition } from "./agent-message.ts";
+import type { ReplyResolution, ReplyWaitRequest, ReplyWaitResult } from "./messaging.ts";
 import {
   buildAgentRegistry,
   getAgentConfigIn,
@@ -30,7 +30,6 @@ import {
   resolveAgentInvocationConfig,
 } from "./invocation-config.ts";
 import { SUBAGENT_DEPTH_CEILING } from "./limits.ts";
-import { formatSteerMessage, getAgentIdentity } from "./messaging.ts";
 import { resolveModel } from "./model-resolver.ts";
 import { ensureEnabledModels } from "./enabled-models.ts";
 import { checkModelScope, isWithinModelScope } from "./model-scope.ts";
@@ -63,6 +62,7 @@ import type {
   ModelProvenance,
   ThinkingLevel,
 } from "./types.ts";
+import { isRunningStatus } from "./types.ts";
 import { addUsage } from "./usage.ts";
 import { isWorktreeIsolationEnabled } from "./worktree.ts";
 import {
@@ -94,7 +94,6 @@ export function setMaxSubagentDepth(n: number): void {
 const NESTED_TOOL_NAMES = [
   "Agent",
   "get_subagent_result",
-  "steer_subagent",
   "stop_subagent",
   "set_subagent_fast_mode",
   "set_subagent_daybreak",
@@ -161,6 +160,11 @@ export interface NestedAgentManager {
   getDormant?(id: string): JournalAgentSnapshot | undefined;
   markDormantResultConsumed?(id: string): boolean;
   journalRecord?(id: string): boolean;
+  awaitReply?(
+    request: ReplyWaitRequest,
+    deliver: (requestId: string) => Promise<string | undefined>,
+  ): Promise<ReplyWaitResult>;
+  resolvePendingReply?(resolution: ReplyResolution): string | undefined;
   resume(
     id: string,
     prompt: string,
@@ -208,7 +212,7 @@ export function resolveOwnedRecord(
   for (const record of manager.listAgents()) {
     if (!ownsRecord(record, parentAgentId)) continue;
     if (record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
-    if (record.status === "running" || record.status === "queued") return record;
+    if (isRunningStatus(record.status) || record.status === "queued") return record;
     if (fallback === undefined || record.startedAt > fallback.startedAt) fallback = record;
   }
   return fallback;
@@ -254,7 +258,7 @@ function formatRecord(record: AgentRecord, position: ResultPosition): string {
   if (record.status === "error") {
     return `Agent failed: ${record.error ?? "unknown error"}${partialOutputSuffix(record)}`;
   }
-  if (record.status === "queued" || record.status === "running") {
+  if (record.status === "queued" || isRunningStatus(record.status)) {
     return `Agent ${record.id} is ${record.status}.`;
   }
   if (record.status === "waiting_for_reset") {
@@ -360,7 +364,7 @@ export async function createNestedSubagentTools(
           name: opt(
             str({
               description:
-                "Callers SHOULD name every spawn with a distinct short kebab-case goal label: `role-goal`, one to three dash-joined words (e.g. `implementer-limits-core` or `reviewer-e2e-validation`). It becomes the alias, agent_message/steering address, and fleet label. With `resume`, supplying `name` explicitly renames that existing alias; omitting `name` preserves it. Collisions are globally auto-numbered, and allowed characters are letters, digits, `_`, and `-`.",
+                "Callers SHOULD name every spawn with a distinct short kebab-case goal label: `role-goal`, one to three dash-joined words (e.g. `implementer-limits-core` or `reviewer-e2e-validation`). It becomes the alias, agent_message address, and fleet label. With `resume`, supplying `name` explicitly renames that existing alias; omitting `name` preserves it. Collisions are globally auto-numbered, and allowed characters are letters, digits, `_`, and `-`.",
             }),
           ),
           subagent_type: str({
@@ -459,13 +463,13 @@ export async function createNestedSubagentTools(
           );
         }
         if (
-          existing.status === "running" ||
+          isRunningStatus(existing.status) ||
           existing.status === "queued" ||
           existing.status === "waiting_for_reset"
         ) {
           return textResult(
             `Nested agent "${params.resume}" is still ${existing.status} — it can only be resumed once its current run finishes.\n` +
-              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it a message mid-run.`,
+              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it a message mid-run.`,
             true,
           );
         }
@@ -695,10 +699,12 @@ export async function createNestedSubagentTools(
           });
           attachTranscript(id);
           const record = context.manager.getRecord(id);
+          const alias = record?.alias ?? record?.handle;
           return textResult(
             `${admission.notice}${modelNote}Nested agent started in background. Agent ID: ${id}\n` +
+              (alias === undefined ? "" : `Agent alias: @${alias}\n`) +
               modelLine +
-              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it a message mid-run.`,
+              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it a message mid-run.`,
             false,
             record ? buildRecordDetails(record, true) : {},
           );
@@ -780,7 +786,7 @@ export async function createNestedSubagentTools(
           if (
             outcome === "timed-out" &&
             (record.status === "queued" ||
-              record.status === "running" ||
+              isRunningStatus(record.status) ||
               record.status === "waiting_for_reset")
           ) {
             return textResult(formatResultReadTimeout(record.id, record.status));
@@ -812,78 +818,8 @@ export async function createNestedSubagentTools(
     },
   });
 
-  const steerTool = defineTool({
-    name: NESTED_TOOL_NAMES[2],
-    label: "Steer Nested Agent",
-    renderCall: delegationRenderers.renderCall,
-    renderResult: delegationRenderers.renderResult,
-    description:
-      "Send an agent-authored MESSAGE envelope to a running or queued nested agent you own. It interrupts the agent after its current tool execution and only works while the agent is running or queued.",
-    parameters: hostParams(
-      obj(
-        {
-          agent_id: str(),
-          message: str(),
-        },
-        { open: true },
-      ),
-    ),
-    execute: async (_toolCallId, params) => {
-      const record = resolveOwnedRecord(context.manager, context.parentAgentId, params.agent_id);
-      if (record === undefined) {
-        return unknownChildResult(
-          context.manager,
-          context.parentAgentId,
-          "Running or queued nested agent not found or not owned by this parent",
-          params.agent_id,
-        );
-      }
-      if (record.status !== "running" && record.status !== "queued") {
-        return textResult(
-          `Running or queued nested agent not found or not owned by this parent: "${params.agent_id}".`,
-          true,
-        );
-      }
-      const sender = context.manager.getRecord(context.parentAgentId);
-      if (!sender) {
-        return textResult(`Calling agent not found: "${context.parentAgentId}".`, true);
-      }
-      const envelope = formatSteerMessage(getAgentIdentity(sender), params.message);
-      if (!record.session) {
-        if (!record.pendingSteers) record.pendingSteers = [];
-        record.pendingSteers.push(envelope);
-        return textResult(
-          `Steering message queued for nested agent ${params.agent_id}.`,
-          false,
-          buildRecordDetails(record),
-        );
-      }
-      let disposition: QueuedInputDisposition;
-      try {
-        disposition = await record.session.steer(envelope);
-      } catch (err) {
-        return textResult(
-          `Failed to steer nested agent: ${err instanceof Error ? err.message : String(err)}`,
-          true,
-        );
-      }
-      if (disposition === "handled") {
-        return textResult(
-          `Steering message to nested agent ${params.agent_id} was handled by an input handler in its session and was not queued; its model will not receive it as a message.`,
-          false,
-          buildRecordDetails(record),
-        );
-      }
-      return textResult(
-        `Steering message sent to nested agent ${params.agent_id}.`,
-        false,
-        buildRecordDetails(record),
-      );
-    },
-  });
-
   const stopTool = defineTool({
-    name: NESTED_TOOL_NAMES[3],
+    name: NESTED_TOOL_NAMES[2],
     label: "Stop Nested Agent",
     description: "Stop a running or queued nested agent owned by this parent.",
     parameters: hostParams(
@@ -905,7 +841,7 @@ export async function createNestedSubagentTools(
         );
       }
       if (
-        record.status !== "running" &&
+        !isRunningStatus(record.status) &&
         record.status !== "queued" &&
         record.status !== "waiting_for_reset"
       ) {
@@ -925,7 +861,7 @@ export async function createNestedSubagentTools(
   });
 
   const fastModeTool = defineTool({
-    name: NESTED_TOOL_NAMES[4],
+    name: NESTED_TOOL_NAMES[3],
     label: "Set Descendant Fast Mode",
     description:
       "Enable or disable fast mode for a running or queued descendant owned by this agent.",
@@ -954,7 +890,7 @@ export async function createNestedSubagentTools(
   });
 
   const daybreakTool = defineTool({
-    name: NESTED_TOOL_NAMES[5],
+    name: NESTED_TOOL_NAMES[4],
     label: "Set Descendant Daybreak",
     description:
       "Enable or disable Daybreak for a running or queued descendant owned by this agent.",
@@ -982,5 +918,5 @@ export async function createNestedSubagentTools(
     },
   });
 
-  return [agentTool, resultTool, steerTool, stopTool, fastModeTool, daybreakTool];
+  return [agentTool, resultTool, stopTool, fastModeTool, daybreakTool];
 }

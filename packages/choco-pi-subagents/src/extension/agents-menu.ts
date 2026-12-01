@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { showSchedulesMenu } from "../ui/schedule-menu.ts";
 import type { AgentConfig, AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { type SettingItem, SettingsList, Container, Text, Spacer } from "@earendil-works/pi-tui";
 import { describeRoleDeclaration } from "../invocation-config.ts";
 import { pickAgentType, BACK, headlessConversationNotice } from "../ui/headless-menus.ts";
@@ -62,7 +63,9 @@ export function installAgentsMenu(pi: ExtensionAPI, rt: SubagentsRuntime) {
 
     const agents = rt.core.manager.listAgents().filter((a) => !a.parentAgentId);
     if (agents.length > 0) {
-      const running = agents.filter((a) => a.status === "running" || a.status === "queued").length;
+      const running = agents.filter(
+        (a) => isRunningStatus(a.status) || a.status === "queued",
+      ).length;
       const done = agents.filter((a) => a.status === "completed" || a.status === "steered").length;
       options.push(`Running agents (${agents.length}) — ${running} running, ${done} done`);
     }

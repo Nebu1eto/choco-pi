@@ -132,7 +132,7 @@ test("root failure results set isError for not-found and invalid input", async (
       ["set_subagent_fast_mode", { agent_id: missing, enabled: true }],
       ["set_subagent_daybreak", { agent_id: missing, enabled: true }],
       ["get_subagent_result", { agent_id: missing }],
-      ["steer_subagent", { agent_id: missing, message: "hi" }],
+      ["agent_message", { to: missing, message: "hi" }],
       ["stop_subagent", { agent_id: missing }],
     ];
     for (const [name, params] of cases) {
@@ -144,7 +144,7 @@ test("root failure results set isError for not-found and invalid input", async (
   });
 });
 
-test("root steer_subagent accepts a queued agent and rejects a settled one", async () => {
+test("root agent_message holds for a queued agent and rejects a settled one", async () => {
   await withRootTools("tool-error-steer", async (tools, context, pi) => {
     const manager = managerRegistry()[Symbol.for("pi-subagents:manager")];
     assert.ok(manager);
@@ -160,23 +160,23 @@ test("root steer_subagent accepts a queued agent and rejects a settled one", asy
     const queued = manager.getRecord(queuedId);
     assert.equal(queued?.status, "queued");
 
-    const steered = await call(tools, context, "steer_subagent", {
-      agent_id: queuedId,
+    const steered = await call(tools, context, "agent_message", {
+      to: queuedId,
       message: "use the other approach",
     });
     assert.equal(isErrorResult(steered), false, resultText(steered));
-    assert.match(resultText(steered), /queued for agent/);
+    assert.match(resultText(steered), /held for/);
     assert.equal(queued?.pendingSteers?.length, 1);
 
     await manager.waitForAll();
     assert.notEqual(queued?.status, "running");
     assert.notEqual(queued?.status, "queued");
-    const settled = await call(tools, context, "steer_subagent", {
-      agent_id: queuedId,
+    const settled = await call(tools, context, "agent_message", {
+      to: queuedId,
       message: "too late",
     });
     assert.equal(isErrorResult(settled), true);
-    assert.match(resultText(settled), /not running or queued/);
+    assert.match(resultText(settled), /already finished/);
   });
 });
 
@@ -227,37 +227,6 @@ async function nestedTools(records: AgentRecord[]) {
     configCwd: process.cwd(),
   });
 }
-
-test("nested steer_subagent queues for a queued child and rejects a settled one", async () => {
-  const parent = nestedRecord("parent", { handle: "parent" });
-  const queued = nestedRecord("queued-child", { parentAgentId: "parent", status: "queued" });
-  const done = nestedRecord("done-child", { parentAgentId: "parent", status: "completed" });
-  const steer = (await nestedTools([parent, queued, done])).find(
-    (t) => t.name === "steer_subagent",
-  );
-  assert.ok(steer);
-  const context = toolContext(asExtensionContext({ cwd: process.cwd() }));
-
-  const accepted = await steer.execute(
-    "steer-queued",
-    { agent_id: queued.id, message: "hi" },
-    undefined,
-    undefined,
-    context,
-  );
-  assert.equal(accepted.isError, false, resultText(accepted));
-  assert.match(resultText(accepted), /queued for nested agent/);
-  assert.equal(queued.pendingSteers?.length, 1);
-
-  const refused = await steer.execute(
-    "steer-done",
-    { agent_id: done.id, message: "hi" },
-    undefined,
-    undefined,
-    context,
-  );
-  assert.equal(refused.isError, true);
-});
 
 test("nested Agent schema rejects an unknown thinking level", async () => {
   const agent = (await nestedTools([nestedRecord("parent")])).find((t) => t.name === "Agent");

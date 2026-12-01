@@ -54,6 +54,7 @@ export function installNotifications(pi: ExtensionAPI, rt: SubagentsRuntime) {
       return record.status !== "running" &&
         record.status !== "queued" &&
         record.status !== "waiting_for_reset" &&
+        record.status !== "waiting_for_reply" &&
         record.status !== "interrupted"
         ? record
         : undefined;

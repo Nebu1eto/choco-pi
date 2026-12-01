@@ -17,9 +17,11 @@ of [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents)
 ## What it provides
 
 The `Agent` tool (foreground, `run_in_background`, and `resume`),
-`get_subagent_result`, `steer_subagent`, `stop_subagent`, `agent_message`,
+`get_subagent_result`, `stop_subagent`, `agent_message` (a subagent may block on
+a QUESTION with `wait_for_reply` until the recipient answers with `reply_to`),
 `subagent_limits`, `set_subagent_fast_mode`, `set_subagent_daybreak`, the
-root-only read-only `subagent_tree` and `get_subagent_status` views of every
+read-only `subagent_tree` (every child also gets one scoped to its own root
+session, marking itself `<- you`) and root-only `get_subagent_status` views of every
 record including nested descendants (they never consume results), the
 `workflow_run`, `workflow_update`, `get_workflow_result`, and `workflow_cancel`
 workflow tools, `@handle` prompt mentions, the `/agents` command tree, the

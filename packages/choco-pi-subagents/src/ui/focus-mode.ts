@@ -2,6 +2,7 @@ import { isCanonicalCodexSubscriptionModel } from "@choco-pi/shared/codex-model"
 import type { AgentSession, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, Key, matchesKey, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import type { AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { decideSessionFastMode, snapshotFastMode } from "../fast-mode-bridge.ts";
 import { getSessionDaybreak, snapshotDaybreak } from "../daybreak-bridge.ts";
 import type { AgentActivity, Theme } from "./agent-widget.ts";
@@ -544,7 +545,7 @@ export class FocusedAgentController {
     const { record } = active;
     const label = focusLabel(record);
     editor.setText("");
-    const running = record.status === "running" || record.status === "queued";
+    const running = isRunningStatus(record.status) || record.status === "queued";
     const stopped = running ? this.manager.abort(record.id) : false;
     this.unfocus();
     if (stopped) {
@@ -560,7 +561,7 @@ export class FocusedAgentController {
     if (!active || !message) return;
 
     const { record } = active;
-    if (record.status !== "running" && record.status !== "queued") {
+    if (!isRunningStatus(record.status) && record.status !== "queued") {
       if (record.session) {
         record.resultConsumed = false;
         editor.addToHistory?.(text);

@@ -1,4 +1,5 @@
 import type { AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import type { ExtensionContext, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type ReviewTicket, issueExemptTicket } from "../review-rounds.ts";
 import { resolveJoinMode } from "../invocation-config.ts";
@@ -165,7 +166,7 @@ export function installBackgroundResume(pi: ExtensionAPI, rt: SubagentsRuntime) 
       if (
         !ctx ||
         !existing?.session ||
-        existing.status === "running" ||
+        isRunningStatus(existing.status) ||
         existing.status === "queued"
       )
         return;

@@ -13,8 +13,6 @@ import { hostParams } from "../src/schema-bridge.ts";
 
 import { type AgentMessageRecord, deliverAgentMessage } from "../src/agent-message.ts";
 import { createMentionCloneAgentTool } from "../src/mention-clone.ts";
-import { createNestedSubagentTools, type NestedAgentManager } from "../src/nested-tools.ts";
-import type { AgentRecord } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
 
 const consumeAllInput: ExtensionFactory = (pi) => {
@@ -91,85 +89,6 @@ test("agent_message keeps the steered wording when Pi queues the message", async
   assert.equal(steering.length, 1);
   assert.equal(emitted.length, 1);
   assert.equal(emitted[0]?.channel, "subagents:message");
-});
-
-function record(id: string, overrides: Partial<AgentRecord> = {}): AgentRecord {
-  return {
-    id,
-    type: "general-purpose",
-    description: id,
-    status: "running",
-    toolUses: 0,
-    startedAt: 1,
-    lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
-    compactionCount: 0,
-    ...overrides,
-  };
-}
-
-async function steerNestedRealSession(factories: readonly ExtensionFactory[]) {
-  const fixture = await createSdkFixture(undefined, factories);
-  const parent = record("nested-parent", { handle: "nested-parent" });
-  const child = record("nested-child", {
-    handle: "nested-child",
-    parentAgentId: parent.id,
-    session: fixture.session,
-  });
-  const records = new Map([
-    [parent.id, parent],
-    [child.id, child],
-  ]);
-  const manager: NestedAgentManager = {
-    spawn: () => assert.fail("steering must not spawn"),
-    spawnAndWait: () => assert.fail("steering must not spawn and wait"),
-    getRecord: (id) => records.get(id),
-    listAgents: () => [parent, child],
-    getActiveCount: () => 1,
-    getScheduledActiveCount: () => 1,
-    getMaxConcurrent: () => 4,
-    abort: () => false,
-    resume: async () => undefined,
-  };
-  try {
-    const steerTool = (
-      await createNestedSubagentTools({
-        manager,
-        pi: fixture.pi,
-        parentAgentId: parent.id,
-        depth: 1,
-        maxSubagentDepth: 3,
-        allowedSubagents: "all",
-        configCwd: process.cwd(),
-      })
-    ).find((tool) => tool.name === "steer_subagent");
-    assert.ok(steerTool, "the nested tool set must include steer_subagent");
-    const result = await steerTool.execute(
-      "steer-call",
-      { agent_id: child.id, message: "status?" },
-      undefined,
-      undefined,
-      fixture.session.extensionRunner.createToolContext("steer-call", undefined),
-    );
-    return { result, steering: [...fixture.session.getSteeringMessages()] };
-  } finally {
-    fixture.session.dispose();
-  }
-}
-
-test("steer_subagent reports a handler-consumed message as handled, not sent", async () => {
-  const { result, steering } = await steerNestedRealSession([consumeAllInput]);
-  const text = resultText(result);
-  assert.equal(result.isError, false);
-  assert.match(text, /handled by an input handler/);
-  assert.doesNotMatch(text, /sent to nested agent/);
-  assert.deepEqual(steering, []);
-});
-
-test("steer_subagent keeps the sent wording when Pi queues the message", async () => {
-  const { result, steering } = await steerNestedRealSession([]);
-  assert.equal(result.isError, false);
-  assert.equal(resultText(result), "Steering message sent to nested agent nested-child.");
-  assert.equal(steering.length, 1);
 });
 
 test("the mention clone runs the Agent tool on the main session with the clone call's tools", async () => {

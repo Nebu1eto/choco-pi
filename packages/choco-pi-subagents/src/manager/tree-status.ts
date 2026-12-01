@@ -7,6 +7,7 @@ import {
   OPENAI_SIGN_IN_FAST_REASON,
 } from "../openai-sign-in.ts";
 import type { AgentRecord, AgentTombstone, MentionResolution } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { occupiesPoolSlot, ownsUnsettledGeneration, type ManagerState } from "./state.ts";
 import { scheduleJournal } from "./revival-journal.ts";
 import { removeRecord } from "./stop-cancellation.ts";
@@ -19,7 +20,7 @@ export function steer(mgr: ManagerState, id: string, message: string): boolean {
     scheduleJournal(mgr, record);
     return true;
   }
-  if (record.status !== "running" && record.status !== "queued") return false;
+  if (!isRunningStatus(record.status) && record.status !== "queued") return false;
   if (record.cancellation?.generation === (record.resultGeneration ?? 1)) return false;
   if (record.session) {
     record.session.steer(message).catch(() => {});
@@ -36,7 +37,7 @@ export function getRecord(mgr: ManagerState, id: string): AgentRecord | undefine
 
 export function disposeSettledRecord(mgr: ManagerState, id: string): boolean {
   const record = mgr.agents.get(id);
-  if (!record || record.status === "running" || record.status === "queued") return false;
+  if (!record || isRunningStatus(record.status) || record.status === "queued") return false;
   if (record.terminalResultGeneration !== record.resultGeneration) return false;
   removeRecord(mgr, id, record);
   return true;
@@ -71,7 +72,8 @@ export function resolveMention(mgr: ManagerState, name: string): MentionResoluti
   for (const record of mgr.agents.values()) {
     if (record.parentAgentId !== undefined) continue;
     if (record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
-    if (record.status === "running" || record.status === "queued") return { kind: "live", record };
+    if (isRunningStatus(record.status) || record.status === "queued")
+      return { kind: "live", record };
     if (!fallback || record.startedAt > fallback.startedAt) fallback = record;
   }
   if (fallback) return { kind: "live", record: fallback };
@@ -111,7 +113,8 @@ export function getScheduledActiveCount(mgr: ManagerState): number {
     (record) =>
       ownsUnsettledGeneration(record) &&
       occupiesPoolSlot(record) &&
-      record.status !== "waiting_for_reset",
+      record.status !== "waiting_for_reset" &&
+      record.status !== "waiting_for_reply",
   ).length;
 }
 

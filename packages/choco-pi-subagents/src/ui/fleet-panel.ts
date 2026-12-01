@@ -14,6 +14,7 @@ import { isSessionCompacting } from "../compaction-activity.ts";
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
 import { countFailedDescendants } from "../subagent-tree.ts";
 import type { AgentRecord, WidgetMode } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { formatResetAt } from "../usage-limit-seam.ts";
 import { getLifetimeTotal, getSessionContextPercent } from "../usage.ts";
 import { buildAgentTree, type AgentTreeRow } from "./agent-tree.ts";
@@ -388,7 +389,7 @@ export class FleetPanel {
       records
         .filter((record) => {
           if (
-            record.status === "running" ||
+            isRunningStatus(record.status) ||
             record.status === "queued" ||
             record.status === "waiting_for_reset" ||
             record.id === this.viewingAgentId ||
@@ -729,7 +730,7 @@ export class FleetPanel {
     if (!this.ui) return;
     const records = this.manager.listAgents();
     const hasActive = records.some(
-      (record) => record.status === "running" || record.status === "queued",
+      (record) => isRunningStatus(record.status) || record.status === "queued",
     );
     let text: string | undefined;
     if (hasActive) {
@@ -762,7 +763,7 @@ export class FleetPanel {
       this.isMainCompacting() ||
       this.manager
         .listAgents()
-        .some((record) => record.status === "running" && isSessionCompacting(record.session));
+        .some((record) => isRunningStatus(record.status) && isSessionCompacting(record.session));
     const text = compacting ? COMPACTION_STATUS_TEXT : undefined;
     if (text === this.lastCompactionStatus) return;
     this.ui.setStatus(COMPACTION_STATUS_KEY, text);
@@ -910,11 +911,12 @@ export class FleetPanel {
         ? theme.fg("error", ` error: ${sanitizeStopError(record.error)}`)
         : record.status === "waiting_for_reset"
           ? theme.fg("warning", ` paused until ${formatResetAt(record.usageLimit?.resetAt)}`)
-          : "";
-    const status =
-      record.status === "running"
-        ? theme.fg("accent", SPINNER[this.frame % SPINNER.length])
-        : theme.fg("dim", `[${record.status}]`);
+          : record.status === "waiting_for_reply"
+            ? theme.fg("warning", " waiting for reply")
+            : "";
+    const status = isRunningStatus(record.status)
+      ? theme.fg("accent", SPINNER[this.frame % SPINNER.length])
+      : theme.fg("dim", `[${record.status}]`);
     const left = `  ${this.bullet(rosterIndex, selectedIndex, theme)} ${treePrefix}${status} ${sideTag}${workflowTag}${name}  ${record.description}${errorText}`;
     const usage = this.agentActivity.get(record.id)?.lifetimeUsage ?? record.lifetimeUsage;
     const elapsed = (record.completedAt ?? Date.now()) - record.startedAt;
@@ -923,7 +925,7 @@ export class FleetPanel {
       `${formatFleetElapsed(elapsed)} · ${formatFleetTokens(getLifetimeTotal(usage))}`,
     );
     const compacting =
-      record.status === "running" && isSessionCompacting(record.session)
+      isRunningStatus(record.status) && isSessionCompacting(record.session)
         ? `${theme.fg("warning", COMPACTING_MARKER)} `
         : "";
     const right = compacting + stats;
@@ -931,7 +933,7 @@ export class FleetPanel {
   }
 
   private showDetail(record: AgentRecord): boolean {
-    if (record.status !== "running") return false;
+    if (!isRunningStatus(record.status)) return false;
     const mode = this.widgetMode();
     return mode === "all" || (mode === "background" && record.isBackground !== false);
   }

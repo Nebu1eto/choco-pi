@@ -233,9 +233,9 @@ function streamFixture(model: Model<any>, context: Context, options?: SimpleStre
   if (!hasToolResult(context, "hardening_child_started_barrier")) {
     return completeTool(model, "hardening_child_started_barrier", {});
   }
-  if (!hasToolResult(context, "steer_subagent")) {
-    return completeTool(model, "steer_subagent", {
-      agent_id: captureChildId(context),
+  if (!hasToolResult(context, "agent_message")) {
+    return completeTool(model, "agent_message", {
+      to: captureChildId(context),
       message: "HARDENING_QUEUED_STEER: this must be discarded by external abort.",
     });
   }

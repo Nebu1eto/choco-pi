@@ -22,6 +22,7 @@ import {
   unregisterScratchRoot,
 } from "@choco-pi/shared/scratch-path";
 import { createAgentMessageTool } from "../agent-message.ts";
+import { createScopedSubagentTreeTool } from "../subagent-tree.ts";
 import {
   BUILTIN_TOOL_NAMES,
   getAgentConfig,
@@ -59,6 +60,7 @@ import {
 import {
   buildAgentPrompt,
   buildReadOnlySideConversationPrompt,
+  type AgentIdentityAnchor,
   type PromptExtras,
   type ToolSurface,
 } from "../prompts.ts";
@@ -148,6 +150,7 @@ export interface RunOptions {
   fastModeGeneration?: number;
   daybreak?: DaybreakSnapshot;
   daybreakGeneration?: number;
+  identity?: AgentIdentityAnchor;
 }
 
 export interface RunResult {
@@ -336,6 +339,9 @@ export async function prepareAgentResourceLoader(
   if (parentSessionId) extras.scratchLine = scratchPromptLine(parentSessionId);
   if (options.worktreeBase) extras.worktreeBase = options.worktreeBase;
   if (options.readOnly) extras.readOnly = true;
+  if (options.identity !== undefined) {
+    extras.identity = { ...options.identity, maxDepth: effectiveMaxDepth };
+  }
   if (loadedSkills !== undefined && loadedSkills.length > 0) extras.skillBlocks = loadedSkills;
   if (loadedMemoryBlock !== undefined) extras.memoryBlock = loadedMemoryBlock;
 
@@ -655,6 +661,10 @@ export async function createAndBindChildSession(
           manager: options.nestedRuntime.manager,
           pi: options.pi,
           senderAgentId: options.nestedRuntime.parentAgentId,
+        }),
+        createScopedSubagentTreeTool({
+          manager: options.nestedRuntime.manager,
+          agentId: options.nestedRuntime.parentAgentId,
         }),
       ]
     : [];

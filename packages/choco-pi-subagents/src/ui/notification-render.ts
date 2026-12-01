@@ -3,7 +3,7 @@ import { bool, compile, obj, oneOf, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import { formatProviderLabel } from "../../../choco-pi-ui/extensions/zentui/model-display.ts";
 import { renderAgentName } from "../agent-color.ts";
-import { parseAgentMessage } from "../messaging.ts";
+import { AGENT_MESSAGE_TYPES, parseAgentMessage } from "../messaging.ts";
 import type { NotificationDetails } from "../types.ts";
 import { formatResetAt } from "../usage-limit-seam.ts";
 import {
@@ -30,7 +30,7 @@ const SubagentMessageNotificationSchema = obj(
   {
     from: str(),
     to: str(),
-    type: oneOf(["MESSAGE", "TASK", "FINAL"]),
+    type: oneOf(AGENT_MESSAGE_TYPES),
     queued: bool(),
   },
   { open: true },

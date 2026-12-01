@@ -10,6 +10,7 @@ import {
   type SpawnTypeResolution,
 } from "../agent-types.ts";
 import type { AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import type { AgentActivity, Theme } from "./agent-widget.ts";
 import { ConversationViewer, VIEWPORT_HEIGHT_PCT } from "./conversation-viewer.ts";
 import { describeAgentResult, headlessConversationNotice } from "./headless-menus.ts";
@@ -195,7 +196,7 @@ export class SideConversationController {
 
   private reply(record: AgentRecord, message: string): void {
     record.resultConsumed = false;
-    if (record.status === "running" || record.status === "queued") {
+    if (isRunningStatus(record.status) || record.status === "queued") {
       if (this.manager.steer(record.id, message)) {
         this.options.onSteered?.(record.id, message);
       }

@@ -1,13 +1,52 @@
 export const ROOT_AGENT_PATH = "/root";
 
-export const AGENT_MESSAGE_TYPES = ["MESSAGE", "TASK", "FINAL"] as const;
+export const AGENT_MESSAGE_TYPES = ["MESSAGE", "TASK", "FINAL", "QUESTION", "REPLY"] as const;
 export type AgentMessageType = (typeof AGENT_MESSAGE_TYPES)[number];
+
+export const DEFAULT_REPLY_TIMEOUT_MS = 90_000;
+export const MIN_REPLY_TIMEOUT_MS = 1_000;
+export const MAX_REPLY_TIMEOUT_MS = 300_000;
+export const VALID_REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidRequestId(value: string): boolean {
+  return VALID_REQUEST_ID_PATTERN.test(value);
+}
+
+export interface AgentMessageMetadata {
+  requestId?: string;
+  replyTo?: string;
+  expectsReply?: boolean;
+}
+
+export interface ReplyWaitRequest {
+  requesterId: string;
+  responderId: string;
+  responderAddress: string;
+  timeoutMs: number;
+}
+
+export type ReplyWaitOutcome =
+  | { kind: "replied"; requestId: string; from: string; message: string }
+  | { kind: "timeout"; requestId: string }
+  | { kind: "cancelled"; requestId: string; cause: string }
+  | { kind: "responder_ended"; requestId: string; status: string }
+  | { kind: "undeliverable"; requestId: string; error: string };
+
+export type ReplyWaitResult = ReplyWaitOutcome | { kind: "rejected"; error: string };
+
+export interface ReplyResolution {
+  requesterId: string;
+  responderId: string;
+  responderIdentity: string;
+  replyTo?: string;
+  message: string;
+}
 
 export type ParsedAgentMessage = {
   from: string;
   type: AgentMessageType;
   body: string;
-};
+} & AgentMessageMetadata;
 
 export interface MessagingRecord {
   id: string;
@@ -113,42 +152,54 @@ export function resolveMessageRecipient<T extends MessagingRecord>(
   };
 }
 
+function sanitizeAttributeValue(value: string): string {
+  return value.replace(/["\r\n]/g, "");
+}
+
 export function formatAgentMessage(
   senderIdentity: string,
   text: string,
   type: AgentMessageType = "MESSAGE",
+  metadata: AgentMessageMetadata = {},
 ): string {
   const neutralizedText = text.replace(/<(\/?agent-message)/gi, "<\u200B$1");
-  return `<agent-message from="${senderIdentity}" type="${type}">\n${neutralizedText}\n</agent-message>`;
+  const attributes = [
+    metadata.requestId === undefined
+      ? ""
+      : ` request_id="${sanitizeAttributeValue(metadata.requestId)}"`,
+    metadata.replyTo === undefined ? "" : ` reply_to="${sanitizeAttributeValue(metadata.replyTo)}"`,
+    metadata.expectsReply === true ? ' expects_reply="true"' : "",
+  ].join("");
+  return `<agent-message from="${senderIdentity}" type="${type}"${attributes}>\n${neutralizedText}\n</agent-message>`;
+}
+
+function isAgentMessageType(value: string): value is AgentMessageType {
+  return AGENT_MESSAGE_TYPES.some((type) => type === value);
 }
 
 export function parseAgentMessage(text: string): ParsedAgentMessage | undefined {
   const match =
-    /^<agent-message from="([^"\r\n]+)" type="(MESSAGE|TASK|FINAL)">\r?\n([\s\S]*)\r?\n<\/agent-message>$/.exec(
+    /^<agent-message from="([^"\r\n]+)" type="([A-Z]+)"((?: [a-z_]+="[^"\r\n]*")*)>\r?\n([\s\S]*)\r?\n<\/agent-message>$/.exec(
       text,
     );
   if (!match) return undefined;
   const type = match[2];
-  if (type !== "MESSAGE" && type !== "TASK" && type !== "FINAL") return undefined;
-  return {
-    from: match[1],
-    type,
-    body: match[3],
-  };
-}
-
-export function formatSteerMessage(senderIdentity: string, text: string): string {
-  return formatAgentMessage(senderIdentity, text, "MESSAGE");
+  if (!isAgentMessageType(type)) return undefined;
+  const parsed: ParsedAgentMessage = { from: match[1], type, body: match[4] };
+  for (const attribute of match[3].matchAll(/ ([a-z_]+)="([^"\r\n]*)"/g)) {
+    if (attribute[1] === "request_id") parsed.requestId = attribute[2];
+    else if (attribute[1] === "reply_to") parsed.replyTo = attribute[2];
+    else if (attribute[1] === "expects_reply") parsed.expectsReply = attribute[2] === "true";
+  }
+  return parsed;
 }
 
 export type MessageDeliveryClass = "running" | "queued" | "closing" | "finished";
 
 export function classifyMessageDelivery(record: MessagingRecord): MessageDeliveryClass {
   const generation = record.resultGeneration ?? 1;
-  const active =
-    record.status === "running" ||
-    record.status === "queued" ||
-    record.status === "waiting_for_reset";
+  const running = record.status === "running" || record.status === "waiting_for_reply";
+  const active = running || record.status === "queued" || record.status === "waiting_for_reset";
   if (
     active &&
     record.cancellation?.generation === generation &&
@@ -156,7 +207,7 @@ export function classifyMessageDelivery(record: MessagingRecord): MessageDeliver
   ) {
     return "closing";
   }
-  if (record.status === "running" && record.session !== undefined) return "running";
+  if (running && record.session !== undefined) return "running";
   if (active) return "queued";
   return "finished";
 }

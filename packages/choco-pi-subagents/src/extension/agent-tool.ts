@@ -31,7 +31,12 @@ import {
 import { thinkingLevelSchema } from "../workflow.ts";
 import { isWorktreeIsolationEnabled } from "../worktree.ts";
 import { delegationRenderers, buildRecordDetails, buildDetails } from "../delegation-render.ts";
-import type { SubagentType, AgentRecord, AgentInvocation } from "../types.ts";
+import {
+  isRunningStatus,
+  type SubagentType,
+  type AgentRecord,
+  type AgentInvocation,
+} from "../types.ts";
 import {
   getDisplayName,
   buildInvocationTags,
@@ -477,10 +482,10 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
         if (!existing || existing.parentAgentId) {
           return textResult(`Agent not found: "${params.resume}".`);
         }
-        if (existing.status === "running" || existing.status === "queued") {
+        if (isRunningStatus(existing.status) || existing.status === "queued") {
           return textResult(
             `Agent "${params.resume}" is still ${existing.status} — it can only be resumed once its current run finishes.\n` +
-              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it a message mid-run.`,
+              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it a message mid-run.`,
           );
         }
         if (existing.status === "waiting_for_reset") {
@@ -542,7 +547,7 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
                 ? `Position: queued (cap ${formatConcurrencyCap(rt.core.manager.getMaxConcurrent())})\n`
                 : "") +
               `\nYou will be notified when this agent completes.\n` +
-              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it messages.`,
+              `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it messages.`,
             buildRecordDetails(record, true, true),
           );
         }
@@ -682,9 +687,11 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
         });
 
         const isQueued = record?.status === "queued";
+        const alias = record?.alias ?? record?.handle;
         return textResult(
           `${reviewNotice}${fallbackNote}Agent ${isQueued ? "queued" : "started"} in background.\n` +
             `Agent ID: ${id}\n` +
+            (alias === undefined ? "" : `Agent alias: @${alias}\n`) +
             `Type: ${displayName}\n` +
             `Description: ${params.description}\n` +
             modelLine +
@@ -693,7 +700,7 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
               ? `Position: queued (cap ${formatConcurrencyCap(rt.core.manager.getMaxConcurrent())})\n`
               : "") +
             `\nYou will be notified when this agent completes.\n` +
-            `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it messages.\n` +
+            `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it messages.\n` +
             `Do not duplicate this agent's work.`,
           record
             ? buildRecordDetails(record, true)

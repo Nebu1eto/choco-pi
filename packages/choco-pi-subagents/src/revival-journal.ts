@@ -158,6 +158,7 @@ export const JournalAgentSnapshotSchema = obj(
     error: opt(str()),
     steers: opt(arr(str())),
     inMemorySession: opt(bool()),
+    interruptedReplyRequestId: opt(str()),
   },
   { open: true },
 );
@@ -278,6 +279,7 @@ const JOURNAL_DATA_FIELDS: JournalWhitelist = {
     error: null,
     steers: null,
     inMemorySession: null,
+    interruptedReplyRequestId: null,
   },
 };
 
@@ -305,7 +307,7 @@ export type JournalSnapshotWithMeta = SubagentJournalData & {
 };
 
 export function journalStatusOf(status: AgentRecord["status"]): JournalAgentStatus {
-  return status;
+  return status === "waiting_for_reply" ? "running" : status;
 }
 
 export function journalClassificationOf(
@@ -460,6 +462,7 @@ export function buildJournalData(input: JournalDataInput): SubagentJournalData {
       steers:
         agent.steers === undefined || agent.steers.length === 0 ? undefined : [...agent.steers],
       inMemorySession: agent.inMemorySession,
+      interruptedReplyRequestId: agent.interruptedReplyRequestId,
     },
   };
   let serialized: JournalJson;
@@ -547,6 +550,7 @@ export function buildInterruptionPrompt(input: {
   unclean: boolean | undefined;
   steers: readonly string[];
   children?: readonly InterruptedChildRun[];
+  interruptedReplyRequestId?: string;
 }): string {
   const cause =
     input.unclean === undefined
@@ -559,6 +563,12 @@ export function buildInterruptionPrompt(input: {
     "Your last tool call may have run partly or fully. Before repeating any action with side effects, check the current state of the files or system it touched.",
     "Then continue the original task from where it stopped.",
   ];
+  if (input.interruptedReplyRequestId !== undefined) {
+    lines.push(
+      "",
+      `Your earlier agent_message question (request ${input.interruptedReplyRequestId}) received no reply before the interruption. Ask again if you still need the answer, or continue with a safe, bounded assumption.`,
+    );
+  }
   const children = input.children ?? [];
   if (children.length > 0) {
     lines.push(

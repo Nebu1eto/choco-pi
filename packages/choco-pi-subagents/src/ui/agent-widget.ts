@@ -77,6 +77,7 @@ export interface AgentDetails {
     | "watchdog_stopped"
     | "error"
     | "waiting_for_reset"
+    | "waiting_for_reply"
     | "interrupted"
     | "background";
   activity?: string;

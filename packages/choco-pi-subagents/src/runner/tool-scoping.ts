@@ -26,7 +26,6 @@ import { extensionCanonicalNames } from "./extension-selection.ts";
 export const SUBAGENT_TOOL_NAMES = {
   AGENT: "Agent",
   GET_RESULT: "get_subagent_result",
-  STEER: "steer_subagent",
   STOP: "stop_subagent",
   SET_FAST: "set_subagent_fast_mode",
   SET_DAYBREAK: "set_subagent_daybreak",

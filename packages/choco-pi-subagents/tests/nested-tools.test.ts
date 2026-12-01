@@ -200,7 +200,7 @@ test("nested resume forwards alias rename and refuses live records actionably", 
   assert.equal(resumeCalls, 1, "live pre-check never reaches the manager resume boundary");
   assert.match(
     refused.content[0]?.type === "text" ? refused.content[0].text : "",
-    /continue other work.*terminal completion notification.*exactly once with get_subagent_result.*steer_subagent/is,
+    /continue other work.*terminal completion notification.*exactly once with get_subagent_result.*agent_message/is,
   );
 });
 
@@ -493,7 +493,7 @@ test("nested get/stop/resume resolve an owned child by alias and list children w
       return scout;
     },
   };
-  const [agentTool, resultTool, , stopTool] = await createNestedSubagentTools({
+  const [agentTool, resultTool, stopTool] = await createNestedSubagentTools({
     manager,
     pi: fixture.pi,
     parentAgentId: parent.id,

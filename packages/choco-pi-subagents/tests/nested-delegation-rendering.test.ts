@@ -148,7 +148,7 @@ for (const background of [false, true]) {
       assert.ok(
         text.endsWith(
           background
-            ? `\n${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it a message mid-run.`
+            ? `\n${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it a message mid-run.`
             : "\nCard output.",
         ),
         text,
@@ -169,17 +169,16 @@ for (const background of [false, true]) {
   });
 }
 
-test("root active result retrieval and steering render settled text", async (t) => {
+test("root active result retrieval renders settled text", async (t) => {
   const child = recordFixture("root-child");
   child.status = "running";
   child.resultGeneration = 1;
   t.mock.method(AgentManager.prototype, "getRecord", (id: string) =>
     id === child.id ? child : undefined,
   );
-  t.mock.method(AgentManager.prototype, "steer", () => true);
   const fixture = await createSdkFixture(undefined, [subagentsExtension]);
   try {
-    for (const name of ["get_subagent_result", "steer_subagent"]) {
+    for (const name of ["get_subagent_result"]) {
       const tool = fixture.session.extensionRunner.getToolDefinition(name);
       assert.ok(tool);
       const result = await tool.execute(
@@ -196,12 +195,12 @@ test("root active result retrieval and steering render settled text", async (t) 
   }
 });
 
-test("nested resume, result retrieval, and steering preserve text and attach shared details", async () => {
+test("nested resume and result retrieval preserve text and attach shared details", async () => {
   const fixture = await createSdkFixture();
   try {
     const parent = recordFixture("parent");
     const child = recordFixture("child", parent.id);
-    const [agent, getResult, steer] = await createNestedSubagentTools({
+    const [agent, getResult] = await createNestedSubagentTools({
       manager: managerFixture(parent, child),
       pi: fixture.pi,
       parentAgentId: parent.id,
@@ -246,22 +245,8 @@ test("nested resume, result retrieval, and steering preserve text and attach sha
       toolContext(fixture.ctx),
     );
     assertActiveCard(active, fixture.ctx);
-    const steered = await steer.execute(
-      "steer",
-      { agent_id: child.id, message: "Continue" },
-      undefined,
-      undefined,
-      toolContext(fixture.ctx),
-    );
-    assertActiveCard(steered, fixture.ctx);
-    assert.deepEqual(steered.details, buildRecordDetails(child));
-    assert.deepEqual(steered.content, [
-      { type: "text", text: "Steering message queued for nested agent child." },
-    ]);
-    for (const tool of [getResult, steer]) {
-      assert.equal(tool.renderCall, delegationRenderers.renderCall);
-      assert.equal(tool.renderResult, delegationRenderers.renderResult);
-    }
+    assert.equal(getResult.renderCall, delegationRenderers.renderCall);
+    assert.equal(getResult.renderResult, delegationRenderers.renderResult);
   } finally {
     fixture.session.dispose();
   }

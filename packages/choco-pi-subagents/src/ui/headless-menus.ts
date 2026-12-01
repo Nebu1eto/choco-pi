@@ -1,5 +1,6 @@
 import type { SettingItem } from "@earendil-works/pi-tui";
 import type { AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { selectItem, type SelectUI } from "./select-item.ts";
 
 export interface HeadlessUI extends SelectUI {
@@ -67,7 +68,7 @@ export function describeAgentResult(record: AgentRecord): string {
   const answer = record.result?.trim();
   if (answer) return clip(answer);
   if (record.error) return `Error: ${clip(record.error)}`;
-  return record.status === "running" || record.status === "queued"
+  return isRunningStatus(record.status) || record.status === "queued"
     ? "No answer yet."
     : "No answer was recorded.";
 }

@@ -2,7 +2,12 @@ import { unregisterChildSessionId } from "../child-context.ts";
 import { unregisterScratchRoot } from "@choco-pi/shared/scratch-path";
 import { cleanupChildSessionOwner, emitChildSessionShutdown } from "../child-session-cleanup.ts";
 import { releaseSessionFile } from "../session-file-ownership.ts";
-import type { AgentRecord, StopWorkflowPort, UserStopResult } from "../types.ts";
+import {
+  isRunningStatus,
+  type AgentRecord,
+  type StopWorkflowPort,
+  type UserStopResult,
+} from "../types.ts";
 import { pruneWorktrees } from "../worktree.ts";
 import {
   MAX_TOMBSTONES,
@@ -20,6 +25,7 @@ import { putDormant, retireJournal } from "./revival-journal.ts";
 import { settleParked, cancelUsageLimitWaits } from "./usage-limit-park.ts";
 import { stopQueuedRecord, publishStoppedQueued, drainQueue } from "./admission-queue.ts";
 import { suspendNow } from "./suspend-revival.ts";
+import { cancelAllReplyWaits, settleReplyWaitsForAgent } from "./reply-wait.ts";
 
 export function abort(mgr: ManagerState, id: string): boolean {
   const record = mgr.agents.get(id);
@@ -155,7 +161,7 @@ export function stopRecord(mgr: ManagerState, record: AgentRecord, byUser: boole
     return true;
   }
 
-  if (record.status !== "running") return false;
+  if (record.status !== "running" && record.status !== "waiting_for_reply") return false;
   if (byUser) record.stoppedByUser = true;
   requestCancellation(
     mgr,
@@ -166,6 +172,7 @@ export function stopRecord(mgr: ManagerState, record: AgentRecord, byUser: boole
   );
   transition(mgr, record, "stopped");
   record.completedAt = Date.now();
+  settleReplyWaitsForAgent(mgr, id, "stopped");
   return true;
 }
 
@@ -250,7 +257,7 @@ export function tombstone(mgr: ManagerState, record: AgentRecord): void {
 export function cleanup(mgr: ManagerState) {
   const cutoff = Date.now() - 10 * 60_000;
   for (const [id, record] of mgr.agents) {
-    if (record.status === "running" || record.status === "queued") continue;
+    if (isRunningStatus(record.status) || record.status === "queued") continue;
     if (record.terminalResultGeneration !== record.resultGeneration) continue;
     if ((record.completedAt ?? 0) >= cutoff) continue;
     removeRecord(mgr, id, record);
@@ -259,7 +266,7 @@ export function cleanup(mgr: ManagerState) {
 
 export function clearCompleted(mgr: ManagerState, skipUnconsumed = false): void {
   for (const [id, record] of mgr.agents) {
-    if (record.status === "running" || record.status === "queued") continue;
+    if (isRunningStatus(record.status) || record.status === "queued") continue;
     if (record.terminalResultGeneration !== record.resultGeneration) continue;
     if (skipUnconsumed && !record.resultConsumed) continue;
     removeRecord(mgr, id, record);
@@ -281,7 +288,7 @@ export function abortAll(mgr: ManagerState): number {
   }
   mgr.queue = [];
   for (const record of mgr.agents.values()) {
-    if (record.status === "running") {
+    if (isRunningStatus(record.status)) {
       requestCancellation(
         mgr,
         record,
@@ -291,9 +298,11 @@ export function abortAll(mgr: ManagerState): number {
       );
       transition(mgr, record, "stopped");
       record.completedAt = Date.now();
+      settleReplyWaitsForAgent(mgr, record.id, "stopped");
       count++;
     }
   }
+  cancelAllReplyWaits(mgr, "shutdown");
   return count;
 }
 
@@ -313,6 +322,7 @@ export function dispose(mgr: ManagerState, options?: { suspend?: boolean }) {
   if (options?.suspend === true && !mgr.disposed) suspendNow(mgr);
   mgr.revivalEpoch++;
   mgr.disposed = true;
+  cancelAllReplyWaits(mgr, "shutdown");
   for (const record of mgr.agents.values()) releaseTerminalWaiters(mgr, record, true);
   clearInterval(mgr.cleanupInterval);
   for (const controller of mgr.activeRunBudgets) controller.dispose();

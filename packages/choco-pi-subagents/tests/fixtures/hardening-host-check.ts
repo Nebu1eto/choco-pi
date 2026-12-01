@@ -88,8 +88,8 @@ const started = one(
   "child provider did not start exactly once",
 );
 const steer = one(
-  (entry) => entry.event === "tool_start" && entry.toolName === "steer_subagent",
-  "native steer did not start exactly once",
+  (entry) => entry.event === "tool_start" && entry.toolName === "agent_message",
+  "native agent_message did not start exactly once",
 );
 const aborted = one(
   (entry) => entry.event === "child_provider_aborted",

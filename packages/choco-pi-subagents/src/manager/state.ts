@@ -48,7 +48,9 @@ import {
 } from "../usage-limit-seam.ts";
 import type { WorktreeInfo } from "../worktree.ts";
 import type { NestedAgentManager } from "../nested-tools.ts";
+import type { ReplyWaitOutcome } from "../messaging.ts";
 import { scheduleJournal } from "./revival-journal.ts";
+import { settleReplyWaitsForAgent } from "./reply-wait.ts";
 
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
@@ -178,6 +180,7 @@ export function isUnsettledStatus(status: AgentRecord["status"]): boolean {
   return (
     status === "queued" ||
     status === "running" ||
+    status === "waiting_for_reply" ||
     status === "waiting_for_reset" ||
     status === "interrupted"
   );
@@ -411,6 +414,7 @@ export function bootstrapEstimateOf(session: AgentSession): number {
 export function ownsUnsettledGeneration(record: AgentRecord): boolean {
   return (
     record.status === "running" ||
+    record.status === "waiting_for_reply" ||
     record.status === "queued" ||
     (record.resultGeneration !== undefined &&
       record.terminalResultGeneration !== record.resultGeneration)
@@ -635,6 +639,27 @@ export interface TerminalWaiter {
   release: () => void;
 }
 
+export interface RunSlot {
+  generation: number;
+  held: boolean;
+  retired: boolean;
+}
+
+export interface PendingReply {
+  requestId: string;
+  requesterId: string;
+  responderId: string;
+  responderAddress: string;
+  generation: number;
+  settle(outcome: ReplyWaitOutcome): boolean;
+}
+
+export interface ReplyResumeEntry {
+  requesterId: string;
+  grant(): void;
+  cancel(): void;
+}
+
 export interface ManagerState {
   readonly manager: NestedAgentManager;
   agents: Map<string, AgentRecord>;
@@ -691,6 +716,11 @@ export interface ManagerState {
   terminalWaiters: Map<string, TerminalWaiter[]>;
   revivalEpoch: number;
   closureRechecks: Map<string, Promise<void>>;
+  runSlots: Map<string, RunSlot>;
+  runBudgets: Map<string, RunBudgetController>;
+  pendingReplies: Map<string, PendingReply>;
+  activeWaitByRequester: Map<string, PendingReply>;
+  replyResumeQueue: ReplyResumeEntry[];
 }
 
 export function createManagerState(
@@ -766,7 +796,32 @@ export function createManagerState(
     terminalWaiters: new Map(),
     revivalEpoch: 0,
     closureRechecks: new Map(),
+    runSlots: new Map(),
+    runBudgets: new Map(),
+    pendingReplies: new Map(),
+    activeWaitByRequester: new Map(),
+    replyResumeQueue: [],
   };
+}
+
+export function acquireRunSlot(
+  mgr: ManagerState,
+  id: string,
+  generation: number,
+  occupies: boolean,
+): RunSlot {
+  const slot: RunSlot = { generation, held: occupies, retired: false };
+  if (occupies) mgr.runningBackground++;
+  mgr.runSlots.set(id, slot);
+  return slot;
+}
+
+export function releaseRunSlot(mgr: ManagerState, id: string, slot: RunSlot): void {
+  slot.retired = true;
+  if (mgr.runSlots.get(id) === slot) mgr.runSlots.delete(id);
+  if (!slot.held) return;
+  slot.held = false;
+  mgr.runningBackground--;
 }
 
 export function transition(
@@ -782,6 +837,7 @@ export function publishTerminal(mgr: ManagerState, record: AgentRecord): void {
   publishTerminalResult(record);
   scheduleJournal(mgr, record);
   releaseTerminalWaiters(mgr, record);
+  settleReplyWaitsForAgent(mgr, record.id, record.status);
 }
 
 export function markTerminalConsumed(mgr: ManagerState, record: AgentRecord): void {
@@ -877,7 +933,9 @@ export function armRunBudgets(
 
   const controller = new RunBudgetController(limits, {
     isActive: () =>
-      !mgr.disposed && record.resultGeneration === generation && record.status === "running",
+      !mgr.disposed &&
+      record.resultGeneration === generation &&
+      (record.status === "running" || record.status === "waiting_for_reply"),
     steerConclusion: (
       message = "The idle watchdog detected no tool activity. Conclude now with your current findings in the required output format.",
     ) => {
@@ -903,10 +961,12 @@ export function armRunBudgets(
     },
     onDispose: (disposedController) => {
       mgr.activeRunBudgets.delete(disposedController);
+      if (mgr.runBudgets.get(record.id) === disposedController) mgr.runBudgets.delete(record.id);
     },
   });
   state.controller = controller;
   mgr.activeRunBudgets.add(controller);
+  mgr.runBudgets.set(record.id, controller);
   return state;
 }
 

@@ -1,5 +1,6 @@
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ReviewTicket } from "./review-rounds.ts";
+import type { ReplyResolution, ReplyWaitRequest, ReplyWaitResult } from "./messaging.ts";
 import type { JournalAgentSnapshot } from "./revival-journal.ts";
 import type {
   AgentRecord,
@@ -89,6 +90,7 @@ import {
   cleanup,
 } from "./manager/stop-cancellation.ts";
 import { suspendAll, reviveFromJournal } from "./manager/suspend-revival.ts";
+import { awaitReply, tryResolvePendingReply } from "./manager/reply-wait.ts";
 
 export { ResumeModelError } from "./resume-model-error.ts";
 export {
@@ -310,6 +312,17 @@ export class AgentManager {
 
   steer(id: string, message: string): boolean {
     return steer(this.state, id, message);
+  }
+
+  awaitReply(
+    request: ReplyWaitRequest,
+    deliver: (requestId: string) => Promise<string | undefined>,
+  ): Promise<ReplyWaitResult> {
+    return awaitReply(this.state, request, deliver);
+  }
+
+  resolvePendingReply(resolution: ReplyResolution): string | undefined {
+    return tryResolvePendingReply(this.state, resolution);
   }
 
   getRecord(id: string): AgentRecord | undefined {

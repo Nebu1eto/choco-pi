@@ -62,6 +62,7 @@ export class RunBudgetController {
   private tokenConclusionRequested = false;
   private conclusionRequested = false;
   private disposed = false;
+  private externalWaits = 0;
 
   constructor(limits: RunBudgetLimits, hooks: RunBudgetHooks) {
     this.limits = limits;
@@ -117,6 +118,20 @@ export class RunBudgetController {
     return false;
   }
 
+  enterExternalWait(): void {
+    if (this.disposed) return;
+    this.externalWaits++;
+    if (this.externalWaits !== 1 || this.idleTimer === undefined) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  leaveExternalWait(): void {
+    if (this.externalWaits === 0) return;
+    this.externalWaits--;
+    if (this.externalWaits === 0) this.armIdleTimer();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -143,7 +158,7 @@ export class RunBudgetController {
   }
 
   private armIdleTimer(): void {
-    if (this.limits.idleTimeoutMs === undefined || this.disposed) return;
+    if (this.limits.idleTimeoutMs === undefined || this.disposed || this.externalWaits > 0) return;
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.idleTimer = armTimer(() => {
       if (!this.isActive()) return;

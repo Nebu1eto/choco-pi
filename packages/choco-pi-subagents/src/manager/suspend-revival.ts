@@ -21,6 +21,7 @@ import {
 } from "../session-file-ownership.ts";
 import { probeWorktree } from "../worktree-probe.ts";
 import type { AgentRecord, SubagentType } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import {
   REARM_RESET_GRACE_MS,
   SUSPEND_SETTLE_TIMEOUT_MS,
@@ -121,11 +122,19 @@ export function suspendNow(mgr: ManagerState): SuspendPlanResult {
       } else {
         plans.push({ record, status: "waiting_for_reset", wait: queueEntry.wait, queueEntry });
       }
-    } else if (record.status === "running") {
+    } else if (isRunningStatus(record.status)) {
       plans.push({ record, status: "interrupted" });
     }
   }
-  for (const plan of plans) writeSuspendedJournal(mgr, plan.record, plan.status, plan.wait);
+  for (const plan of plans) {
+    writeSuspendedJournal(
+      mgr,
+      plan.record,
+      plan.status,
+      plan.wait,
+      mgr.activeWaitByRequester.get(plan.record.id)?.requestId,
+    );
+  }
 
   const running: AgentRecord[] = [];
   for (const plan of plans) {
@@ -151,6 +160,8 @@ export function suspendNow(mgr: ManagerState): SuspendPlanResult {
     }
     const hasRun = plan.status === "interrupted" && plan.queueEntry === undefined;
     if (hasRun) {
+      const replyWait = mgr.activeWaitByRequester.get(record.id);
+      replyWait?.settle({ kind: "cancelled", requestId: replyWait.requestId, cause: "suspend" });
       record.pendingSteers = undefined;
       record.abortController?.abort();
       running.push(record);
@@ -726,6 +737,7 @@ export async function reviveFromJournal(
                 unclean: item.clean === undefined ? undefined : !item.clean,
                 steers: item.steers,
                 children,
+                interruptedReplyRequestId: snapshot.interruptedReplyRequestId,
               });
       try {
         startPreparedRevival(mgr, item, context, prompt);

@@ -69,7 +69,11 @@ GRead(h, a, g) == [h EXCEPT !.read[a] = g]
 
 Run(a, g, kind, pc, slot, caller) ==
     [a |-> a, g |-> g, kind |-> kind, pc |-> pc, slot |-> slot, wt |-> FALSE,
-     caller |-> caller, path |-> "then", park |-> TRUE, dec |-> "none"]
+     caller |-> caller, path |-> "then", park |-> TRUE, dec |-> "none",
+     rw |-> "none", rel |-> FALSE]
+
+IsReply(e) == e.kind = "reply"
+HasReply(q) == \E i \in 1..Len(q) : IsReply(q[i])
 
 SetRun(x, y) == (runs \ {x}) \cup {y}
 
@@ -107,17 +111,36 @@ StartResumeFx(a, r, rs, p) ==
      runs |-> rs \cup {Run(a, r[a].gen, "bg", "runner", TRUE, "bg")},
      pool |-> p + 1]
 
-\* drainQueue(): one synchronous loop.
-RECURSIVE DrainLoop(_, _, _, _)
-DrainLoop(q, r, rs, p) ==
+RECURSIVE GrantReplies(_, _, _, _)
+GrantReplies(q, r, rs, p) ==
+    LET idx == {i \in 1..Len(q) : IsReply(q[i])} IN
+    IF idx = {} \/ p >= MaxConc
+    THEN [q |-> q, rec |-> r, runs |-> rs, pool |-> p]
+    ELSE LET i    == CHOOSE j \in idx : \A k \in idx : j <= k
+             e    == q[i]
+             rest == SubSeq(q, 1, i - 1) \o SubSeq(q, i + 1, Len(q))
+             held == {x \in rs : x.a = e.a /\ x.g = e.g /\ x.rw = "resuming"}
+         IN IF held = {} \/ r[e.a].gen # e.g \/ r[e.a].cancel = e.g
+            THEN GrantReplies(rest, r, rs, p)
+            ELSE LET x == CHOOSE y \in held : TRUE
+                 IN GrantReplies(rest, r,
+                                 (rs \ {x}) \cup {[x EXCEPT !.slot = TRUE, !.rw = "none"]},
+                                 p + 1)
+
+RECURSIVE DrainQueued(_, _, _, _)
+DrainQueued(q, r, rs, p) ==
     IF q = <<>> \/ p >= MaxConc
     THEN [q |-> q, rec |-> r, runs |-> rs, pool |-> p]
     ELSE LET e == Head(q) IN
          IF r[e.a].st # "queued"
-         THEN DrainLoop(Tail(q), r, rs, p)
+         THEN DrainQueued(Tail(q), r, rs, p)
          ELSE LET s == IF e.kind = "spawn" THEN StartAgentFx(e.a, r, rs, p)
                                            ELSE StartResumeFx(e.a, r, rs, p)
-              IN DrainLoop(Tail(q), s.rec, s.runs, s.pool)
+              IN DrainQueued(Tail(q), s.rec, s.runs, s.pool)
+
+\* drainQueue(): one synchronous loop.
+DrainLoop(q, r, rs, p) ==
+    LET d == GrantReplies(q, r, rs, p) IN DrainQueued(d.q, d.rec, d.runs, d.pool)
 
 Commit(d) == rec' = d.rec /\ runs' = d.runs /\ pool' = d.pool /\ queue' = d.q
 
@@ -125,8 +148,8 @@ Commit(d) == rec' = d.rec /\ runs' = d.runs /\ pool' = d.pool /\ queue' = d.q
 QueueBgFx(a, wake, r) ==
     LET r1 == [r EXCEPT ![a].bg = TRUE, ![a].gen = @ + 1, ![a].cancel = 0,
                         ![a].st = "queued"]
-    IN IF pool >= MaxConc
-       THEN [q |-> Append(queue, [a |-> a, kind |-> "resume", wake |-> wake]),
+    IN IF pool >= MaxConc \/ HasReply(queue)
+       THEN [q |-> Append(queue, [a |-> a, kind |-> "resume", wake |-> wake, g |-> 0]),
              rec |-> r1, runs |-> runs, pool |-> pool]
        ELSE LET s == StartResumeFx(a, r1, runs, pool)
             IN [q |-> queue, rec |-> s.rec, runs |-> s.runs, pool |-> s.pool]
@@ -186,9 +209,9 @@ Spawn(a, fg) ==
     /\ rec[a].st = "none"
     /\ fg => a \in Full
     /\ LET r1 == [rec EXCEPT ![a].gen = 1, ![a].bg = ~fg, ![a].st = "queued"] IN
-       IF ~fg /\ pool >= MaxConc
+       IF ~fg /\ (pool >= MaxConc \/ HasReply(queue))
        THEN /\ rec' = r1
-            /\ queue' = Append(queue, [a |-> a, kind |-> "spawn", wake |-> FALSE])
+            /\ queue' = Append(queue, [a |-> a, kind |-> "spawn", wake |-> FALSE, g |-> 0])
             /\ UNCHANGED <<runs, pool>>
        ELSE LET s == StartAgentFx(a, r1, runs, pool) IN
             /\ rec' = s.rec /\ runs' = s.runs /\ pool' = s.pool
@@ -207,7 +230,7 @@ Stop(a) ==
          [] rec[a].st = "queued" ->
             LET g    == rec[a].gen
                 wake == \E i \in 1..Len(queue) : queue[i].a = a /\ queue[i].wake
-                Keep(e) == e.a # a
+                Keep(e) == e.a # a \/ IsReply(e)
                 \* A post-reset continuation publishes through its finalizer;
                 \* any other queued record through publishStoppedQueued: now,
                 \* or for a verdict-role run after its verdict record
@@ -251,9 +274,15 @@ Stop(a) ==
                   ELSE /\ rec' = r1 /\ gh' = h1
                        /\ UNCHANGED later
          [] rec[a].st = "running" ->
+            LET Waiting(x) == x.a = a /\ x.rw # "none"
+                Clear(x)   == IF Waiting(x) THEN [x EXCEPT !.rw = "none", !.rel = FALSE] ELSE x
+                NotMine(e) == ~(IsReply(e) /\ e.a = a)
+            IN
             /\ rec' = [rec EXCEPT ![a].st = "stopped", ![a].cancel = rec[a].gen]
             /\ gh' = [GWrite(gh, rec, a, rec[a].gen) EXCEPT !.sticky[a] = TRUE]
-            /\ UNCHANGED <<runs, queue, pool, later>>
+            /\ runs' = {Clear(x) : x \in runs}
+            /\ queue' = SelectSeq(queue, NotMine)
+            /\ UNCHANGED <<pool, later>>
 
 \* resume(): the synchronous start after all checks (foreground or background).
 ResumeStartFx(a, mode, r) ==
@@ -460,6 +489,7 @@ ToVerdict(x, path) ==
 RunnerReturns(x, out) ==
     /\ x \in runs
     /\ x.pc = "runner"
+    /\ x.rw = "none" \/ rec[x.a].cancel = x.g
     /\ UNCHANGED <<wakes, switching, later>>
     /\ CASE out = "reject" /\ x.kind = "spawn" ->
             IF x.wt
@@ -573,6 +603,34 @@ Verdict(x, throws) ==
     /\ UNCHANGED <<wakes, switching, later>>
     /\ Finish(x, x.path, throws)
 
+ReplyWait(x) ==
+    /\ x \in runs
+    /\ x.pc = "runner"
+    /\ x.rw = "none"
+    /\ x.a \notin Full
+    /\ rec[x.a].st = "running" /\ rec[x.a].gen = x.g /\ rec[x.a].cancel # x.g
+    /\ UNCHANGED <<wakes, switching, later, gh>>
+    /\ IF x.slot
+       THEN Commit(DrainLoop(queue, rec,
+                             SetRun(x, [x EXCEPT !.rw = "waiting", !.rel = TRUE, !.slot = FALSE]),
+                             IF M("replyWaitKeepsSlot") THEN pool ELSE pool - 1))
+       ELSE /\ runs' = SetRun(x, [x EXCEPT !.rw = "waiting", !.rel = x.slot])
+            /\ UNCHANGED <<rec, queue, pool>>
+
+ReplySettle(x) ==
+    /\ x \in runs
+    /\ x.rw = "waiting"
+    /\ UNCHANGED <<wakes, switching, later, gh>>
+    /\ IF x.rel
+       THEN LET rs == SetRun(x, [x EXCEPT !.rw = "resuming", !.rel = FALSE])
+                q  == Append(queue, [a |-> x.a, kind |-> "reply", wake |-> FALSE, g |-> x.g])
+            IN IF M("replySettleSkipsDrain")
+               THEN /\ runs' = rs /\ queue' = q
+                    /\ UNCHANGED <<rec, pool>>
+               ELSE Commit(DrainLoop(q, rec, rs, pool))
+       ELSE /\ runs' = SetRun(x, [x EXCEPT !.rw = "none"])
+            /\ UNCHANGED <<rec, queue, pool>>
+
 -----------------------------------------------------------------------------
 
 \* Named steps, so TLC traces show which action was taken.
@@ -594,11 +652,14 @@ DoCaller == \E x \in runs : Caller(x)
 DoCleanup == \E x \in runs : Cleanup(x)
 DoFdw == \E x \in runs : Fdw(x)
 DoVerdict == \E x \in runs, th \in Throws : Verdict(x, th)
+DoReplyWait == \E x \in runs : ReplyWait(x)
+DoReplySettle == \E x \in runs : ReplySettle(x)
 
 Next ==
     \/ DoSpawn \/ DoStop \/ DoWakeFire \/ DoReadResult \/ DoResume \/ DoSwitchDone
     \/ DoWakeDone \/ DoLater \/ DoRunnerReturns \/ DoPrepDone \/ DoUnwind \/ DoPref
     \/ DoCorr \/ DoEvalRet \/ DoCaller \/ DoCleanup \/ DoFdw \/ DoVerdict
+    \/ DoReplyWait \/ DoReplySettle
 
 Spec == Init /\ [][Next]_vars
 
@@ -648,6 +709,8 @@ PoolExact == pool = Cardinality({x \in runs : x.slot}) /\ pool <= MaxConc
 
 \* No queued record is stranded while a pool slot is free.
 QueueProgress ==
-    pool < MaxConc => \A i \in 1..Len(queue) : rec[queue[i].a].st # "queued"
+    pool < MaxConc => \A i \in 1..Len(queue) : IsReply(queue[i]) \/ rec[queue[i].a].st # "queued"
+
+ReplyProgress == pool < MaxConc => ~HasReply(queue)
 
 =============================================================================

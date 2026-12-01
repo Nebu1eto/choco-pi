@@ -18,7 +18,7 @@ import {
 } from "@earendil-works/pi-schema";
 import { isSameModelDisabledMessage } from "./model-gate.ts";
 
-export const AGENT_MESSAGE_TYPES = ["MESSAGE", "TASK", "FINAL"] as const;
+export const AGENT_MESSAGE_TYPES = ["MESSAGE", "TASK", "FINAL", "QUESTION", "REPLY"] as const;
 
 export const AgentMessageArgsSchema = obj(
   {

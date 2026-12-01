@@ -234,7 +234,7 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
           ? `Position: queued (cap ${formatConcurrencyCap(rt.core.manager.getMaxConcurrent())})\n`
           : "") +
         `\nYou will be notified when this agent completes.\n` +
-        `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use steer_subagent to send it messages.`,
+        `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it messages.`,
       buildRecordDetails(record, true, true),
     );
   }

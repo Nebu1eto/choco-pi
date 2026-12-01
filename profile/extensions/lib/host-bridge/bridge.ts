@@ -144,6 +144,7 @@ export function mapRecordStatus(status: string, completedAt: number | undefined)
     case "queued":
       return "queued";
     case "running":
+    case "waiting_for_reply":
     case "waiting_for_reset":
     case "interrupted":
       return "running";

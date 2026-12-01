@@ -1,4 +1,5 @@
 import type { AgentRecord } from "./types.ts";
+import { isRunningStatus } from "./types.ts";
 
 export type StopOutcome =
   | { kind: "not_found" }
@@ -14,7 +15,7 @@ export function resolveStopOutcome(record: AgentRecord | undefined): StopOutcome
     record.resultGeneration !== undefined &&
     record.terminalResultGeneration !== record.resultGeneration;
   if (record.status === "waiting_for_reset") return { kind: "stop", record };
-  if (record.status !== "running" && record.status !== "queued") {
+  if (!isRunningStatus(record.status) && record.status !== "queued") {
     return { kind: unpublished ? "pending" : "already_settled", record };
   }
   if (unpublished && record.cancellation?.generation === record.resultGeneration) {

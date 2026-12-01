@@ -22,7 +22,7 @@ import { getDisplayName, formatDuration } from "../ui/agent-widget.ts";
 import { getSessionContextPercent } from "../usage.ts";
 import { getStatusNote, partialOutputSuffix } from "../status-note.ts";
 import { formatResetAt } from "../usage-limit-seam.ts";
-import { formatSteerMessage, ROOT_AGENT_PATH } from "../messaging.ts";
+import { isRunningStatus } from "../types.ts";
 import { resolveStopOutcome } from "../stop-subagent.ts";
 import { errorResult, textResult, formatLifetimeTokens } from "./helpers.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
@@ -202,7 +202,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
             }
             if (
               waitOutcome !== "timed-out" ||
-              (record.status !== "running" &&
+              (!isRunningStatus(record.status) &&
                 record.status !== "queued" &&
                 record.status !== "waiting_for_reset")
             ) {
@@ -252,7 +252,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
           output +=
             `Agent is paused until its provider usage window resets (${formatResetAt(record.usageLimit?.resetAt)}); ` +
             "it resumes on the same model and reports through its completion notification.";
-        } else if (record.status === "running" || record.status === "queued") {
+        } else if (isRunningStatus(record.status) || record.status === "queued") {
           output +=
             waitOutcome === "timed-out"
               ? formatResultReadTimeout(record.id, record.status)
@@ -276,70 +276,6 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
         }
 
         return textResult(output, buildRecordDetails(record));
-      },
-    }),
-  );
-
-  pi.registerTool(
-    defineTool({
-      name: SUBAGENT_TOOL_NAMES.STEER,
-      label: "Steer Agent",
-      renderCall: delegationRenderers.renderCall,
-      renderResult: delegationRenderers.renderResult,
-      description: "Send guidance to a running or queued agent.",
-      promptSnippet: "Redirect a running or queued agent.",
-      parameters: hostParams(
-        obj(
-          {
-            agent_id: str({
-              description: "Running or queued agent ID, handle, or assigned name.",
-            }),
-            message: str({
-              description: "Guidance delivered as an agent MESSAGE.",
-            }),
-          },
-          { open: true },
-        ),
-      ),
-      execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
-        const record = rt.registry.resolveAgentRef(params.agent_id);
-        if (!record || record.parentAgentId) {
-          return errorResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
-        }
-        if (record.status !== "running" && record.status !== "queued") {
-          return errorResult(
-            `Agent "${params.agent_id}" is not running or queued (status: ${record.status}). Cannot steer it.`,
-          );
-        }
-        const envelope = formatSteerMessage(ROOT_AGENT_PATH, params.message);
-        const queuedBeforeSession = !record.session;
-        if (!rt.core.manager.steer(record.id, envelope)) {
-          return errorResult(
-            `Failed to steer agent ${record.id}. It is no longer running or queued, or is being cancelled.`,
-          );
-        }
-        rt.notifications.emitLifecycle("subagents:steered", { id: record.id, message: envelope });
-        if (queuedBeforeSession) {
-          return textResult(
-            `Steering message queued for agent ${record.id}. It will be delivered once the session initializes.`,
-            buildRecordDetails(record),
-          );
-        }
-        const tokens = formatLifetimeTokens(record);
-        const contextPercent = getSessionContextPercent(record.session);
-        const stateParts: string[] = [];
-        if (tokens) stateParts.push(tokens);
-        stateParts.push(`${record.toolUses} tool ${record.toolUses === 1 ? "use" : "uses"}`);
-        if (contextPercent !== null) stateParts.push(`context ${Math.round(contextPercent)}% full`);
-        if (record.compactionCount)
-          stateParts.push(
-            `${record.compactionCount} compaction${record.compactionCount === 1 ? "" : "s"}`,
-          );
-        return textResult(
-          `Steering message sent to agent ${record.id}. The agent will process it after its current tool execution.\n` +
-            `Current state: ${stateParts.join(" · ")}`,
-          buildRecordDetails(record),
-        );
       },
     }),
   );

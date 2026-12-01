@@ -61,6 +61,18 @@
       "expectViolated": ["PublishOnce", "StaleInert", "ReadSeesFinal"]
     },
     {
+      "name": "reply-wait-keeps-slot",
+      "spec": "SubagentRun.tla",
+      "config": "mutations/reply-wait-keeps-slot.cfg",
+      "expectViolated": ["PoolExact"]
+    },
+    {
+      "name": "reply-settle-skips-drain",
+      "spec": "SubagentRun.tla",
+      "config": "mutations/reply-settle-skips-drain.cfg",
+      "expectViolated": ["QueueProgress", "ReplyProgress"]
+    },
+    {
       "name": "dropped-wake-publishes-early",
       "spec": "SubagentRun.tla",
       "config": "mutations/dropped-wake-publishes-early.cfg",

@@ -9,6 +9,7 @@ import {
   describeMention,
 } from "../mention.ts";
 import type { AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { issueExemptTicket } from "../review-rounds.ts";
 import { getOutputTranscriptDefault } from "../output-file.ts";
 import { normalizeMaxTurns, getDefaultMaxTurns } from "../agent-runner.ts";
@@ -59,7 +60,7 @@ export function installMentionInput(pi: ExtensionAPI, rt: SubagentsRuntime) {
       const record = resolved.record;
       const target = `@${record.alias ?? record.handle ?? mention.handle}`;
 
-      if (record.status === "running" || record.status === "queued") {
+      if (isRunningStatus(record.status) || record.status === "queued") {
         record.resultConsumed = false;
         rt.core.manager.journalRecord(record.id);
         rt.core.manager.steer(record.id, mention.message);

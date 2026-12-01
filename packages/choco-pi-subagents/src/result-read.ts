@@ -1,4 +1,5 @@
 import type { AgentRecord } from "./types.ts";
+import { isRunningStatus } from "./types.ts";
 
 export const SUBAGENT_RESULT_WAIT_TIMEOUT_MS = 5_000;
 const QUEUED_RESULT_POLL_MS = 250;
@@ -23,7 +24,7 @@ type ResultReadRecord = Pick<
   | "resultConsumed"
 >;
 
-export type ActiveResultStatus = "queued" | "running" | "waiting_for_reset";
+export type ActiveResultStatus = "queued" | "running" | "waiting_for_reset" | "waiting_for_reply";
 
 export type ResultReadClaim =
   | { kind: "active"; generation: number; status: ActiveResultStatus }
@@ -66,7 +67,7 @@ export function claimSubagentResultRead(
   const generation = currentGeneration(record);
   if (
     record.status === "queued" ||
-    record.status === "running" ||
+    isRunningStatus(record.status) ||
     record.status === "waiting_for_reset"
   ) {
     if (record.activeResultReadGeneration === generation) {
@@ -229,7 +230,7 @@ export async function waitForSubagentResult(
     if (remaining <= 0) return "timed-out";
     await delay(Math.min(queuePollMs, remaining), signal);
   }
-  if (record.status !== "running" && record.status !== "waiting_for_reset") return "settled";
+  if (!isRunningStatus(record.status) && record.status !== "waiting_for_reset") return "settled";
   const remaining = deadline - Date.now();
   if (!record.promise || remaining <= 0) return "timed-out";
   return settleWithin(record.promise, remaining, signal);

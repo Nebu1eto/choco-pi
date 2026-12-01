@@ -17,7 +17,6 @@ import { DEFAULT_AGENTS } from "../src/default-agents.ts";
 import {
   classifyMessageDelivery,
   formatAgentMessage,
-  formatSteerMessage,
   getAgentIdentity,
   type AgentMessageType,
   type MessagingRecord,
@@ -43,7 +42,6 @@ test("child tool gates always admit messaging and deny root-only orchestration",
   for (const name of [
     SUBAGENT_TOOL_NAMES.AGENT,
     SUBAGENT_TOOL_NAMES.GET_RESULT,
-    SUBAGENT_TOOL_NAMES.STEER,
     SUBAGENT_TOOL_NAMES.STOP,
   ]) {
     assert.equal(denied.has(name), true);
@@ -720,12 +718,5 @@ test("delivery classification distinguishes live sessions, queues, unpublished c
       cancellation: { generation: 2 },
     }),
     "finished",
-  );
-});
-
-test("steer_subagent wrapping uses the same MESSAGE envelope", () => {
-  assert.equal(
-    formatSteerMessage("planner", "change direction"),
-    formatAgentMessage("planner", "change direction", "MESSAGE"),
   );
 });

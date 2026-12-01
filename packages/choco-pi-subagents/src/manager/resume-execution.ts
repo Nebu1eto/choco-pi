@@ -37,6 +37,8 @@ import {
   recordRoot,
   requestCancellation,
   armRunBudgets,
+  acquireRunSlot,
+  releaseRunSlot,
   isSuspendedGeneration,
 } from "./state.ts";
 import { recordsVerdict, recordRunVerdict } from "./verdict-recording.ts";
@@ -357,9 +359,7 @@ export function startResume(
   record.startedAt = Date.now();
   const runGeneration = record.resultGeneration ?? 1;
   const resumeProviderKey = (record.session.model?.provider ?? "unknown").toLowerCase();
-  const runTookPoolSlot = occupiesPoolSlot(record);
-  let runPoolSlotHeld = runTookPoolSlot;
-  if (runTookPoolSlot) mgr.runningBackground++;
+  const runSlot = acquireRunSlot(mgr, id, runGeneration, occupiesPoolSlot(record));
   mgr.onStart?.(record);
 
   const abortController = new AbortController();
@@ -389,9 +389,7 @@ export function startResume(
     detachParentSignal = undefined;
   };
   const releaseRunPoolSlot = () => {
-    if (!runPoolSlotHeld) return;
-    runPoolSlotHeld = false;
-    mgr.runningBackground--;
+    releaseRunSlot(mgr, id, runSlot);
   };
   let staleRunSettled = false;
   let currentRunSettled = false;
@@ -655,7 +653,7 @@ export async function resumeDormant(
     }
     const fullPrompt =
       snapshot.status === "interrupted" || snapshot.error === CAPPED_REVIVAL_ERROR
-        ? `${buildInterruptionPrompt({ unclean: undefined, steers: item.steers })}\n\n${prompt}`
+        ? `${buildInterruptionPrompt({ unclean: undefined, steers: item.steers, interruptedReplyRequestId: snapshot.interruptedReplyRequestId })}\n\n${prompt}`
         : prompt;
     try {
       const revived = startPreparedRevival(mgr, item, context, fullPrompt);

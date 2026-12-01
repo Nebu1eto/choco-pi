@@ -13,6 +13,7 @@ import {
 import { registerRpcHandlers } from "../cross-extension-rpc.ts";
 import { createMentionProvider, mentionRoster } from "../ui/agent-mention.ts";
 import { getConfig } from "../agent-types.ts";
+import { ROOT_AGENT_PATH } from "../messaging.ts";
 import {
   printWaitLimitMs,
   PRINT_WAIT_ENV,
@@ -127,6 +128,10 @@ export function installSessionStart(pi: ExtensionAPI, rt: SubagentsRuntime) {
       rt.state.messageNotificationUnsubscribe = pi.events.on("subagents:message", (payload) => {
         const message = parseSubagentMessageNotification(payload);
         if (!message) return;
+        if (message.to === ROOT_AGENT_PATH) {
+          rt.state.programStatus?.hold.expectWake();
+          rt.state.completionDeliveries += 1;
+        }
         const notificationCtx = rt.state.currentCtx;
         if (!notificationCtx?.hasUI) return;
         notificationCtx.ui.notify(

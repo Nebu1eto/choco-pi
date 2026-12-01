@@ -49,6 +49,8 @@ import {
   recordRoot,
   requestCancellation,
   armRunBudgets,
+  acquireRunSlot,
+  releaseRunSlot,
   claimRecordSessionFile,
   isSuspendedGeneration,
   ownsPreparedRun,
@@ -81,6 +83,20 @@ import { getSchedulingMaxConcurrent, drainQueue } from "./admission-queue.ts";
 import { abortOwnedChildren, removeRecord } from "./stop-cancellation.ts";
 import { finishSuspendedRun, armRevivedWait } from "./suspend-revival.ts";
 import { takenHandles } from "./tree-status.ts";
+import type { AgentIdentityAnchor } from "../prompts.ts";
+
+export function identityAnchorFor(mgr: ManagerState, record: AgentRecord): AgentIdentityAnchor {
+  const parent =
+    record.parentAgentId === undefined ? undefined : mgr.agents.get(record.parentAgentId);
+  return {
+    agentId: record.id,
+    alias: record.alias ?? record.handle ?? record.id,
+    type: record.type,
+    depth: record.depth ?? 1,
+    parentId: record.parentAgentId,
+    parentAlias: parent?.alias ?? parent?.handle,
+  };
+}
 
 export function spawn(
   mgr: ManagerState,
@@ -247,7 +263,7 @@ export function spawnWith(
   if (
     occupiesPoolSlot(record) &&
     !options.bypassQueue &&
-    mgr.runningBackground >= getSchedulingMaxConcurrent(mgr)
+    (mgr.runningBackground >= getSchedulingMaxConcurrent(mgr) || mgr.replyResumeQueue.length > 0)
   ) {
     mgr.queue.push({
       id,
@@ -356,9 +372,7 @@ export function startAgent(
   record.startedAt = Date.now();
   const runGeneration = record.resultGeneration ?? 1;
   const isWakeRun = mgr.wakeRuns.get(id) === runGeneration;
-  const runTookPoolSlot = occupiesPoolSlot(record);
-  let runPoolSlotHeld = runTookPoolSlot;
-  if (runTookPoolSlot) mgr.runningBackground++;
+  const runSlot = acquireRunSlot(mgr, id, runGeneration, occupiesPoolSlot(record));
   mgr.onStart?.(record);
 
   let detachParentSignal: (() => void) | undefined;
@@ -386,9 +400,7 @@ export function startAgent(
     detachParentSignal = undefined;
   };
   const releaseRunPoolSlot = () => {
-    if (!runPoolSlotHeld) return;
-    runPoolSlotHeld = false;
-    mgr.runningBackground--;
+    releaseRunSlot(mgr, id, runSlot);
   };
   let staleRunSettled = false;
   let currentRunSettled = false;
@@ -476,6 +488,7 @@ export function startAgent(
         depth: record.depth ?? 1,
         maxSubagentDepth: record.maxSubagentDepth,
       },
+      identity: identityAnchorFor(mgr, record),
       fastMode: fastModeInitialization,
       fastModeGeneration: runGeneration,
       daybreak: daybreakInitialization,
@@ -840,7 +853,7 @@ export function dependencyCompletionGuard(
     if (
       mgr.disposed ||
       record.resultGeneration !== generation ||
-      record.status !== "running" ||
+      (record.status !== "running" && record.status !== "waiting_for_reply") ||
       record.cancellation?.generation === generation
     )
       return undefined;
@@ -849,13 +862,14 @@ export function dependencyCompletionGuard(
       if (child.parentAgentId !== record.id) continue;
       if (
         child.status === "running" ||
+        child.status === "waiting_for_reply" ||
         child.status === "queued" ||
         child.status === "waiting_for_reset"
       ) {
         pending.push({
           id: child.id,
           handle: child.handle,
-          status: child.status,
+          status: child.status === "waiting_for_reply" ? "running" : child.status,
         });
       }
     }

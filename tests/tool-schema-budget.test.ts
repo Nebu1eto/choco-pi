@@ -180,7 +180,6 @@ const FIRST_PARTY_TOOL_INVENTORY = new Map<string, readonly string[]>([
       "subagent_tree",
       "get_subagent_status",
       "get_subagent_result",
-      "steer_subagent",
       "stop_subagent",
     ],
   ],

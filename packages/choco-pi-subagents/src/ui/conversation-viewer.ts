@@ -38,6 +38,7 @@ import { renderAgentName } from "../agent-color.ts";
 import { extractText } from "../context.ts";
 import { parseAgentMessage } from "../messaging.ts";
 import type { AgentRecord } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 import { getLifetimeTotal, getSessionContextPercent } from "../usage.ts";
 import type { Theme } from "./agent-widget.ts";
 import {
@@ -238,7 +239,7 @@ export class ConversationViewer implements Component {
 
     const streamingMessage = session.agent?.state.streamingMessage;
     if (streamingMessage?.role === "assistant") this.liveAssistant = streamingMessage;
-    this.wasRunning = this.record.status === "running";
+    this.wasRunning = isRunningStatus(this.record.status);
     this.keys = createViewerKeys(keybindings);
     this.unsubscribe = session.subscribe((event) => this.handleSessionEvent(event));
   }
@@ -391,7 +392,7 @@ export class ConversationViewer implements Component {
 
     lines.push(hrTop);
     let statusIcon: string;
-    if (this.record.status === "running") statusIcon = th.fg("accent", "●");
+    if (isRunningStatus(this.record.status)) statusIcon = th.fg("accent", "●");
     else if (this.record.status === "completed") statusIcon = th.fg("success", "✓");
     else if (this.record.status === "error") statusIcon = th.fg("error", "✗");
     else statusIcon = th.fg("dim", "○");
@@ -474,7 +475,7 @@ export class ConversationViewer implements Component {
   }
 
   private isAgentActive(): boolean {
-    return this.record.status === "running" || this.record.status === "queued";
+    return isRunningStatus(this.record.status) || this.record.status === "queued";
   }
 
   private isStoppable(): boolean {
@@ -642,7 +643,7 @@ export class ConversationViewer implements Component {
   private buildContentLines(width: number): string[] {
     if (width <= 0) return [];
 
-    const running = this.record.status === "running";
+    const running = isRunningStatus(this.record.status);
     if (running !== this.wasRunning) {
       this.wasRunning = running;
       this.contentDirty = true;
@@ -699,7 +700,7 @@ export class ConversationViewer implements Component {
       lines.push(...block);
     });
 
-    if (this.record.status === "running" && this.activity) {
+    if (isRunningStatus(this.record.status) && this.activity) {
       const act = describeActivity(this.activity.activeTools, this.activity.responseText);
       lines.push("");
       lines.push(truncateToWidth(th.fg("accent", "▍ ") + th.fg("dim", act), width));
@@ -711,7 +712,7 @@ export class ConversationViewer implements Component {
 
   private syncComponents(renderTail: boolean): void {
     const messages = this.transcriptMessages();
-    const streaming = this.record.status === "running";
+    const streaming = isRunningStatus(this.record.status);
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
       const isTail = streaming && i === messages.length - 1;

@@ -27,6 +27,7 @@ import { providerBlock } from "./provider-recheck.ts";
 import { getDormant } from "./revival-journal.ts";
 import { startResume, canResumeDormant } from "./resume-execution.ts";
 import { startRevivedContinuation } from "./suspend-revival.ts";
+import { drainReplyResumeQueue } from "./reply-wait.ts";
 
 export function setMaxConcurrent(mgr: ManagerState, n: number) {
   mgr.maxConcurrent = normalizeMaxConcurrent(n);
@@ -190,6 +191,7 @@ export function validateResumeModel(
 export function resumeBlockedByRun(mgr: ManagerState, id: string, record: AgentRecord): boolean {
   return (
     record.status === "running" ||
+    record.status === "waiting_for_reply" ||
     record.status === "queued" ||
     (record.resultGeneration !== undefined &&
       record.terminalResultGeneration !== record.resultGeneration) ||
@@ -272,7 +274,10 @@ export function queueBackgroundResume(
       hooks.onRunStarted?.(record.promise);
     }
   };
-  if (occupiesPoolSlot(record) && mgr.runningBackground >= getSchedulingMaxConcurrent(mgr)) {
+  if (
+    occupiesPoolSlot(record) &&
+    (mgr.runningBackground >= getSchedulingMaxConcurrent(mgr) || mgr.replyResumeQueue.length > 0)
+  ) {
     mgr.queue.push({
       id,
       providerKey: (
@@ -292,6 +297,7 @@ export function queueBackgroundResume(
 }
 
 export function drainQueue(mgr: ManagerState) {
+  drainReplyResumeQueue(mgr, getSchedulingMaxConcurrent(mgr));
   while (mgr.queue.length > 0 && mgr.runningBackground < getSchedulingMaxConcurrent(mgr)) {
     const next = mgr.queue.shift()!;
     const record = mgr.agents.get(next.id);

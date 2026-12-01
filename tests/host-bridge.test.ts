@@ -606,6 +606,7 @@ describe("host-bridge schema (§6.4, frozen)", () => {
 describe("record status normalization", () => {
   it("maps manager statuses onto the closed union", () => {
     assert.equal(mapRecordStatus("queued", undefined), "queued");
+    assert.equal(mapRecordStatus("waiting_for_reply", undefined), "running");
     assert.equal(mapRecordStatus("waiting_for_reset", undefined), "running");
     assert.equal(mapRecordStatus("interrupted", undefined), "running");
     assert.equal(mapRecordStatus("steered", undefined), "running");
@@ -613,6 +614,23 @@ describe("record status normalization", () => {
     assert.equal(mapRecordStatus("error", 5), "failed");
     assert.equal(mapRecordStatus("aborted", 5), "stopped");
     assert.equal(mapRecordStatus("budget_exceeded", 5), "stopped");
+  });
+
+  it("keeps waiting_for_reply subagents live across reconcile ticks", () => {
+    const registry = new FakeRegistry();
+    const record = agentRecord("a1");
+    registry.records.push(record);
+    registry.install();
+    const { pi, clock } = createBridge();
+    pi.start(fakeContext("root"));
+    pi.emit("subagents:started", lifecyclePayload(record));
+    record.status = "waiting_for_reply";
+    clock.advance(FRAME_INTERVAL_MS);
+    const entries = pi.ofType(SUBAGENT_ENTRY_TYPE);
+    assert.equal(entries.length, 1);
+    assert.ok(isSubagentEntry(entries[0]));
+    assert.equal(entries[0].agent.status, "running");
+    assert.deepEqual(entries[0].live, ["a1"]);
   });
 });
 

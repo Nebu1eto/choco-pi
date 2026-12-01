@@ -27,6 +27,8 @@ const ALLOWED_VALUES = new Set([
   "agent_message:type=MESSAGE",
   "agent_message:type=TASK",
   "agent_message:type=FINAL",
+  "agent_message:type=QUESTION",
+  "agent_message:type=REPLY",
 ]);
 
 const KNOWN_LOAD_FAILURES = {

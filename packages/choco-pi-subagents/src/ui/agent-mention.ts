@@ -6,6 +6,7 @@ import type {
 import type { AgentManager } from "../agent-manager.ts";
 import { handleBase, MENTION_TRIGGER } from "../mention.ts";
 import type { AgentRecord, AgentTombstone } from "../types.ts";
+import { isRunningStatus } from "../types.ts";
 
 export type MentionTarget =
   | { kind: "record"; handle: string; record: AgentRecord; typeLabel: string }
@@ -19,7 +20,7 @@ export function mentionRoster(
   types: readonly TypeInfo[],
   displayNameOf: (type: string) => string = (type) => type,
 ): MentionTarget[] {
-  const live = (r: AgentRecord) => r.status === "running" || r.status === "queued";
+  const live = (r: AgentRecord) => isRunningStatus(r.status) || r.status === "queued";
   const records = manager
     .listAgents()
     .filter((r) => r.handle !== undefined && r.parentAgentId === undefined)
@@ -123,7 +124,7 @@ function describeTarget(target: MentionTarget): string {
     return `resume · ${target.typeLabel} · ${target.entry.description}`;
   }
   const { status, description, alias } = target.record;
-  const action = status === "running" || status === "queued" ? "send message" : "resume";
+  const action = isRunningStatus(status) || status === "queued" ? "send message" : "resume";
   const identity = alias ? `${target.typeLabel} · ` : "";
   return `${action} · ${identity}${status} · ${description}`;
 }

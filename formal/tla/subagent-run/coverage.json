@@ -13,7 +13,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
       "symbol": "publishTerminal",
-      "hash": "sha256:a743d6d75677e99778dd5390b977936f368f55803a7fa6eea5fa0bb0380c7fb7"
+      "hash": "sha256:2496363677cce4dbb2ab5c0f71f53a59288437b76f2f8af618e3dff4b2b062a5"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -118,12 +118,12 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/admission-queue.ts",
       "symbol": "resumeBlockedByRun",
-      "hash": "sha256:b9a9e9e98e0fd5dc188580172b66fff5e5fd1029a8474dce3f430485c5b54ae1"
+      "hash": "sha256:70a80a0948b04f80b174b16f1704a395f80f610013eabd93875f70a69879ff4d"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/admission-queue.ts",
       "symbol": "queueBackgroundResume",
-      "hash": "sha256:812c92613c9beceef09b4cdd9a4f1dee34a11e459649086fe7a5438ee78e227a"
+      "hash": "sha256:f92b721d09390734a731111453623823b2a50eaef399d6139f903408bae5a532"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -148,17 +148,17 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
       "symbol": "spawnWith",
-      "hash": "sha256:d0c4592488b913f3e68ea4f27c1ed360df4391002981b5d977a981d6c202f2a0"
+      "hash": "sha256:685f8952134ca8658d0bc1016145c156e3b91a9f45853d82d75d33ab24445dc4"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
       "symbol": "startAgent",
-      "hash": "sha256:087e25bbbc068b5a4b16c4e621687f44aa2cc3a6d3a46d5f837f9aac0d537cc3"
+      "hash": "sha256:ddaa4dcda659a7c50d4ff67b28f8f4a7295d00f22003a63afb141d49403101c3"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/admission-queue.ts",
       "symbol": "drainQueue",
-      "hash": "sha256:297765e564c5e3c54462652e7ee69aca006854d0cf5bba54b1fc60d16d891ace"
+      "hash": "sha256:f5f5baeebdcc334329fc0d888be1ed85927ce665cc3e5d140a93813cbbfa5dee"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
@@ -173,7 +173,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
       "symbol": "startResume",
-      "hash": "sha256:41ea0c43c8a8a7c9d0395932a7525f198d0bf8b59dcb875f9139d3307f9cb79e"
+      "hash": "sha256:b35a69e43e67bde5855d6c8010c4e001fe4e16482b7c5a41accae0515b7609d5"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/stop-cancellation.ts",
@@ -183,7 +183,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/stop-cancellation.ts",
       "symbol": "stopRecord",
-      "hash": "sha256:e71077e060cf5a3497fa013a67c02660bff8501333bf841afd1f90ecc57cc811"
+      "hash": "sha256:1cdff4ee7e796b9e0ea3d9e4a75964440af6b147d70a07bab0408b6af892ca86"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -193,7 +193,32 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
       "symbol": "ownsUnsettledGeneration",
-      "hash": "sha256:080d0c02ddfb645e16c36fb7ea0262df95203e57cdf65df73ac5ce293a51cd31"
+      "hash": "sha256:f8c0b0d446c60e6ccf6caaab8999ecec257581bd93cef80b495758dea2994bde"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/state.ts",
+      "symbol": "acquireRunSlot",
+      "hash": "sha256:a9ba6a516ae56bcedbdfde8f201ebc62c65b0ecaa681f27e341eff81be99518e"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/state.ts",
+      "symbol": "releaseRunSlot",
+      "hash": "sha256:8674da192e8071b7468d9f6fb8100d5bbd8f9bb9ad2da3cd10cdc5db638ae496"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
+      "symbol": "awaitReply",
+      "hash": "sha256:4802a4880b3213927c692973c5deee4429901614b7b5552297c73fb1583e807a"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
+      "symbol": "reacquireSlot",
+      "hash": "sha256:03689b155967762f7b03c81f6a41b433b3666b265b0bdd1e7f889e92a9bfbf19"
+    },
+    {
+      "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
+      "symbol": "drainReplyResumeQueue",
+      "hash": "sha256:732e4126849b6b20eef2ba0d1c21f07967227054e904bad2fb7474b7b8ffea6a"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -228,7 +253,7 @@
     {
       "file": "packages/choco-pi-subagents/src/result-read.ts",
       "symbol": "claimSubagentResultRead",
-      "hash": "sha256:2a18b1043a0cd3fa9f2fbb7587060e41120a21c07b675a267ab0cbce77501b37"
+      "hash": "sha256:43f4b2916b1baf10276fc2070148df72aef6504fba781a33e7d21c8554819e62"
     }
   ],
   "assumes": [
@@ -272,6 +297,6 @@
     }
   ],
   "checkedAt": {
-    "commit": "652c9663a4e0604748c5e76a8c4c8d833ba28714"
+    "commit": "ea7e6186eeadf871b356ff3116663eb7ad21d011"
   }
 }

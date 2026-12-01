@@ -1,5 +1,29 @@
 import type { AgentConfig, EnvInfo } from "./types.ts";
 
+export interface AgentIdentityAnchor {
+  agentId: string;
+  alias: string;
+  type: string;
+  depth: number;
+  maxDepth?: number;
+  parentId?: string;
+  parentAlias?: string;
+}
+
+export function buildIdentityAnchor(identity: AgentIdentityAnchor): string {
+  const maxDepth = identity.maxDepth === undefined ? "" : `/${identity.maxDepth}`;
+  const parent =
+    identity.parentId === undefined
+      ? "Parent: /root"
+      : `Parent: @${identity.parentAlias ?? identity.parentId} (id=${identity.parentId})`;
+  return [
+    `Self: @${identity.alias} (id=${identity.agentId}, type=${identity.type}, depth=${identity.depth}${maxDepth})`,
+    parent,
+    "Root: /root",
+    "Call subagent_tree to see live peers and your position; use agent_message to coordinate with /root, your parent, or live peers.",
+  ].join("\n");
+}
+
 export const READ_ONLY_SIDE_CONVERSATION_TOOLS = ["read", "find", "ls"] as const;
 
 const READ_ONLY_SIDE_CONVERSATION_BLOCK = `<read_only_side_conversation>
@@ -92,6 +116,7 @@ export interface PromptExtras {
   readOnly?: boolean;
   scratchLine?: string;
   toolSurface?: ToolSurface;
+  identity?: AgentIdentityAnchor;
 }
 
 export function buildAgentPrompt(
@@ -128,6 +153,7 @@ Work only inside it — never in ${extras.worktreeBase}, even if other instructi
     extraSections.push(READ_ONLY_SIDE_CONVERSATION_BLOCK);
   }
   const extrasSuffix = extraSections.length > 0 ? "\n\n" + extraSections.join("\n") : "";
+  const anchor = extras?.identity === undefined ? undefined : buildIdentityAnchor(extras.identity);
 
   if (config.promptMode === "append") {
     const identity = parentSystemPrompt || genericBase;
@@ -136,7 +162,7 @@ Work only inside it — never in ${extras.worktreeBase}, even if other instructi
       .join("");
 
     const bridge = `<sub_agent_context>
-You are operating as a sub-agent invoked to handle a specific task.
+You are operating as a sub-agent invoked to handle a specific task.${anchor === undefined ? "" : `\n${anchor}`}
 ${toolLines}- Make independent tool calls in parallel
 - Use absolute file paths
 - Do not use emojis
@@ -163,7 +189,7 @@ ${toolLines}- Make independent tool calls in parallel
   const replaceHeader = `You are a pi coding agent sub-agent.
 You have been invoked to handle a specific task autonomously.
 
-${envBlock}`;
+${envBlock}${anchor === undefined ? "" : `\n\n<sub_agent_context>\n${anchor}\n</sub_agent_context>`}`;
 
   return (
     activeAgentTag + replaceHeader + worktreeBlock + "\n\n" + config.systemPrompt + extrasSuffix

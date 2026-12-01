@@ -51,6 +51,10 @@ export interface AgentConfig {
 
 export type JoinMode = "async" | "group" | "smart";
 
+export function isRunningStatus(status: string): status is "running" | "waiting_for_reply" {
+  return status === "running" || status === "waiting_for_reply";
+}
+
 export type WidgetMode = "all" | "background" | "off";
 
 export type AgentMentionMode = "model" | "direct" | "off";
@@ -96,7 +100,8 @@ export interface AgentRecord {
     | "watchdog_stopped"
     | "error"
     | "waiting_for_reset"
-    | "interrupted";
+    | "interrupted"
+    | "waiting_for_reply";
   result?: string;
   pendingDependents?: {
     id: string;

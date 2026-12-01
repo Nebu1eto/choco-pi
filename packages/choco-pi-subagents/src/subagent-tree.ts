@@ -1,3 +1,6 @@
+import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { obj, oneOf, opt } from "@earendil-works/pi-schema";
+import { hostParams } from "./schema-bridge.ts";
 import type { AgentRecord } from "./types.ts";
 import { getLifetimeTotal } from "./usage.ts";
 
@@ -25,6 +28,7 @@ export interface SubagentTreeEntry {
 const NON_TERMINAL_STATUSES: ReadonlySet<AgentRecord["status"]> = new Set([
   "queued",
   "running",
+  "waiting_for_reply",
   "waiting_for_reset",
   "interrupted",
 ]);
@@ -126,7 +130,7 @@ export type SubagentTreeView =
 
 export function buildSubagentTree(
   records: readonly AgentRecord[],
-  options: { status?: TreeStatusFilter; root?: string; now?: number } = {},
+  options: { status?: TreeStatusFilter; root?: string; now?: number; selfId?: string } = {},
 ): SubagentTreeView {
   const filter = options.status ?? "all";
   const now = options.now ?? Date.now();
@@ -170,8 +174,12 @@ export function buildSubagentTree(
     if (!matches && below.lines.length === 0) return below;
     const entry = describeSubagent(record, now);
     const marker = matches ? "-" : "·";
+    const you = record.id === options.selfId ? " <- you" : "";
     return {
-      lines: [`${"  ".repeat(level)}${marker} ${formatSubagentStatusLine(entry)}`, ...below.lines],
+      lines: [
+        `${"  ".repeat(level)}${marker} ${formatSubagentStatusLine(entry)}${you}`,
+        ...below.lines,
+      ],
       entries: matches ? [entry, ...below.entries] : below.entries,
     };
   };
@@ -183,7 +191,8 @@ export function buildSubagentTree(
     entries.push(...rendered.entries);
   }
 
-  const header = `Subagent tree: ${entries.length} matching record${entries.length === 1 ? "" : "s"} (filter: ${filter}${options.root === undefined ? "" : `, root: ${options.root}`})`;
+  const summary = `Subagent tree: ${entries.length} matching record${entries.length === 1 ? "" : "s"} (filter: ${filter}${options.root === undefined ? "" : `, root: ${options.root}`})`;
+  const header = options.selfId === undefined ? summary : `${summary}\nRoot: /root`;
   const text = lines.length === 0 ? `${header}\nNo agents.` : `${header}\n${lines.join("\n")}`;
   return { kind: "ok", text, entries };
 }
@@ -214,6 +223,92 @@ export function buildSubagentStatusBatch(
     lines.push(formatSubagentStatusLine(entry));
   }
   return { text: lines.join("\n"), entries, unknown };
+}
+
+export function scopedTreeRecords(records: readonly AgentRecord[], selfId: string): AgentRecord[] {
+  const self = records.find((record) => record.id === selfId);
+  if (self === undefined) return [];
+  if (self.admissionRoot !== undefined) {
+    return records.filter((record) => record.admissionRoot === self.admissionRoot);
+  }
+  const byId = new Map(records.map((record) => [record.id, record]));
+  const topOf = (record: AgentRecord): string => {
+    const seen = new Set<string>();
+    let current = record;
+    while (current.parentAgentId !== undefined && !seen.has(current.id)) {
+      seen.add(current.id);
+      const parent = byId.get(current.parentAgentId);
+      if (parent === undefined) return current.parentAgentId;
+      current = parent;
+    }
+    return current.id;
+  };
+  const top = topOf(self);
+  return records.filter((record) => record.admissionRoot === undefined && topOf(record) === top);
+}
+
+export interface ScopedSubagentTreeContext {
+  manager: { listAgents(): AgentRecord[] };
+  agentId: string;
+}
+
+export interface ScopedSubagentTreeAgent {
+  id: string;
+  alias?: string;
+  type: string;
+  depth: number;
+  parent_id?: string;
+  status: AgentRecord["status"];
+  model?: string;
+  tokens: number;
+  tool_uses: number;
+  duration_ms: number;
+  terminal_reason?: string;
+}
+
+function toScopedAgentEntry(entry: SubagentTreeEntry): ScopedSubagentTreeAgent {
+  const mapped: ScopedSubagentTreeAgent = {
+    id: entry.id,
+    type: entry.type,
+    depth: entry.depth,
+    status: entry.status,
+    tokens: entry.tokens,
+    tool_uses: entry.toolUses,
+    duration_ms: entry.durationMs,
+  };
+  if (entry.alias !== undefined) mapped.alias = entry.alias;
+  if (entry.parentId !== undefined) mapped.parent_id = entry.parentId;
+  if (entry.model !== undefined) mapped.model = entry.model;
+  if (entry.terminalReason !== undefined) mapped.terminal_reason = entry.terminalReason;
+  return mapped;
+}
+
+export function createScopedSubagentTreeTool(context: ScopedSubagentTreeContext): ToolDefinition {
+  return defineTool({
+    name: SUBAGENT_TREE_TOOL_NAME,
+    label: "Subagent Tree",
+    description:
+      "Read-only tree of agents under your root session: /root, live peers, and your own position (marked <- you). Never shows results.",
+    promptSnippet: "Inspect live peers and your tree position",
+    parameters: hostParams(
+      obj({
+        status: opt(
+          oneOf(["all", "active", "terminal"], {
+            description: "Which records to list. Default: all.",
+          }),
+        ),
+      }),
+    ),
+    execute: async (_toolCallId, params) => {
+      const view = buildSubagentTree(
+        scopedTreeRecords(context.manager.listAgents(), context.agentId),
+        { status: params.status, selfId: context.agentId },
+      );
+      const text = view.kind === "ok" ? view.text : `Agent not found: "${view.ref}".`;
+      const agents = view.kind === "ok" ? view.entries.map(toScopedAgentEntry) : [];
+      return { content: [{ type: "text" as const, text }], details: { agents } };
+    },
+  });
 }
 
 export function countFailedDescendants(records: readonly AgentRecord[]): number {

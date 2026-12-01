@@ -12,6 +12,8 @@ export function getStatusNote(status: string): string {
       return " (budget exceeded before completion — output may be partial)";
     case "watchdog_stopped":
       return " (idle watchdog stopped the run after requesting a conclusion — output may be partial)";
+    case "waiting_for_reply":
+      return " (blocked on an agent_message reply; still running)";
     default:
       return "";
   }

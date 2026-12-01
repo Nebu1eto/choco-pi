@@ -1,6 +1,7 @@
 import {
   buildJournalData,
   journalClassificationOf,
+  journalStatusOf,
   isJournalAgentSnapshot,
   type JournalAgentSnapshot,
   type JournalRunOptions,
@@ -235,6 +236,7 @@ export function writeSuspendedJournal(
   record: AgentRecord,
   status: "interrupted" | "waiting_for_reset",
   wait: UsageWait | undefined,
+  interruptedReplyRequestId?: string,
 ): void {
   const sink = journalSinkFor(mgr, record);
   if (sink === undefined) return;
@@ -244,7 +246,10 @@ export function writeSuspendedJournal(
     const data = buildJournalData({
       rootSessionId: sink.rootSessionId,
       suspended: true,
-      agent: journalSnapshot(mgr, record, { status, wait, steers }),
+      agent: {
+        ...journalSnapshot(mgr, record, { status, wait, steers }),
+        interruptedReplyRequestId,
+      },
     });
     sink.append(data);
     mgr.lastJournaled.set(record.id, JSON.stringify(data.agent));
@@ -286,7 +291,7 @@ export function journalSnapshot(
     description: record.description,
     parentAgentId: record.parentAgentId,
     depth: record.depth ?? 1,
-    status,
+    status: journalStatusOf(status),
     sessionFile,
     model: modelRefOf(record.session?.model) ?? record.spawnModel,
     options: {

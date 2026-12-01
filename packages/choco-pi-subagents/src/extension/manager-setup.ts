@@ -1,3 +1,4 @@
+import { isRunningStatus } from "../types.ts";
 import { DescendantFailureReporter } from "../subagent-tree.ts";
 import { AgentManager } from "../agent-manager.ts";
 import { TERMINAL_RESULT_RETRIEVAL_GUIDANCE } from "../result-read.ts";
@@ -41,7 +42,7 @@ export function installAgentManager(pi: ExtensionAPI, rt: SubagentsRuntime) {
         const parentSession = parent?.session;
         const parentIsActive =
           parent !== undefined &&
-          (parent.status === "running" || parent.status === "queued") &&
+          (isRunningStatus(parent.status) || parent.status === "queued") &&
           parent.cancellation?.generation !== (parent.resultGeneration ?? 1);
         const generation = record.terminalResultGeneration;
         if (parentSession && parentIsActive && generation !== undefined && !record.resultConsumed) {
@@ -202,7 +203,7 @@ export function installAgentManager(pi: ExtensionAPI, rt: SubagentsRuntime) {
     const message = { customType: "subagent-usage-limit", content, display: true };
     if (record.parentAgentId) {
       const parent = manager.getRecord(record.parentAgentId);
-      if (parent?.session && parent.status === "running") {
+      if (parent?.session && isRunningStatus(parent.status)) {
         void parent.session
           .sendCustomMessage(message, { deliverAs: "steer", triggerTurn: false })
           .catch(() => {});

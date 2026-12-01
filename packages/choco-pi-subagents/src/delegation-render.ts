@@ -15,6 +15,7 @@ import {
 import { hasAgentBadge, renderAgentName } from "./agent-color.ts";
 import { hostParams } from "./schema-bridge.ts";
 import type { AgentRecord, NotificationDetails } from "./types.ts";
+import { isRunningStatus } from "./types.ts";
 import { renderSubagentNotification } from "./ui/notification-render.ts";
 import { getLifetimeTotal, type LifetimeUsage } from "./usage.ts";
 import { finiteNum } from "./value-guards.ts";
@@ -52,6 +53,7 @@ const isAgentDetails = compile(
         "watchdog_stopped",
         "error",
         "waiting_for_reset",
+        "waiting_for_reply",
         "interrupted",
         "background",
       ] as const),
@@ -202,7 +204,7 @@ export const delegationRenderers: DelegationRenderers = {
       return renderRunningAgentStatus(frame, s, details.activity ?? "thinking…", theme);
     }
 
-    if (details.status === "running" || details.status === "queued") {
+    if (isRunningStatus(details.status) || details.status === "queued") {
       const s = stats(details);
       const output = expanded ? text : text.split("\n")[0];
       return new Text((s ? s + "\n" : "") + theme.fg("dim", output), 0, 0);
