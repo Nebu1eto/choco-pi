@@ -32,7 +32,8 @@ export const DEFAULT_TOOL_LABELS = {
   Agent: "Delegation: Launching",
   advisor: "Delegation: Advising",
   get_subagent_result: "Delegation: Retrieving",
-  steer_subagent: "Delegation: Steering",
+  agent_message: "Delegation: Messaging",
+  subagent_tree: "Delegation: Listing",
   stop_subagent: "Delegation: Stopping",
 
   workflow_run: "Workflow: Running",
@@ -102,7 +103,8 @@ export const DEFAULT_FINISHED_TOOL_LABELS = {
   Agent: "Delegation: Launched",
   advisor: "Delegation: Advised",
   get_subagent_result: "Delegation: Retrieved",
-  steer_subagent: "Delegation: Steered",
+  agent_message: "Delegation: Messaged",
+  subagent_tree: "Delegation: Listed",
   stop_subagent: "Delegation: Stopped",
 
   workflow_run: "Workflow: Ran",

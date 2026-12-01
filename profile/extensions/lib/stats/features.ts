@@ -19,6 +19,7 @@ const ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
   "get_subagent_result",
   "get_subagent_status",
   "steer_subagent",
+  "agent_message",
   "stop_subagent",
   "wait",
   "subagent_tree",

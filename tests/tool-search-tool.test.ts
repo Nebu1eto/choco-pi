@@ -134,7 +134,7 @@ for (const query of ["+read file", "+read +grep", "+read +write +grep"]) {
     assert.doesNotMatch(outcome.output, /Code Mode has no read or grep/);
     assert.match(
       outcome.output,
-      /In Code Mode, edit and write use tools\.apply_patch; tools\.read, tools\.grep, and tools\.exec_command are callable inside exec\. Default to tools\.ast_grep_search for code search \(definitions, call sites, syntax patterns, symbols\) rather than tools\.grep or shell grep\/rg; use tools\.grep for plain-text, literal, log, config, or non-code searches\./,
+      /In Code Mode, edit and write use tools\.apply_patch; tools\.read, tools\.grep, and tools\.exec_command are callable inside exec\. Default to tools\.ast_grep_search for code search \(definitions, call sites, syntax patterns, symbols\) rather than tools\.grep or shell grep\/rg; navigate and read code with tools\.symbol_search, tools\.lsp_navigation, tools\.ast_grep_outline, tools\.read_symbol, and tools\.read_enclosing before whole-file reads; use tools\.read and tools\.grep for small files, plain-text, literal, log, config, or non-code searches\./,
       "names the Code Mode file tools",
     );
     assert.ok(

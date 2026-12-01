@@ -54,7 +54,7 @@ test("live Opus native surface matches the capture and stays within its budget",
     liveToolNames.push("tool_search");
   }
 
-  assert.ok(liveToolNames.length <= 14);
+  assert.ok(liveToolNames.length <= 20);
   assert.deepEqual(liveToolNames, capture.toolNames);
   assert.equal(capture.rewrites, 0);
 });

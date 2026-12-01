@@ -133,9 +133,11 @@ export function summarizeToolInput(name: string, value: BoundaryValue): string {
         booleanField(args, "wait") ? "wait" : undefined,
         booleanField(args, "verbose") ? "verbose" : undefined,
       ]);
-    case "steer_subagent":
+    case "agent_message":
       return join([
-        idSummary(args, "agent_id", "Agent"),
+        idSummary(args, "to", "To"),
+        stringField(args, "type"),
+        booleanField(args, "wait_for_reply") ? "wait for reply" : undefined,
         compact(stringField(args, "message") ?? "", 90),
       ]);
     case "workflow_run":

@@ -26,11 +26,18 @@ export const ALWAYS_ACTIVE_TOOL_NAMES = [
   "ls",
   "Agent",
   "get_subagent_result",
-  "steer_subagent",
+  "agent_message",
+  "subagent_tree",
+  "workflow_run",
+  "workflow_update",
   "stop_subagent",
   "tool_search",
   "agent_browser",
   "view_image",
+  "symbol_search",
+  "ast_grep_outline",
+  "ast_grep_search",
+  "read_symbol",
 ] as const;
 
 export const LEAN_SURFACE_SYMBOL = Symbol.for("choco-pi.tool-search.lean-surface");

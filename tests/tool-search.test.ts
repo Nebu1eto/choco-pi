@@ -140,10 +140,10 @@ test("a fresh session start carries search-loaded tools but not inactive-by-poli
       { name: "read" },
       searchTool,
       { name: "mcp__radius__issues", exposure: "deferred" },
-      { name: "symbol_search" },
+      { name: "session_create" },
       { name: "probe_hidden", exposure: "hidden" },
     ],
-    ["read", "symbol_search", "mcp__radius__issues", "probe_hidden"],
+    ["read", "session_create", "mcp__radius__issues", "probe_hidden"],
   );
   host.emit("session_start");
   host.emit("before_agent_start");
@@ -183,7 +183,7 @@ test("publishes the lean surface for sub-agents under a stable symbol", () => {
   const typed = reinterpretHostValue<LeanSurfacePolicy>(policy);
   assert.equal(LEAN_SURFACE_SYMBOL, Symbol.for("choco-pi.tool-search.lean-surface"));
   assert.ok(typed.alwaysActive().includes("tool_search"));
-  for (const name of ["session_create", "symbol_search", "shell_stop"]) {
+  for (const name of ["session_create", "shell_stop"]) {
     assert.ok(!typed.alwaysActive().includes(name), `${name} must be bridge-only`);
   }
 });
@@ -207,11 +207,18 @@ test("the native tier contains only core calls and rich-artifact tools", () => {
       "ls",
       "Agent",
       "get_subagent_result",
-      "steer_subagent",
+      "agent_message",
+      "subagent_tree",
+      "workflow_run",
+      "workflow_update",
       "stop_subagent",
       "tool_search",
       "agent_browser",
       "view_image",
+      "symbol_search",
+      "ast_grep_outline",
+      "ast_grep_search",
+      "read_symbol",
     ],
   );
 });

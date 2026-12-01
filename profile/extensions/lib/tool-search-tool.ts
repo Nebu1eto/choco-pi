@@ -18,7 +18,7 @@ export const CODE_MODE_TOOL_NAME = "exec";
 export const EXEC_DIRECT_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "Agent",
   "get_subagent_result",
-  "steer_subagent",
+  "agent_message",
   "stop_subagent",
   "shell_start",
   "shell_read",
@@ -189,7 +189,7 @@ function isDeclaredExposure(exposure: ToolExposure | undefined): boolean {
 }
 
 const CODE_MODE_FILE_NOTE =
-  "In Code Mode, edit and write use tools.apply_patch; tools.read, tools.grep, and tools.exec_command are callable inside exec. Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; use tools.grep for plain-text, literal, log, config, or non-code searches.";
+  "In Code Mode, edit and write use tools.apply_patch; tools.read, tools.grep, and tools.exec_command are callable inside exec. Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; navigate and read code with tools.symbol_search, tools.lsp_navigation, tools.ast_grep_outline, tools.read_symbol, and tools.read_enclosing before whole-file reads; use tools.read and tools.grep for small files, plain-text, literal, log, config, or non-code searches.";
 const CODE_MODE_EMPTY_GUIDANCE =
   "Pi tools are called as tools.<name>(...) inside exec, and ALL_TOOLS lists them; read and search files with tools.exec_command (rg, sed -n).";
 const NORMAL_EMPTY_GUIDANCE =

@@ -32,7 +32,7 @@ test(
     assert.equal(resolve("symbol_search"), "LSP: Searching Symbols");
     assert.equal(resolve("module_report"), "LSP: Analysing Module");
     assert.equal(resolve("Agent"), "Delegation: Launching");
-    assert.equal(resolve("steer_subagent"), "Delegation: Steering");
+    assert.equal(resolve("agent_message"), "Delegation: Messaging");
     assert.equal(resolve("get_subagent_result"), "Delegation: Retrieving");
 
     assert.equal(resolve("mcp__linear_workspace__save_document"), "MCP: linear_workspace");
@@ -62,7 +62,7 @@ test("a settled tool call reads in the past tense", { skip: SKIP_WITHOUT_ZENTUI 
   assert.equal(resolve("shell_stop"), "Shell: Stopped");
   assert.equal(resolve("shell_list"), "Shell: Listed");
   assert.equal(resolve("apply_patch"), "File: Patched");
-  assert.equal(resolve("steer_subagent"), "Delegation: Steered");
+  assert.equal(resolve("agent_message"), "Delegation: Messaged");
   assert.equal(resolve("get_subagent_result"), "Delegation: Retrieved");
   assert.equal(resolve("module_report"), "LSP: Analysed Module");
 
