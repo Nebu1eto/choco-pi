@@ -13,10 +13,9 @@
 | `/stats`                                          | 토큰 사용량, 비용, 기능별·모델별 분석, 속도 표시                         |
 | `/effort [level]`, `/fast [on\|off\|status]`      | 추론 effort나 세션의 Fast 모드 설정 변경                                 |
 | `/check`                                          | 설치된 프로필과 필수 리소스 점검                                         |
-| `/task-inline <task>`                             | 일반적인 변경 하나를 직접 구현                                           |
+| `/task-inline <task>`                             | 일반 변경이나 긴급 수정을 직접 구현                                      |
 | `/task <task>`                                    | 서로 독립된 구현 단위를 병렬로 실행                                      |
 | `/task-dynamic <task>`                            | 작업을 동적으로 나누어 중첩 실행하도록 명시적으로 지정                   |
-| `/task-hotfix <task>`                             | 운영 환경 긴급 수정을 직접 적용                                          |
 | `/review [target]`                                | 새 컨텍스트의 에이전트가 코드를 고치지 않고 보고만 하는 적대적 리뷰 실행 |
 | `/review-assist [target]`                         | 세션, 브랜치, 풀 리퀘스트의 변경을 직접 검토                             |
 | `/diff [subcommand]`                              | 대화 기록 옆의 실시간 diff 패널 열기, 닫기, 조작                         |

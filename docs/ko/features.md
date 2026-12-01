@@ -8,7 +8,7 @@
 
 - [`profile/SYSTEM.md`](../../profile/SYSTEM.md)는 작업 범위, 권한, 근거, 완료 기준에 관한 공통 규칙을 정합니다. 여기에 [`profile/model-guidance.md`](../../profile/model-guidance.md)가 모델별 지침을, [`profile/writing-policy.md`](../../profile/writing-policy.md)가 응답 문장 규칙을 더합니다.
 - 에이전트는 루트의 `AGENTS.md`를 불러오고, 하위 디렉터리에서 작업할 때는 그곳에서 찾은 경로별 `AGENTS.md` 파일도 함께 불러옵니다.
-- 작업 절차 스킬은 직접 구현(`task-inline`), 병렬 구현 단위(`task`), 동적 분해 작업(`task-dynamic`), 긴급 수정(`task-hotfix`), 적대적 리뷰(`review`), 리뷰 주장 재현(`verify`), TLA+ 모델 검사(`formal-verify`), 환경 점검(`check`), 서명된 로컬 커밋(`commit`), 문서 작성(`effective-writing`)을 다룹니다. 구현 절차는 체크아웃을 수정하는 동안 lease를 잡아 두고, 인수 기준에 맞춰 검증하며, 푸시는 하지 않습니다. 리뷰와 근거 확인에 쓰는 스킬은 [리뷰와 검증](#리뷰와-검증)에서 설명합니다.
+- 작업 절차 스킬은 직접 구현과 긴급 수정(`task-inline`), 병렬 구현 단위(`task`), 동적 분해 작업(`task-dynamic`), 적대적 리뷰(`review`), 리뷰 주장 재현(`verify`), TLA+ 모델 검사(`formal-verify`), 환경 점검(`check`), 서명된 로컬 커밋(`commit`), 문서 작성(`effective-writing`)을 다룹니다. 구현 절차는 체크아웃을 수정하는 동안 lease를 잡아 두고, 인수 기준에 맞춰 검증하며, 푸시는 하지 않습니다. 리뷰와 근거 확인에 쓰는 스킬은 [리뷰와 검증](#리뷰와-검증)에서 설명합니다.
 - `/preferences`에서 응답 언어, 응답 스타일, 에이전트 페르소나를 설정합니다. 응답 스타일은 `balanced`(기본값. 최종 답은 짧게 하고, 긴 작업 중에는 몇 문장으로 진행 상황을 알림), `concise`(모든 진행 보고를 한 줄로 줄임), `explanatory` 중에서 고릅니다. 페르소나는 `unset`, `critical`, `pessimistic`(기본값) 중 하나이며, 에이전트가 자기 주장과 계획을 얼마나 엄격하게 검증할지 정합니다.
 - `/preferences` → Agent → On usage limit(`agentOnUsageLimit`)은 현재 공급자가 사용량 한도가 다 찼다고 알려 올 때 어떻게 할지 정합니다.
   - `none`(기본값): 실행을 오류 상태로 끝냅니다.

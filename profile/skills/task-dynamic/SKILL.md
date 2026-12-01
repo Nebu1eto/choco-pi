@@ -6,13 +6,13 @@ disable-model-invocation: true
 
 # choco-pi Dynamic Recursive Implementation
 
-Use this workflow only when the user explicitly invokes `/task-dynamic` or names `task-dynamic`; never select it through automatic workflow routing. That invocation is the user's request for nested workers under the system rule that workers otherwise stay leaves. The regular `task` skill remains the default parallel workflow.
+Use this workflow only when the user explicitly invokes `/task-dynamic`, names `task-dynamic`, or explicitly asks to build or create and run a multi-step workflow (for example "create and run a workflow" or "워크플로우를 만들어 실행해라"); never select it through automatic workflow routing otherwise. That explicit request is the user's request for nested workers under the system rule that workers otherwise stay leaves. The regular `task` skill remains the default parallel workflow, including its root-owned dynamic DAG of leaves.
 
 ## 1. Bootstrap
 
 Follow the `task` skill's bootstrap, including `task-core`, `check`, path-scoped instructions, `review_base`, the mutation lease through the same resolved script, and the acceptance items. The sections below define only this workflow's planning and execution deltas.
 
-Explicit invocation authorizes the orchestrator to set `max_subagent_depth` to the accepted plan's required depth, up to the existing cap of `16`. Each task packet must authorize any child that may spawn the next planned level. Do not increase concurrency or widen the planned depth without separate user authority; runtime limits are session-scoped.
+Explicit entry authorizes the orchestrator to set `max_subagent_depth` to the accepted plan's required depth, up to the existing cap of `16`. Each task packet must authorize any child that may spawn the next planned level. Do not increase concurrency or widen the planned depth without separate user authority; runtime limits are session-scoped.
 
 ## 2. Decompose recursively
 
@@ -27,7 +27,13 @@ flowchart TD
   U2 --> W3[Nested worker B1]
 ```
 
-Choose roles by unit semantics, using `profile/model-guidance.md` resolved relative to the repository for justified overrides. Every parent uses the `task` skill's delegation packet, narrowed to the scope it owns. Before any authorized reviewer handoff, the packet requires a scope-owning child to locate the `review` skill's actual `SKILL.md` from available skill metadata or Pi's configured skill directories, inspecting only the `skills` configuration field if needed, then read `references/review-bundle.md` relative to that file. Conventional paths are candidates only. Name every spawned child by its goal (`role-goal`, one to three dashed words, unique among its siblings). Spawned children of a worker are that worker's responsibility; standard `Agent`, `steer_subagent`, `get_subagent_result`, and `stop_subagent` tools remain available.
+Choose roles by unit semantics, using `profile/model-guidance.md` resolved relative to the repository for justified overrides. Every parent uses the `task` skill's delegation packet, narrowed to the scope it owns. Before any authorized reviewer handoff, the packet requires a scope-owning child to locate the `review` skill's actual `SKILL.md` from available skill metadata or Pi's configured skill directories, inspecting only the `skills` configuration field if needed, then read `references/review-bundle.md` relative to that file. Conventional paths are candidates only. Name every spawned child by its goal (`role-goal`, one to three dashed words, unique among its siblings). Spawned children of a worker are that worker's responsibility; standard `Agent`, `agent_message`, `subagent_tree`, `get_subagent_result`, and `stop_subagent` tools remain available.
+
+### Drive the tree with dynamic workflows
+
+Run the coarse units as a dynamic workflow rather than as hand-spawned waves. The root orchestrator starts it with `workflow_run({ dynamic: true, ... })`, adds or replaces pending steps with `workflow_update` as results arrive, calls `workflow_update` with `finish: true` once the plan is complete, reads the outcome with `get_workflow_result` after the completion notification, and stops an abandoned DAG with `workflow_cancel`. Each step's prompt is that unit's delegation packet, including any authority to spawn the next planned level.
+
+Inside a step, a scope-owning worker partitions its own scope with nested `Agent` spawns, or with its own `workflow_run({ dynamic: true })` when that tool is available to it and its subtree has dependent waves. Every parent checks live topology and its position with `subagent_tree` before spawning, and integrates its children's actual work before reporting up.
 
 Every parent, at every depth, applies the system prompt's spawn rule for `model` and `thinking` and records `model`, `thinking`, `source: role|chosen|override`, and `reason` in each spawn manifest row. Do not set `max_tokens`, `max_tool_calls`, `timeout_ms`, or `idle_timeout_ms` unless the user asked; the first request alone costs roughly 15–25k tokens.
 
@@ -45,7 +51,9 @@ The worker forwards each finding and candidate with its evidence to the root orc
 
 Every agent must read the per-turn `<system-reminder>`, which compares the scheduled top-level background count with the concurrency cap and also shows the whole-tree total and nesting depth whenever at least one subagent is active. When the scheduled count reaches the cap, finish work sequentially instead of queueing spawns. The root-only `subagent_limits` tool reads or sets session-scoped limits: `max_concurrent` is unlimited at `0` with sanity cap `1024`, and `max_subagent_depth` accepts `0`–`16`; the explicit invocation authorizes only the accepted planned depth described above.
 
-Every agent may use `agent_message({ to, message, type? })`, addressing a recipient by unique alias such as `explorer-scout` (or `/root`). Delivery uses `<agent-message from="…" type="MESSAGE|TASK|FINAL">…</agent-message>`, where `from` is the sender's alias name (or `/root`); plain unwrapped conversation text is always the real user. Use `MESSAGE` for coordination, `TASK` only to request work from an agent you own, and `FINAL` for a result summary to the parent. A parent relays across branches when a decision needs orchestrator authority. User steering always outranks agent messages.
+Every agent may use `agent_message({ to, message, type?, wait_for_reply?, reply_to?, reply_timeout_ms? })`, addressing a recipient by unique alias such as `explorer-scout` (or `/root`). Delivery uses `<agent-message from="…" type="MESSAGE|TASK|FINAL|QUESTION|REPLY">…</agent-message>`, where `from` is the sender's alias name (or `/root`); plain unwrapped conversation text is always the real user. Use `MESSAGE` for coordination, `TASK` only to request work from an agent you own, `FINAL` for a result summary to the parent, `QUESTION` when asking (auto-set by `wait_for_reply: true`), and `REPLY` when answering with `reply_to`. A parent relays across branches when a decision needs orchestrator authority. User steering always outranks agent messages.
+
+Messages are asynchronous by default. A child sets `wait_for_reply: true` only when a concise mid-turn clarification from its parent or `/root` prevents wasted work; the recipient answers promptly with `agent_message` and `reply_to` identifying the question as delivered. Send messages only for actionable events (contract drift, scope overlap, an early unblocking finding, or a blocker), never routine status. A scope or authority blocker still ends the child's turn with a report.
 
 Optimize for a correct, complete result. Work solo only for trivial units, and gather evidence sufficient for the owned unit and its material risks before reporting up.
 

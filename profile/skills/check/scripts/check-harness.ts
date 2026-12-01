@@ -475,7 +475,6 @@ export async function checkHarness(options: HarnessOptions): Promise<HarnessRepo
     "skills/task-core/SKILL.md",
     "skills/task-inline/SKILL.md",
     "skills/task/SKILL.md",
-    "skills/task-hotfix/SKILL.md",
     "skills/commit/SKILL.md",
     "skills/review/SKILL.md",
     "skills/verify/SKILL.md",
@@ -484,7 +483,6 @@ export async function checkHarness(options: HarnessOptions): Promise<HarnessRepo
     "prompts/check.md",
     "prompts/task-inline.md",
     "prompts/task.md",
-    "prompts/task-hotfix.md",
     "prompts/commit.md",
     "prompts/review.md",
   ];

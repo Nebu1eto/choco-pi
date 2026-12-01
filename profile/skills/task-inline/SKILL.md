@@ -1,11 +1,11 @@
 ---
 name: task-inline
-description: Direct implementation for an ordinary repository change.
+description: Direct implementation for an ordinary repository change or an urgent regression fix.
 ---
 
 # choco-pi Direct Implementation
 
-Work in the main agent. Do not spawn implementation agents. A fresh read-only reviewer and a fresh `verifier` are the only optional children and follow `task-core`'s task-shaped selection rule.
+Work in the main agent and keep every edit inline. Do not spawn implementation agents. The only optional children are a fresh read-only reviewer and a fresh `verifier`, which follow `task-core`'s task-shaped selection rule, and bounded read-only `explore` leaves for multi-area or unfamiliar discovery. When the target files are already known, read them directly instead of delegating.
 
 ## 1. Prepare
 
@@ -22,6 +22,16 @@ Work in the main agent. Do not spawn implementation agents. A fresh read-only re
 3. Add a persistent test only when the acceptance items justify `regression_test`.
 4. Follow `task-core`'s diagnostics sequence, affected project gates, focused checks, and every non-runtime acceptance item.
 5. Inspect the actual diff for objective conformance, minimality, and unrelated edits. Do not commit with known failures.
+
+### Regression or urgent fix mode
+
+Apply these rules when the request is a regression, incident, or urgent fix:
+
+1. Reproduce the failure through the narrowest reliable path and identify the most likely root cause before patching; record the reproduction with the acceptance items.
+2. Apply the smallest safe patch. Do not fold adjacent cleanup, refactoring, or hardening into a narrow regression fix.
+3. Count each `edit → run → observed failure` cycle as one attempt. After three unresolved attempts, stop and report the exact cause hypothesis, the evidence, and the next decision; do not broaden scope or delegate the fix without user authority.
+
+Then rerun the original reproduction alongside the other checks above, and report the root cause and minimal patch.
 
 ## 3. Checkpoint
 

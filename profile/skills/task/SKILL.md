@@ -7,7 +7,7 @@ description: Use parallel agents only for two or more independent implementation
 
 The main agent owns scope, authority, orchestration, integration, validation, commit preparation, and the final answer. Delegate semantic implementation to leaf agents; do not edit implementation code in the orchestrator.
 
-When the user explicitly invokes `task-dynamic`, that workflow supersedes this one for dynamically decomposed nested work; never auto-route to it.
+When the user explicitly invokes `task-dynamic`, or explicitly asks to build and run a multi-step workflow, that workflow supersedes this one for nested subtrees at `depth >= 2`; never auto-route to it otherwise. This workflow keeps every worker a leaf of the root orchestrator, including when it runs a dynamic DAG (section 3).
 
 ## 1. Bootstrap
 
@@ -63,8 +63,22 @@ For a lookup, provide the exact command or target. For an investigation, provide
 1. Assign each parallel unit an exclusive direct and indirect write scope, and validate that the scopes are disjoint. Work in the current checkout unless the user requests a worktree or repository policy requires isolation.
 2. Spawn leaf `implementer` agents by dependency wave. Name every spawned child by its goal (`role-goal`, one to three dashed words, unique among its siblings). Each receives the delegation packet above and returns uncommitted changes plus exact evidence.
 3. Prevent parallel workers from committing, rebasing, generating shared output, formatting repository-wide state, running shared migrations, or mutating common databases, ports, devices, fixtures, schemas, or lockfiles.
-4. Use `steer_subagent` to correct running work after its current tool. Use `resume` only for a follow-up within the same unit, and preserve message order.
+4. Use `agent_message` to correct running work after its current tool. Use `resume` only for a follow-up within the same unit, and preserve message order.
 5. Inspect every worker's actual diff and evidence. Send a correction back only while it remains inside that worker's scope; otherwise create a sequential integration unit.
+
+### Dynamic DAG for multi-wave work
+
+When later waves depend on what earlier waves find, the root orchestrator may run the units as one root-owned dynamic DAG instead of hand-spawning each wave:
+
+1. Start it with `workflow_run({ dynamic: true, ... })`, giving the first wave's steps and their dependencies. The workflow stays open while idle.
+2. As steps finish, read their results and add or replace pending steps with `workflow_update`. Every added step still needs a delegation packet and a write scope disjoint from every running or pending step.
+3. Call `workflow_update` with `finish: true` once the plan is complete; the workflow then settles. Read the terminal result with `get_workflow_result` after its completion notification, and stop an abandoned or wrong DAG with `workflow_cancel`.
+
+Every DAG step is a leaf owned by the root, so this stays inside `task`. Nested subtrees in which workers spawn their own children (`depth >= 2`) belong only to `task-dynamic`.
+
+### Coordinate mid-flight
+
+Inspect live topology, step state, and each agent's alias with `subagent_tree`. Send `agent_message` only for actionable events: contract drift, scope overlap, an early finding that unblocks another unit, or a blocker; never for routine status. Messages are asynchronous by default. A child that sets `wait_for_reply: true` is blocked on your answer, so reply promptly with `agent_message` and `reply_to` identifying the question as delivered. Relay across units yourself when a decision needs orchestrator authority.
 
 ## 4. Integrate and checkpoint
 

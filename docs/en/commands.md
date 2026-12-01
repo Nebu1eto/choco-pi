@@ -13,10 +13,9 @@ These are the slash commands you will use most often. Aliases are in parentheses
 | `/stats`                                          | Show token usage, cost, breakdowns by feature and model, and speed    |
 | `/effort [level]`, `/fast [on\|off\|status]`      | Set the reasoning effort or the session's Fast mode preference        |
 | `/check`                                          | Validate the installed profile and its required resources             |
-| `/task-inline <task>`                             | Implement one ordinary change directly                                |
+| `/task-inline <task>`                             | Implement one change or urgent fix directly                           |
 | `/task <task>`                                    | Run independent implementation units in parallel                      |
 | `/task-dynamic <task>`                            | Opt in to nested work that is decomposed as it runs                   |
-| `/task-hotfix <task>`                             | Apply an urgent production fix directly                               |
 | `/review [target]`                                | Have a fresh agent run an adversarial review that only reports        |
 | `/review-assist [target]`                         | Review the changes of a session, branch, or pull request yourself     |
 | `/diff [subcommand]`                              | Toggle or control the live diff pane beside the transcript            |

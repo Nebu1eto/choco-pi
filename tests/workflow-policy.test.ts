@@ -26,7 +26,6 @@ test("internal workflow skills are hidden from model invocation; entry skills ar
   for (const path of [
     "profile/skills/task/SKILL.md",
     "profile/skills/task-inline/SKILL.md",
-    "profile/skills/task-hotfix/SKILL.md",
     "profile/skills/review/SKILL.md",
     "profile/skills/verify/SKILL.md",
   ]) {

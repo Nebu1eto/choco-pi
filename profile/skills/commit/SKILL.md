@@ -7,7 +7,7 @@ description: Create an authorized local Git checkpoint with signing and verifica
 
 Create a commit only under explicit user authority or an active workflow's checkpoint rule. Never push.
 
-When a `task`, `task-inline`, `task-dynamic`, or `task-hotfix` workflow completes, the orchestrator commits locally unless the user explicitly excluded a commit. Deferring without that exclusion bypasses the workflow; resolve instruction conflicts by precedence before checkpointing.
+When a `task`, `task-inline`, or `task-dynamic` workflow completes, the orchestrator commits locally unless the user explicitly excluded a commit. Deferring without that exclusion bypasses the workflow; resolve instruction conflicts by precedence before checkpointing.
 
 ## Resolve policy
 

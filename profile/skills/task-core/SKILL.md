@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # choco-pi Implementation Mechanics
 
-`task-inline`, `task`, `task-dynamic`, and `task-hotfix` load this skill. It owns their shared investigation, acceptance, validation, and review-selection mechanics; their own skills own routing, orchestration, checkpointing, and handoff.
+`task-inline`, `task`, and `task-dynamic` load this skill. It owns their shared investigation, acceptance, validation, and review-selection mechanics; their own skills own routing, orchestration, checkpointing, and handoff.
 
 ## Investigate from current state
 
@@ -74,6 +74,6 @@ Acceptance-selected extension-host and TUI checks use a fresh separate Pi proces
 
 ## Post-task session audit
 
-Run this audit only after multi-unit `task` or `task-dynamic` work or on user request, not for small `task-inline` or `task-hotfix` changes. The root orchestrator audits the task lineage once from a recorded cutoff; leaf and workflow agents do not repeat it. Historical sweeps require an explicit request and remain bounded and incremental. Exclude audit workers created after the cutoff to prevent recursion.
+Run this audit only after multi-unit `task` or `task-dynamic` work or on user request, not for small `task-inline` changes. The root orchestrator audits the task lineage once from a recorded cutoff; leaf and workflow agents do not repeat it. Historical sweeps require an explicit request and remain bounded and incremental. Exclude audit workers created after the cutoff to prevent recursion.
 
 Report coverage limits, recurring failures or retries, repeated review findings, and only new durable lessons. Never expose secrets or mutate, delete, steer, compact, or annotate sessions; report unavailable records instead of inventing coverage.

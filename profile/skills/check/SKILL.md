@@ -5,7 +5,7 @@ description: Validate environment readiness before implementation or for explici
 
 # choco-pi Environment Check
 
-Use a capability-relevant check before `task-inline`, `task`, or `task-hotfix`. A user-requested `/check` always runs the complete check. Project instructions may add checks but do not replace it.
+Use a capability-relevant check before `task-inline` or `task`. A user-requested `/check` always runs the complete check. Project instructions may add checks but do not replace it.
 
 ## Scan
 

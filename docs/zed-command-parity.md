@@ -95,7 +95,6 @@ Prompt templates contain model instructions rather than extension UI calls. The 
 | `/commit`       | `profile/prompts/commit.md`       | Headless       | Expands to the commit workflow; any clarification is ordinary conversation, not a custom Pi view.    |
 | `/review`       | `profile/prompts/review.md`       | Headless       | Expands to the read-only reviewer workflow and reports through the normal model/tool stream.         |
 | `/task-dynamic` | `profile/prompts/task-dynamic.md` | Headless       | Expands to the dynamic task workflow and uses ordinary model turns and tool events.                  |
-| `/task-hotfix`  | `profile/prompts/task-hotfix.md`  | Headless       | Expands to the urgent-fix workflow and uses ordinary model turns and tool events.                    |
 | `/task-inline`  | `profile/prompts/task-inline.md`  | Headless       | Expands to the direct implementation workflow and uses ordinary model turns and tool events.         |
 | `/task`         | `profile/prompts/task.md`         | Headless       | Expands to the planned parallel workflow and uses ordinary model turns and tool events.              |
 
@@ -112,7 +111,6 @@ Pi publishes loaded skills as `skill:<name>`. A skill command injects the select
 | `/skill:task`                                | `profile/skills/task/SKILL.md`                                              | Headless       | Loads parallel task instructions into the normal ACP turn.                                       |
 | `/skill:task-core`                           | `profile/skills/task-core/SKILL.md`                                         | Headless       | Loads shared implementation mechanics into the normal ACP turn.                                  |
 | `/skill:task-dynamic`                        | `profile/skills/task-dynamic/SKILL.md`                                      | Headless       | Loads dynamic workflow instructions into the normal ACP turn.                                    |
-| `/skill:task-hotfix`                         | `profile/skills/task-hotfix/SKILL.md`                                       | Headless       | Loads urgent-fix instructions into the normal ACP turn.                                          |
 | `/skill:task-inline`                         | `profile/skills/task-inline/SKILL.md`                                       | Headless       | Loads direct implementation instructions into the normal ACP turn.                               |
 | `/skill:choco-pi-lsp-ast-grep`               | `packages/choco-pi-lsp/skills/choco-pi-lsp-ast-grep/SKILL.md`               | Headless       | Loads AST-grep guidance into the normal ACP turn.                                                |
 | `/skill:choco-pi-lsp-navigation`             | `packages/choco-pi-lsp/skills/choco-pi-lsp-navigation/SKILL.md`             | Headless       | Loads LSP navigation guidance into the normal ACP turn.                                          |
