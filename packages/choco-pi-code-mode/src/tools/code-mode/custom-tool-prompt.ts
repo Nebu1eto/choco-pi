@@ -54,6 +54,8 @@ const CODE_MODE_PROMPT_END = "</code_mode_tools>";
 const BRIDGED_SUMMARY_WORD_LIMIT = 8;
 const CODE_MODE_FILE_TOOLS =
   "In Code Mode, edit and write use tools.apply_patch; tools.read and tools.grep are callable inside exec.";
+const CODE_MODE_FILE_TOOLS_WITH_AST_GREP =
+  "In Code Mode, edit and write use tools.apply_patch; tools.read and tools.grep are callable inside exec — prefer tools.ast_grep_search for structural code search over raw tools.grep.";
 const CODE_MODE_TOOL_SEARCH = "tool_search finds Pi tools callable as tools.<name>.";
 const CODE_MODE_ROUTING_GUIDANCE = [
   `Composition: ${CODE_MODE_DEFAULT_ROUTING}.`,
@@ -68,8 +70,13 @@ const CODE_MODE_ROUTING_GUIDANCE = [
 function buildCapabilityGuidance(tools: CodeModeToolDefinition[]): string {
   const names = new Set(tools.map((tool) => tool.name));
   const hasFileTools = names.has("read") || names.has("grep");
+  const fileToolsNote = hasFileTools
+    ? names.has("ast_grep_search")
+      ? CODE_MODE_FILE_TOOLS_WITH_AST_GREP
+      : CODE_MODE_FILE_TOOLS
+    : "";
   const discoveryParts = [
-    hasFileTools ? CODE_MODE_FILE_TOOLS : "",
+    fileToolsNote,
     names.has("tool_search") ? CODE_MODE_TOOL_SEARCH : "",
   ].filter(Boolean);
   const discovery = discoveryParts.join(" ");

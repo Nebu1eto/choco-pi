@@ -8,7 +8,10 @@ import type {
   ResourceLoader,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { createToolSearchToolDefinition } from "../../../../profile/extensions/lib/tool-search-tool.ts";
+import {
+  createToolSearchToolDefinition,
+  DISABLED_TOOL_NAMES,
+} from "../../../../profile/extensions/lib/tool-search-tool.ts";
 import { AGENT_MESSAGE_TOOL_NAME } from "../agent-message.ts";
 import { BUILTIN_TOOL_NAMES } from "../agent-types.ts";
 import {
@@ -35,8 +38,6 @@ export const SUBAGENT_TOOL_NAMES = {
 
 const EXCLUDED_TOOL_NAMES: string[] = Object.values(SUBAGENT_TOOL_NAMES);
 
-const DISABLED_BUILTIN_TOOL_NAMES = new Set(["grep"]);
-
 export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(READ_ONLY_SIDE_CONVERSATION_TOOLS);
 
 const CODE_MODE_TOOL_NAME = "exec";
@@ -53,12 +54,17 @@ export function predictChildToolSurface(input: {
 }): ToolSurface {
   const denied = new Set(input.disallowedTools ?? []);
   const allowed = input.toolNames.filter(
-    (name) => !DISABLED_BUILTIN_TOOL_NAMES.has(name) && !denied.has(name),
+    (name) => !DISABLED_TOOL_NAMES.has(name) && !denied.has(name),
   );
   if (!input.extensionsEnabled) return { codeMode: false, tools: allowed };
   const search = denied.has(TOOL_SEARCH_TOOL_NAME) ? [] : [TOOL_SEARCH_TOOL_NAME];
-  if (input.parentActiveTools.includes(CODE_MODE_TOOL_NAME))
-    return { codeMode: true, tools: ["exec", "wait", "exec_command", "apply_patch", ...search] };
+  if (input.parentActiveTools.includes(CODE_MODE_TOOL_NAME)) {
+    const codeModeReadSearch = ["read", "grep"].filter((name) => allowed.includes(name));
+    return {
+      codeMode: true,
+      tools: ["exec", "wait", "exec_command", "apply_patch", ...codeModeReadSearch, ...search],
+    };
+  }
   return { codeMode: false, tools: [...allowed, ...search] };
 }
 
@@ -120,12 +126,12 @@ export function computeChildToolGate({
         ...toolNames.filter(
           (name) =>
             !EXCLUDED_TOOL_NAMES.includes(name) &&
-            !DISABLED_BUILTIN_TOOL_NAMES.has(name) &&
+            !DISABLED_TOOL_NAMES.has(name) &&
             !disallowedSet?.has(name),
         ),
-        ...[...alwaysToolNames].filter((name) => !DISABLED_BUILTIN_TOOL_NAMES.has(name)),
+        ...[...alwaysToolNames].filter((name) => !DISABLED_TOOL_NAMES.has(name)),
         ...[...nestedToolNames].filter(
-          (name) => !DISABLED_BUILTIN_TOOL_NAMES.has(name) && !disallowedSet?.has(name),
+          (name) => !DISABLED_TOOL_NAMES.has(name) && !disallowedSet?.has(name),
         ),
       ],
     };
@@ -143,7 +149,7 @@ export function computeChildToolGate({
       if (!alwaysToolNames.has(name)) denyTools.add(name);
     }
   }
-  for (const name of DISABLED_BUILTIN_TOOL_NAMES) denyTools.add(name);
+  for (const name of DISABLED_TOOL_NAMES) denyTools.add(name);
   return { sessionExcludeTools: [...denyTools] };
 }
 
@@ -375,7 +381,7 @@ function toolScopeNames(scope: ToolScopeInputs, options: { applyLean: boolean })
     if (!disallowedSet?.has(name)) keep.add(name);
   }
   for (const name of alwaysToolNames) keep.add(name);
-  for (const name of DISABLED_BUILTIN_TOOL_NAMES) keep.delete(name);
+  for (const name of DISABLED_TOOL_NAMES) keep.delete(name);
   return keep;
 }
 

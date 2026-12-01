@@ -27,7 +27,7 @@ import {
 import type { AgentRecord } from "../src/types.ts";
 
 test("child tool gates always admit messaging and deny root-only orchestration", () => {
-  const alwaysToolNames = new Set([SUBAGENT_TOOL_NAMES.MESSAGE, "grep"]);
+  const alwaysToolNames = new Set([SUBAGENT_TOOL_NAMES.MESSAGE]);
   const extensionGate = computeChildToolGate({
     noExtensions: false,
     toolNames: ["read", "grep"],
@@ -38,7 +38,7 @@ test("child tool gates always admit messaging and deny root-only orchestration",
   const denied = new Set(extensionGate.sessionExcludeTools);
 
   assert.equal(denied.has(SUBAGENT_TOOL_NAMES.MESSAGE), false);
-  assert.equal(denied.has("grep"), true);
+  assert.equal(denied.has("grep"), false);
   assert.equal(denied.has(SUBAGENT_TOOL_NAMES.LIMITS), true);
   for (const name of [
     SUBAGENT_TOOL_NAMES.AGENT,
@@ -57,6 +57,7 @@ test("child tool gates always admit messaging and deny root-only orchestration",
     alwaysToolNames,
   });
   assert.equal(new Set(optedInNestedGate.sessionExcludeTools).has(SUBAGENT_TOOL_NAMES.AGENT), true);
+  assert.equal(new Set(optedInNestedGate.sessionExcludeTools).has("grep"), true);
 
   const noExtensionGate = computeChildToolGate({
     noExtensions: true,
@@ -65,7 +66,7 @@ test("child tool gates always admit messaging and deny root-only orchestration",
     nestedToolNames: new Set(),
     alwaysToolNames,
   });
-  assert.deepEqual(noExtensionGate.sessionTools, ["read", SUBAGENT_TOOL_NAMES.MESSAGE]);
+  assert.deepEqual(noExtensionGate.sessionTools, ["read", "grep", SUBAGENT_TOOL_NAMES.MESSAGE]);
 });
 
 test("embedded read-only agents use choco-pi discovery tools without builtin grep", () => {

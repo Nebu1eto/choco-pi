@@ -34,16 +34,46 @@ export function buildToolGuidance(surface: ToolSurface): string[] {
   const has = new Set(surface.tools);
   const lines: string[] = [];
   if (surface.codeMode) {
-    lines.push(
-      has.has("exec_command")
-        ? "Code Mode has no read or grep tool: read and search files with tools.exec_command (rg, sed -n) inside exec"
-        : "Code Mode has no read or grep tool",
-    );
+    const hasRead = has.has("read");
+    const hasGrep = has.has("grep");
+    const hasExecCommand = has.has("exec_command");
+    if (hasRead && hasGrep) {
+      lines.push(
+        hasExecCommand
+          ? "Read and search files with tools.read, tools.grep, or tools.exec_command inside exec"
+          : "Read and search files with tools.read and tools.grep inside exec",
+      );
+    } else if (hasRead) {
+      lines.push(
+        hasExecCommand
+          ? "Read files with tools.read and search files with tools.exec_command (rg) inside exec"
+          : "Read files with tools.read inside exec",
+      );
+    } else if (hasGrep) {
+      lines.push(
+        hasExecCommand
+          ? "Search files with tools.grep and read files with tools.exec_command (sed -n) inside exec"
+          : "Search files with tools.grep inside exec",
+      );
+    } else {
+      lines.push(
+        hasExecCommand
+          ? "Read and search files with tools.exec_command (rg, sed -n) inside exec"
+          : "Code Mode has no read or grep tool",
+      );
+    }
+    if (has.has("ast_grep_search")) {
+      lines.push(
+        hasGrep
+          ? "Prefer tools.ast_grep_search for structural code search; use tools.grep for literal/plain-text or non-code search"
+          : "Prefer tools.ast_grep_search for structural code search inside exec",
+      );
+    }
     if (has.has("apply_patch")) lines.push("Edit files with tools.apply_patch inside exec");
     lines.push(
       has.has("tool_search")
-        ? "Call Pi tools as tools.<name> inside exec; the exec description lists them and tool_search finds the rest"
-        : "Call Pi tools as tools.<name> inside exec; the exec description lists them",
+        ? "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() or tool_search finds the rest"
+        : "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
     );
     return lines;
   }

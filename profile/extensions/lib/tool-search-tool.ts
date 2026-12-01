@@ -189,7 +189,7 @@ function isDeclaredExposure(exposure: ToolExposure | undefined): boolean {
 }
 
 const CODE_MODE_FILE_NOTE =
-  "In Code Mode, edit and write use tools.apply_patch; tools.read, tools.grep, and tools.exec_command are callable inside exec.";
+  "In Code Mode, edit and write use tools.apply_patch; tools.read, tools.grep, and tools.exec_command are callable inside exec — prefer tools.ast_grep_search for structural code search over raw tools.grep.";
 const CODE_MODE_EMPTY_GUIDANCE =
   "Pi tools are called as tools.<name>(...) inside exec, and ALL_TOOLS lists them; read and search files with tools.exec_command (rg, sed -n).";
 const NORMAL_EMPTY_GUIDANCE =

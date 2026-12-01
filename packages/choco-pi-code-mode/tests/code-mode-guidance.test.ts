@@ -187,6 +187,7 @@ test("the prompt notes read/grep inside exec with apply_patch for edit/write, an
   );
   assert.doesNotMatch(without, /Code Mode has no read or grep tool/);
   assert.doesNotMatch(without, /tool_search finds/);
+  assert.doesNotMatch(without, /ast_grep_search/);
   const withSearch = buildCodeModeToolsPrompt([
     tool("exec_command"),
     tool("read", true),
@@ -200,6 +201,30 @@ test("the prompt notes read/grep inside exec with apply_patch for edit/write, an
     buildCodeModeToolsPrompt([tool("exec_command"), tool("read", true), tool("tool_search", true)]),
     withSearch,
     "byte-identical for the same tools",
+  );
+});
+
+test("when ast_grep_search is bridged alongside read or grep, the prompt prefers tools.ast_grep_search over raw tools.grep", () => {
+  const withAstGrep = buildCodeModeToolsPrompt([
+    tool("exec_command"),
+    tool("read", true),
+    tool("grep", true),
+    tool("ast_grep_search", true),
+  ]);
+  assert.match(
+    withAstGrep,
+    /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec — prefer tools\.ast_grep_search for structural code search over raw tools\.grep\.$/m,
+  );
+
+  const withoutAstGrep = buildCodeModeToolsPrompt([
+    tool("exec_command"),
+    tool("read", true),
+    tool("grep", true),
+  ]);
+  assert.doesNotMatch(withoutAstGrep, /ast_grep_search/);
+  assert.match(
+    withoutAstGrep,
+    /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec\.$/m,
   );
 });
 

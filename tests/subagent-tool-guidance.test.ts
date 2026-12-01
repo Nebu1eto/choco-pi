@@ -39,7 +39,33 @@ const CODE_MODE = {
   tools: ["exec", "wait", "exec_command", "apply_patch", "tool_search", "symbol_search"],
 };
 
-test("Code Mode guidance names no read, grep, edit, or write tool", () => {
+const CODE_MODE_WITH_READ_GREP = {
+  codeMode: true,
+  tools: [
+    "exec",
+    "wait",
+    "exec_command",
+    "apply_patch",
+    "read",
+    "grep",
+    "tool_search",
+    "symbol_search",
+  ],
+};
+
+test("Code Mode guidance reflects available tools inside exec and mentions searchTools()", () => {
+  const fullBlock = subAgentBlock(
+    buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", { toolSurface: CODE_MODE_WITH_READ_GREP }),
+  );
+  assert.ok(fullBlock.length > 0);
+  assert.doesNotMatch(fullBlock, /Use the (?:read|grep|edit|write|find) tool/);
+  assert.match(
+    fullBlock,
+    /Read and search files with tools\.read, tools\.grep, or tools\.exec_command inside exec/,
+  );
+  assert.match(fullBlock, /Edit files with tools\.apply_patch inside exec/);
+  assert.match(fullBlock, /searchTools\(\) or tool_search finds the rest/);
+
   const block = subAgentBlock(
     buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", { toolSurface: CODE_MODE }),
   );
@@ -47,13 +73,65 @@ test("Code Mode guidance names no read, grep, edit, or write tool", () => {
   assert.doesNotMatch(block, /Use the (?:read|grep|edit|write|find) tool/);
   assert.match(block, /tools\.exec_command \(rg, sed -n\) inside exec/);
   assert.match(block, /Edit files with tools\.apply_patch inside exec/);
-  assert.match(block, /tool_search finds the rest/);
+  assert.match(block, /searchTools\(\) or tool_search finds the rest/);
+
+  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "read", "grep"] }), [
+    "Read and search files with tools.read and tools.grep inside exec",
+    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  ]);
+  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "read", "exec_command"] }), [
+    "Read files with tools.read and search files with tools.exec_command (rg) inside exec",
+    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  ]);
+  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "read"] }), [
+    "Read files with tools.read inside exec",
+    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  ]);
+  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "grep", "exec_command"] }), [
+    "Search files with tools.grep and read files with tools.exec_command (sed -n) inside exec",
+    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  ]);
+  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "grep"] }), [
+    "Search files with tools.grep inside exec",
+    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  ]);
+  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec"] }), [
+    "Code Mode has no read or grep tool",
+    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  ]);
+  assert.deepEqual(
+    buildToolGuidance({
+      codeMode: true,
+      tools: ["exec", "read", "grep", "exec_command", "ast_grep_search", "tool_search"],
+    }),
+    [
+      "Read and search files with tools.read, tools.grep, or tools.exec_command inside exec",
+      "Prefer tools.ast_grep_search for structural code search; use tools.grep for literal/plain-text or non-code search",
+      "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() or tool_search finds the rest",
+    ],
+  );
+  assert.deepEqual(
+    buildToolGuidance({
+      codeMode: true,
+      tools: ["exec", "read", "ast_grep_search"],
+    }),
+    [
+      "Read files with tools.read inside exec",
+      "Prefer tools.ast_grep_search for structural code search inside exec",
+      "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+    ],
+  );
 });
 
-test("normal-mode guidance lists only present tools and never grep while it is disabled", () => {
+test("normal-mode guidance lists only present tools including grep when available", () => {
   assert.deepEqual(buildToolGuidance({ codeMode: false, tools: ["read", "bash", "find", "ls"] }), [
     "Use the read tool instead of cat/head/tail",
     "Use the find tool instead of bash find/ls for file search",
+  ]);
+  assert.deepEqual(buildToolGuidance({ codeMode: false, tools: ["read", "grep", "find", "ls"] }), [
+    "Use the read tool instead of cat/head/tail",
+    "Use the find tool instead of bash find/ls for file search",
+    "Use the grep tool instead of bash grep/rg for content search",
   ]);
   const block = subAgentBlock(
     buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", {
@@ -66,9 +144,11 @@ test("normal-mode guidance lists only present tools and never grep while it is d
 });
 
 test("guidance is byte-identical for the same mode and tool set, whatever the order", () => {
-  const first = buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", { toolSurface: CODE_MODE });
+  const first = buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", {
+    toolSurface: CODE_MODE_WITH_READ_GREP,
+  });
   const second = buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", {
-    toolSurface: { codeMode: true, tools: [...CODE_MODE.tools].reverse() },
+    toolSurface: { codeMode: true, tools: [...CODE_MODE_WITH_READ_GREP.tools].reverse() },
   });
   assert.equal(subAgentBlock(first), subAgentBlock(second));
 });
@@ -80,13 +160,42 @@ test("a child of a Code Mode parent is predicted to run in Code Mode", () => {
     toolNames: ["read", "bash", "edit", "write", "grep", "find", "ls"],
   });
   assert.equal(predicted.codeMode, true);
+  assert.deepEqual(predicted.tools, [
+    "exec",
+    "wait",
+    "exec_command",
+    "apply_patch",
+    "read",
+    "grep",
+    "tool_search",
+  ]);
+  assert.equal(sameToolGuidance(predicted, CODE_MODE_WITH_READ_GREP), true);
+
+  const readOnlyPredicted = predictChildToolSurface({
+    parentActiveTools: ["exec", "wait", "tool_search"],
+    extensionsEnabled: true,
+    toolNames: ["read", "find", "ls"],
+    disallowedTools: ["grep"],
+  });
+  assert.deepEqual(readOnlyPredicted, {
+    codeMode: true,
+    tools: ["exec", "wait", "exec_command", "apply_patch", "read", "tool_search"],
+  });
+  assert.equal(
+    sameToolGuidance(readOnlyPredicted, {
+      codeMode: true,
+      tools: ["exec", "wait", "exec_command", "apply_patch", "read", "tool_search", "find", "ls"],
+    }),
+    true,
+  );
+
   assert.deepEqual(
     predictChildToolSurface({
       parentActiveTools: ["exec", "wait"],
       extensionsEnabled: false,
       toolNames: ["read", "grep", "find", "ls"],
     }),
-    { codeMode: false, tools: ["read", "find", "ls"] },
+    { codeMode: false, tools: ["read", "grep", "find", "ls"] },
   );
 });
 
