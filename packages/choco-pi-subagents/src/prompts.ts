@@ -65,8 +65,8 @@ export function buildToolGuidance(surface: ToolSurface): string[] {
     if (has.has("ast_grep_search")) {
       lines.push(
         hasGrep
-          ? "Prefer tools.ast_grep_search for structural code search; use tools.grep for literal/plain-text or non-code search"
-          : "Prefer tools.ast_grep_search for structural code search inside exec",
+          ? "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; use tools.grep for plain-text, literal, log, config, or non-code searches"
+          : "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) inside exec",
       );
     }
     if (has.has("apply_patch")) lines.push("Edit files with tools.apply_patch inside exec");

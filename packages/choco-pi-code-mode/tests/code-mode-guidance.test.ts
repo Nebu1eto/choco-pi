@@ -204,24 +204,35 @@ test("the prompt notes read/grep inside exec with apply_patch for edit/write, an
   );
 });
 
-test("when ast_grep_search is bridged alongside read or grep, the prompt prefers tools.ast_grep_search over raw tools.grep", () => {
+test("when ast_grep_search is bridged, the prompt emits standalone Code search guidance and qualifies the grep tool line", () => {
   const withAstGrep = buildCodeModeToolsPrompt([
     tool("exec_command"),
     tool("read", true),
-    tool("grep", true),
-    tool("ast_grep_search", true),
+    tool("grep", true, "Search files for patterns."),
+    tool("ast_grep_search", true, "AST-aware structural code search."),
   ]);
   assert.match(
     withAstGrep,
-    /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec — prefer tools\.ast_grep_search for structural code search over raw tools\.grep\.$/m,
+    /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec\.$/m,
+  );
+  assert.match(
+    withAstGrep,
+    /^Code search: default to tools\.ast_grep_search when searching source code \(definitions, call sites, syntax patterns, symbols\) rather than tools\.grep or shell grep\/rg via tools\.exec_command; use tools\.grep only for plain-text, literal, log, config, or non-code searches\.$/m,
+  );
+  assert.match(
+    withAstGrep,
+    /^grep: Search files for patterns\. \(plain-text\/non-code only; use ast_grep_search for code\)$/m,
   );
 
   const withoutAstGrep = buildCodeModeToolsPrompt([
     tool("exec_command"),
     tool("read", true),
-    tool("grep", true),
+    tool("grep", true, "Search files for patterns."),
   ]);
   assert.doesNotMatch(withoutAstGrep, /ast_grep_search/);
+  assert.doesNotMatch(withoutAstGrep, /^Code search:/m);
+  assert.doesNotMatch(withoutAstGrep, /plain-text\/non-code only/);
+  assert.match(withoutAstGrep, /^grep: Search files for patterns\.$/m);
   assert.match(
     withoutAstGrep,
     /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec\.$/m,

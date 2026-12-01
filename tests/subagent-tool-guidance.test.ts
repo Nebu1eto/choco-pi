@@ -106,7 +106,7 @@ test("Code Mode guidance reflects available tools inside exec and mentions searc
     }),
     [
       "Read and search files with tools.read, tools.grep, or tools.exec_command inside exec",
-      "Prefer tools.ast_grep_search for structural code search; use tools.grep for literal/plain-text or non-code search",
+      "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; use tools.grep for plain-text, literal, log, config, or non-code searches",
       "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() or tool_search finds the rest",
     ],
   );
@@ -117,9 +117,23 @@ test("Code Mode guidance reflects available tools inside exec and mentions searc
     }),
     [
       "Read files with tools.read inside exec",
-      "Prefer tools.ast_grep_search for structural code search inside exec",
+      "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) inside exec",
       "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
     ],
+  );
+  assert.equal(
+    sameToolGuidance(
+      { codeMode: true, tools: ["exec", "read", "grep", "ast_grep_search"] },
+      { codeMode: true, tools: ["ast_grep_search", "grep", "read", "exec"] },
+    ),
+    true,
+  );
+  assert.equal(
+    sameToolGuidance(
+      { codeMode: true, tools: ["exec", "read", "grep", "ast_grep_search"] },
+      { codeMode: true, tools: ["exec", "read", "grep"] },
+    ),
+    false,
   );
 });
 

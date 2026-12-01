@@ -54,8 +54,9 @@ const CODE_MODE_PROMPT_END = "</code_mode_tools>";
 const BRIDGED_SUMMARY_WORD_LIMIT = 8;
 const CODE_MODE_FILE_TOOLS =
   "In Code Mode, edit and write use tools.apply_patch; tools.read and tools.grep are callable inside exec.";
-const CODE_MODE_FILE_TOOLS_WITH_AST_GREP =
-  "In Code Mode, edit and write use tools.apply_patch; tools.read and tools.grep are callable inside exec — prefer tools.ast_grep_search for structural code search over raw tools.grep.";
+const CODE_MODE_AST_GREP_GUIDANCE =
+  "Code search: default to tools.ast_grep_search when searching source code (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg via tools.exec_command; use tools.grep only for plain-text, literal, log, config, or non-code searches.";
+const GREP_AST_GREP_QUALIFIER = " (plain-text/non-code only; use ast_grep_search for code)";
 const CODE_MODE_TOOL_SEARCH = "tool_search finds Pi tools callable as tools.<name>.";
 const CODE_MODE_ROUTING_GUIDANCE = [
   `Composition: ${CODE_MODE_DEFAULT_ROUTING}.`,
@@ -70,21 +71,21 @@ const CODE_MODE_ROUTING_GUIDANCE = [
 function buildCapabilityGuidance(tools: CodeModeToolDefinition[]): string {
   const names = new Set(tools.map((tool) => tool.name));
   const hasFileTools = names.has("read") || names.has("grep");
-  const fileToolsNote = hasFileTools
-    ? names.has("ast_grep_search")
-      ? CODE_MODE_FILE_TOOLS_WITH_AST_GREP
-      : CODE_MODE_FILE_TOOLS
-    : "";
+  const fileToolsNote = hasFileTools ? CODE_MODE_FILE_TOOLS : "";
   const discoveryParts = [
     fileToolsNote,
     names.has("tool_search") ? CODE_MODE_TOOL_SEARCH : "",
   ].filter(Boolean);
   const discovery = discoveryParts.join(" ");
-  const guidance = discovery
-    ? `${CODE_MODE_ROUTING_GUIDANCE}\n${discovery}`
-    : CODE_MODE_ROUTING_GUIDANCE;
-  if (!names.has("read_text")) return guidance;
-  return `${guidance}\nread_text reads observed UI text by reference; it is not a filesystem reader. Read files with an available exec_command or a direct read outside code mode, as capabilities permit.`;
+  const lines = [CODE_MODE_ROUTING_GUIDANCE];
+  if (discovery) lines.push(discovery);
+  if (names.has("ast_grep_search")) lines.push(CODE_MODE_AST_GREP_GUIDANCE);
+  if (names.has("read_text")) {
+    lines.push(
+      "read_text reads observed UI text by reference; it is not a filesystem reader. Read files with an available exec_command or a direct read outside code mode, as capabilities permit.",
+    );
+  }
+  return lines.join("\n");
 }
 
 const READ_ONLY_EXAMPLES = new Map<string, string>([
@@ -143,7 +144,10 @@ function bridgedToolCall(tool: CodeModeToolDefinition): string {
   return toolCallSignature(tool.name, schema, true) ?? tool.name;
 }
 
-function renderBridgedToolLine(tool: ProgrammaticCodeModeToolDefinition): string {
+function renderBridgedToolLine(
+  tool: ProgrammaticCodeModeToolDefinition,
+  hasAstGrep = false,
+): string {
   const promptSummary = tool.summary?.trim() ?? "";
   const descriptionSummary = tool.description?.split(/(?<=[.!?])(?:\s|$)/, 1)[0]?.trim() ?? "";
   const summary = promptSummary || descriptionSummary || "Deferred Pi tool";
@@ -152,7 +156,8 @@ function renderBridgedToolLine(tool: ProgrammaticCodeModeToolDefinition): string
     words.length > BRIDGED_SUMMARY_WORD_LIMIT
       ? `${words.slice(0, BRIDGED_SUMMARY_WORD_LIMIT).join(" ")}…`
       : words.join(" ");
-  return `${bridgedToolCall(tool)}: ${boundedSummary}`;
+  const qualifier = hasAstGrep && tool.name === "grep" ? GREP_AST_GREP_QUALIFIER : "";
+  return `${bridgedToolCall(tool)}: ${boundedSummary}${qualifier}`;
 }
 
 function collectToolGuidelines(tool: ProgrammaticCodeModeToolDefinition): string[] {
@@ -178,8 +183,9 @@ function shouldEmitInlineGuidelines(
 function renderBridgedToolEntry(
   tool: ProgrammaticCodeModeToolDefinition,
   mode: "on" | "only" | undefined,
+  hasAstGrep = false,
 ): string {
-  const baseLine = renderBridgedToolLine(tool);
+  const baseLine = renderBridgedToolLine(tool, hasAstGrep);
   if (!shouldEmitInlineGuidelines(tool, mode)) return baseLine;
   const guidelines = collectToolGuidelines(tool);
   if (guidelines.length === 0) return baseLine;
@@ -257,11 +263,12 @@ export function buildBridgedToolsLine(
       !isConfiguredCustomTool(tool) && !isHiddenTool(tool) && tool.deferLoading,
   );
   if (bridgedTools.length === 0) return "";
+  const hasAstGrep = tools.some((tool) => !isHiddenTool(tool) && tool.name === "ast_grep_search");
   const deferredTools = bridgedTools.filter((tool) => tool.exposure === "deferred");
   const inlineCandidates = bridgedTools.filter((tool) => tool.exposure !== "deferred");
   const budget = options?.inlineBudget ?? DEFAULT_INLINE_TOKEN_BUDGET;
   const renderEntry = (tool: ProgrammaticCodeModeToolDefinition) =>
-    renderBridgedToolEntry(tool, options?.mode);
+    renderBridgedToolEntry(tool, options?.mode, hasAstGrep);
   const { included, omitted } = selectToolsWithinBudget(inlineCandidates, renderEntry, budget);
   const sortedIncluded = [...included].sort((left, right) => left.name.localeCompare(right.name));
   const inlineBlock =
