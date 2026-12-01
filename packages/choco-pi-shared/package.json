@@ -19,6 +19,7 @@
     "./scratch-path": "./src/scratch-path.ts",
     "./stop-control": "./src/stop-control.ts",
     "./symbols": "./src/symbols.ts",
+    "./tool-search-index": "./src/tool-search-index.ts",
     "./value-guards": "./src/value-guards.ts"
   },
   "scripts": {
