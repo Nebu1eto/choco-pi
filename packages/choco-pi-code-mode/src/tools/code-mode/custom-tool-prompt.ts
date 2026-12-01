@@ -56,6 +56,13 @@ const CODE_MODE_FILE_TOOLS =
   "In Code Mode, edit and write use tools.apply_patch; tools.read and tools.grep are callable inside exec.";
 const CODE_MODE_AST_GREP_GUIDANCE =
   "Code search: default to tools.ast_grep_search when searching source code (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg via tools.exec_command; use tools.grep only for plain-text, literal, log, config, or non-code searches.";
+const CODE_NAVIGATION_TOOLS = [
+  "symbol_search",
+  "ast_grep_outline",
+  "read_symbol",
+  "read_enclosing",
+  "lsp_navigation",
+];
 const GREP_AST_GREP_QUALIFIER = " (plain-text/non-code only; use ast_grep_search for code)";
 const CODE_MODE_TOOL_SEARCH = "tool_search finds Pi tools callable as tools.<name>.";
 const CODE_MODE_ROUTING_GUIDANCE = [
@@ -80,6 +87,15 @@ function buildCapabilityGuidance(tools: CodeModeToolDefinition[]): string {
   const lines = [CODE_MODE_ROUTING_GUIDANCE];
   if (discovery) lines.push(discovery);
   if (names.has("ast_grep_search")) lines.push(CODE_MODE_AST_GREP_GUIDANCE);
+  const navigation = CODE_NAVIGATION_TOOLS.filter((name) => names.has(name));
+  if (navigation.length) {
+    const dumpClause = names.has("exec_command")
+      ? " or dumping source files via tools.exec_command (cat/sed/head/tail)"
+      : "";
+    lines.push(
+      `Code navigation: for large or unfamiliar source files (over ~150 lines), use ${navigation.map((name) => `tools.${name}`).join(", ")} instead of paging whole files with tools.read${dumpClause}; use tools.read or tools.grep for small files, configs, docs, or when semantic tools fail.`,
+    );
+  }
   if (names.has("read_text")) {
     lines.push(
       "read_text reads observed UI text by reference; it is not a filesystem reader. Read files with an available exec_command or a direct read outside code mode, as capabilities permit.",
@@ -94,8 +110,26 @@ const READ_ONLY_EXAMPLES = new Map<string, string>([
   ["lsp_diagnostics", 'tools.lsp_diagnostics({path: "src/example.ts", severity: "error"})'],
 ]);
 
+const SEMANTIC_EXAMPLES = new Map<string, string>([
+  ["symbol_search", 'tools.symbol_search({query:"target symbol",limit:5})'],
+  ["ast_grep_outline", 'tools.ast_grep_outline({paths:["src/example.ts"]})'],
+  [
+    "ast_grep_search",
+    'tools.ast_grep_search({lang:"typescript",pattern:"targetCall($ARG)",paths:["src"]})',
+  ],
+]);
+const LIST_FILES_EXAMPLE = 'tools.exec_command({description:"List files",cmd:"rg --files"})';
+
 function buildCapabilityExample(tools: CodeModeToolDefinition[]): string {
   const names = new Set(tools.map((tool) => tool.name));
+  const semantic = [...SEMANTIC_EXAMPLES]
+    .filter(([name]) => names.has(name))
+    .slice(0, 2)
+    .map(([, call]) => call);
+  if (semantic.length && names.has("exec_command")) {
+    const calls = semantic.length < 2 ? [LIST_FILES_EXAMPLE, ...semantic] : semantic;
+    return `Pattern: text(await Promise.all([${calls.join(",")}]))`;
+  }
   if (names.has("exec_command"))
     return 'Pattern: text(await Promise.all([tools.exec_command({description:"List files",cmd:"rg --files"}),tools.exec_command({description:"Find TODOs",cmd:"rg -n TODO"})]))';
   const calls = [...READ_ONLY_EXAMPLES]

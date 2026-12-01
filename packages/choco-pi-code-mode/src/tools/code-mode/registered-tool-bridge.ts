@@ -29,7 +29,7 @@ export const BRIDGE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   "web_run",
   "Agent",
   "get_subagent_result",
-  "steer_subagent",
+  "agent_message",
   "stop_subagent",
   "shell_start",
   "shell_read",

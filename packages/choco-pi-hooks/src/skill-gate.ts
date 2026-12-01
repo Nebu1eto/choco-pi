@@ -16,7 +16,7 @@ export interface SkillGateCall {
 }
 
 const COMMIT_SKILL = "commit";
-const WORKFLOW_SKILLS = ["task-inline", "task", "task-hotfix", "task-dynamic"];
+const WORKFLOW_SKILLS = ["task-inline", "task", "task-dynamic"];
 const COMMAND_FIELDS = new Map([
   ["bash", "command"],
   ["exec_command", "cmd"],

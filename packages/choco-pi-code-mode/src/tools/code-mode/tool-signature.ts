@@ -55,8 +55,14 @@ function computeSignatures(schema: ParameterSchema): ParameterSignatures {
   });
   const full = entries.map((entry) => entry.text).join(", ");
   if (entries.length <= MAX_COMPACT_PROPERTIES) return { full, compact: full };
-  const compact = [...entries.filter((entry) => entry.required).map((entry) => entry.text), "…"];
-  return { full, compact: compact.join(", ") };
+  let optionalSlots = MAX_COMPACT_PROPERTIES - entries.filter((entry) => entry.required).length;
+  const kept = entries.filter((entry) => {
+    if (entry.required) return true;
+    if (optionalSlots <= 0) return false;
+    optionalSlots -= 1;
+    return true;
+  });
+  return { full, compact: [...kept.map((entry) => entry.text), "…"].join(", ") };
 }
 
 function cachedSignatures(schema: BoundaryValue): ParameterSignatures | undefined {

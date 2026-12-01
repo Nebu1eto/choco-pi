@@ -42,6 +42,32 @@ test("root capabilities receive a shell example built from exec_command", () => 
     prompt,
     /text\(await Promise\.all\(\[tools\.exec_command\(\{description:"List files"/,
   );
+  assert.doesNotMatch(prompt, /^Code navigation:/m);
+});
+
+test("root capabilities with semantic tools demonstrate them instead of shell search", () => {
+  const prompt = buildCodeModeToolsPrompt([
+    tool("exec_command"),
+    tool("read", true),
+    tool("symbol_search", true),
+    tool("ast_grep_outline", true),
+    tool("read_symbol", true),
+  ]);
+  assert.match(
+    prompt,
+    /^Pattern: text\(await Promise\.all\(\[tools\.symbol_search\(\{query:"target symbol",limit:5\}\),tools\.ast_grep_outline\(\{paths:\["src\/example\.ts"\]\}\)\]\)\)$/m,
+  );
+  assert.doesNotMatch(prompt, /rg -n TODO|rg --files/);
+  assert.match(
+    prompt,
+    /^Code navigation: for large or unfamiliar source files \(over ~150 lines\), use tools\.symbol_search, tools\.ast_grep_outline, tools\.read_symbol instead of paging whole files with tools\.read or dumping source files via tools\.exec_command \(cat\/sed\/head\/tail\); use tools\.read or tools\.grep for small files, configs, docs, or when semantic tools fail\.$/m,
+  );
+
+  const single = buildCodeModeToolsPrompt([tool("exec_command"), tool("ast_grep_search", true)]);
+  assert.match(
+    single,
+    /^Pattern: text\(await Promise\.all\(\[tools\.exec_command\(\{description:"List files",cmd:"rg --files"\}\),tools\.ast_grep_search\(\{lang:"typescript",pattern:"targetCall\(\$ARG\)",paths:\["src"\]\}\)\]\)\)$/m,
+  );
 });
 
 test("restricted child example preserves successful and failed read-only outcomes", async () => {

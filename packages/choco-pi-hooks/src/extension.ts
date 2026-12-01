@@ -18,6 +18,7 @@ import {
 } from "@choco-pi/shared/scratch-path";
 import { loadHookSources } from "./config.ts";
 import { SkillGate } from "./skill-gate.ts";
+import { NavigationHint } from "./navigation-hint.ts";
 import { createPiHookBackends } from "./backends.ts";
 import { HookEngine } from "./engine.ts";
 import { PROJECT_DIR_FIELD, sessionEndBudget } from "./executor.ts";
@@ -232,6 +233,7 @@ export default function chocoPiHooks(pi: ExtensionAPI): void {
   const pendingScratchWarnings = new Map<string, string[]>();
   const MAX_PENDING_SCRATCH_WARNINGS = 256;
   const skillGate = new SkillGate();
+  const navigationHint = new NavigationHint();
   const pendingSkillWarnings = new Map<string, string[]>();
 
   function reload(ctx: ExtensionContext): void {
@@ -444,6 +446,7 @@ export default function chocoPiHooks(pi: ExtensionAPI): void {
     scratchWarner.reset();
     pendingScratchWarnings.clear();
     skillGate.reset();
+    navigationHint.reset();
     pendingSkillWarnings.clear();
     preToolContext.clear();
     toolStarts.clear();
@@ -602,14 +605,18 @@ export default function chocoPiHooks(pi: ExtensionAPI): void {
       pendingScratchWarnings.set(event.toolCallId, scratchWarnings);
     }
     const blocked = result.blocked || result.permissionDecision === "deny" || !result.continue;
+    const toolInput = isJsonRecord(event.input) ? event.input : {};
     const skillWarnings = blocked
       ? []
-      : skillGate.check({
-          toolName: event.toolName,
-          input: isJsonRecord(event.input) ? event.input : {},
-          cwd: ctx.cwd,
-          rootSession: !identity,
-        });
+      : [
+          ...skillGate.check({
+            toolName: event.toolName,
+            input: toolInput,
+            cwd: ctx.cwd,
+            rootSession: !identity,
+          }),
+          ...navigationHint.check({ toolName: event.toolName, input: toolInput, cwd: ctx.cwd }),
+        ];
     if (skillWarnings.length) {
       const owner = event.toolCallId.split("/")[0] ?? event.toolCallId;
       if (
@@ -722,6 +729,8 @@ export default function chocoPiHooks(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     const skills = event.systemPromptOptions.skills;
     if (Array.isArray(skills)) skillGate.setSkills(skills);
+    const selectedTools = event.systemPromptOptions.selectedTools;
+    if (Array.isArray(selectedTools)) navigationHint.setTools(selectedTools);
     if (event.messageType === "user" && isStringValue(event.prompt))
       skillGate.notePrompt(event.prompt);
     if (identity) {

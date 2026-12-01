@@ -88,7 +88,12 @@ function textOf(result: JsonRecord | undefined): string[] {
   );
 }
 
-async function session(t: test.TestContext, sessionId: string, prompt: string) {
+async function session(
+  t: test.TestContext,
+  sessionId: string,
+  prompt: string,
+  selectedTools: readonly string[] = [],
+) {
   t.mock.method(HookEngine.prototype, "run", async (input: HookInput) =>
     mergeResults(input.hook_event_name, []),
   );
@@ -97,7 +102,12 @@ async function session(t: test.TestContext, sessionId: string, prompt: string) {
   await hooks.emit("session_start", { reason: "startup" }, ctx);
   await hooks.emit(
     "before_agent_start",
-    { messageType: "user", prompt, systemPrompt: "", systemPromptOptions: { skills: SKILLS } },
+    {
+      messageType: "user",
+      prompt,
+      systemPrompt: "",
+      systemPromptOptions: { skills: SKILLS, selectedTools: [...selectedTools] },
+    },
     ctx,
   );
   t.after(async () => {
@@ -179,4 +189,48 @@ test("a read workflow skill suppresses the first-edit warning", async (t) => {
   const { run } = await session(t, "skill-gate-workflow-read", "fix the bug");
   assert.deepEqual(await run("a", "exec_command", { cmd: `cat ${TASK_INLINE}` }), []);
   assert.deepEqual(await run("b", "edit", { path: "/work/project/src/a.ts" }), []);
+});
+
+const SEMANTIC_TOOLS = [
+  "read",
+  "exec_command",
+  "ast_grep_outline",
+  "read_symbol",
+  "symbol_search",
+  "ast_grep_search",
+];
+
+test("paging one source file with read offsets hints once without blocking", async (t) => {
+  const { run } = await session(t, "navigation-read", "explain", SEMANTIC_TOOLS);
+  assert.deepEqual(await run("a", "read", { path: "src/a.ts" }), []);
+  assert.deepEqual(await run("b", "read", { path: "src/a.ts", offset: 200 }), []);
+  assert.deepEqual(await run("c", "read", { path: "docs/a.md", offset: 1 }), []);
+  assert.deepEqual(await run("d", "read", { path: "docs/a.md", offset: 80 }), []);
+  const [, hint, extra] = await run("e", "read", { path: "src/a.ts", offset: 400 });
+  assert.match(hint ?? "", /^Navigation hint: .*`read` offsets 2 times/);
+  assert.ok(hint?.includes("`ast_grep_outline`, `read_symbol`"));
+  assert.ok(!hint?.includes("read_enclosing"));
+  assert.equal(extra, undefined);
+  assert.deepEqual(await run("f", "read", { path: "src/b.py", offset: 1 }), []);
+  assert.deepEqual(await run("g", "read", { path: "src/b.py", offset: 90 }), []);
+});
+
+test("a shell rg on source files hints once on the top-level exec result", async (t) => {
+  const { call, result, run } = await session(t, "navigation-search", "explain", SEMANTIC_TOOLS);
+  assert.deepEqual(await run("a", "bash", { command: "rg -n TODO docs" }), []);
+  assert.deepEqual(await run("b", "bash", { command: "rg --files -g '*.ts'" }), []);
+  await call("p", "exec", { code: "await tools.exec_command({ cmd })" });
+  const nested = { cmd: "rg -n parseConfig --type ts src" };
+  await call("p/1", "exec_command", nested, "p");
+  assert.deepEqual(textOf(await result("p/1", "exec_command", nested, "p")), []);
+  const [, hint] = textOf(await result("p", "exec", { code: "" }));
+  assert.match(hint ?? "", /^Navigation hint: .*`symbol_search`, `ast_grep_search`/);
+  assert.deepEqual(await run("c", "bash", { command: "grep -rn parseConfig src/a.ts" }), []);
+});
+
+test("navigation hints stay silent when no suggested tool is selected", async (t) => {
+  const { run } = await session(t, "navigation-unavailable", "explain", ["read", "bash"]);
+  assert.deepEqual(await run("a", "read", { path: "src/a.ts", offset: 1 }), []);
+  assert.deepEqual(await run("b", "read", { path: "src/a.ts", offset: 90 }), []);
+  assert.deepEqual(await run("c", "bash", { command: "grep -rn foo src/a.ts" }), []);
 });
