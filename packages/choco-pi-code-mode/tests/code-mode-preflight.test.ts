@@ -37,11 +37,25 @@ test("restricted source preflight names unavailable globals and the notebook alt
   assert.match(deno, /Deno is not available in restricted code mode/);
   assert.match(deno, /notebook cells DO have Deno/);
 
-  const consoleError = messageFromThrown(() =>
-    preflightCodeModeSource("console.log('x');", RESTRICTED),
+  for (const source of ["process.cwd();", "fetch('https://example.com');", "require('node:fs');"]) {
+    assert.match(
+      messageFromThrown(() => preflightCodeModeSource(source, RESTRICTED)),
+      /\[unsupported_global\]/,
+    );
+  }
+
+  assert.doesNotThrow(() =>
+    preflightCodeModeSource(
+      [
+        "console.log('x');",
+        "const matches = await searchTools('docs', { limit: 3 });",
+        "const desc = await describeTool('read');",
+        "const ns = await describeNamespace('mcp__docs');",
+        "return { matches, desc, ns };",
+      ].join("\n"),
+      RESTRICTED,
+    ),
   );
-  assert.match(consoleError, /console is not available in restricted code mode/);
-  assert.match(consoleError, /use text\(\)\/notify\(\)/);
 });
 
 test("source strings and notebook console use do not trigger restricted-global preflight", () => {

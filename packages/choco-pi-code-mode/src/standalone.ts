@@ -25,7 +25,13 @@ const CODE_MODE_OWNED_TOOL_NAMES: readonly string[] = [
   "view_image",
 ];
 
-const REPLACED_DIRECT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write"];
+const REPLACED_DIRECT_TOOL_NAMES: readonly string[] = [
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+];
 
 export const DEFAULT_STANDALONE_CODE_MODE_CONFIG: CodeModeToolConfig = {
   tools: { customRustBinariesDir: "", viewImageFallback: false },

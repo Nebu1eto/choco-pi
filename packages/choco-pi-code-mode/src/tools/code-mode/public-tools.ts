@@ -1,19 +1,43 @@
-import { isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
+import { isFunctionValue, isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
+import type {
+  ExtensionAPI,
+  ExtensionToolContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "../../schema-bridge.ts";
 import { getExperimentalToolSampling } from "../tool-sampling.ts";
+import { computeHiddenDeclarations, reachesToolsFromSource } from "./codemode-catalog.ts";
 import { DEFAULT_CODE_MODE_OUTPUT_TOKENS, MAX_CODE_MODE_OUTPUT_TOKENS } from "./host-protocol.ts";
 import { MAX_CODE_MODE_WAIT_MS } from "../exec/shell.ts";
 import { EXEC_DESCRIPTION, WAIT_DESCRIPTION } from "./custom-tool-prompt.ts";
 import { createCodeModeRenderTracker } from "./render-tracker.ts";
 import { renderExecCall, renderWaitCall } from "./call-rendering.ts";
 import { renderTrackedCodeModeResult } from "./result-rendering.ts";
+import { CODEMODE_STORE_ENTRY_TYPE, type CodemodeStoreEntryData } from "./session-store.ts";
 import type { SharedCodeModeRuntime } from "./shared-runtime.ts";
-import { formatRunningExecSessionGuidance, toCodeModeToolResult } from "./tool-result.ts";
-import type { CodeModeRenderContext, CodeModeRenderTheme, ToolExecutionContext } from "./types.ts";
+import { readCodemodePromptOptions } from "./tool-events.ts";
+import {
+  formatRunningExecSessionGuidance,
+  formatRuntimeResponseWithArtifacts,
+} from "./tool-result.ts";
+import type {
+  CodeModeRenderContext,
+  CodeModeRenderTheme,
+  CodeModeToolDefinition,
+  ToolExecutionContext,
+} from "./types.ts";
 import { CODE_MODE_EXEC_CONSTRAINED_SAMPLING } from "./exec-contract.ts";
-import { registeredToolNames, registeredToolRunner } from "./registered-tool-bridge.ts";
+import {
+  catalogToolNames,
+  collectBridgedToolsFromPi,
+  type CollectBridgedToolsOptions,
+  registeredToolNames,
+  registeredToolRunner,
+  type ToolCatalogEntry,
+} from "./registered-tool-bridge.ts";
 import { preflightCodeModeSource } from "./source-preflight.ts";
 import {
   registerCodeModePreflightBroker,
@@ -62,17 +86,36 @@ export function registerPublicCodeModeTools(
   const waitAttempts = new Map<string, number>();
   const renderResult = createResultRenderer(runtime, tracker);
   const preflight = registerCodeModePreflightBroker(pi).run;
-  pi.registerTool(createExecTool(runtime, tracker, renderResult, preflight));
-  pi.registerTool(createWaitTool(runtime, tracker, renderResult, waitAttempts, preflight));
+  let latestHasUI = true;
+  const getHasUI = () => latestHasUI;
+  const updateHasUI = (value: boolean) => {
+    latestHasUI = value;
+  };
+  if ("on" in pi && isFunctionValue(pi.on)) {
+    pi.on("before_agent_start", (_event, ctx) => {
+      updateHasUI(Boolean(ctx.hasUI));
+    });
+    pi.on("session_start", (_event, ctx) => {
+      updateHasUI(Boolean(ctx.hasUI));
+    });
+  }
+  pi.registerTool(
+    createExecTool(pi, runtime, tracker, renderResult, preflight, getHasUI, updateHasUI),
+  );
+  pi.registerTool(
+    createWaitTool(pi, runtime, tracker, renderResult, waitAttempts, preflight, updateHasUI),
+  );
 }
 
 function createExecTool(
+  pi: ExtensionAPI,
   runtime: SharedCodeModeRuntime,
   tracker: RenderTracker,
   renderResult: ReturnType<typeof createResultRenderer>,
   preflight: NonNullable<ToolExecutionContext["preflight"]>,
+  getHasUI: () => boolean,
+  updateHasUI: (value: boolean) => void,
 ): ToolDefinition<typeof EXEC_PARAMETERS> {
-  // SAFETY: renderExecCall and createResultRenderer implement this registered tool's renderer callback shapes; assertions bridge SDK generic variance only.
   return {
     name: "exec",
     label: "Exec",
@@ -80,18 +123,40 @@ function createExecTool(
     promptSnippet: "Compose tools with JavaScript",
     parameters: EXEC_PARAMETERS,
     constrainedSampling: CODE_MODE_EXEC_CONSTRAINED_SAMPLING,
-    reachesTools: ({ code }) =>
-      isStringValue(code) ? (/\bALL_TOOLS\b/.test(code) ? "all" : (code.match(/\w+/g) ?? [])) : [],
+    reachesTools: (input) =>
+      reachesToolsFromSource(isStringValue(input["code"]) ? input["code"] : ""),
+    prepareLoadout: (loadout) => {
+      if (Array.isArray(loadout.registered)) {
+        runtime.setRegisteredTools(loadout.registered);
+      }
+      const hidden = computeHiddenDeclarations(loadout, readCodemodePromptOptions(pi).mode, {
+        excludeEditWrite: true,
+        hasUI: getHasUI(),
+      });
+      return hidden.length > 0 ? { hiddenDeclarations: hidden } : undefined;
+    },
     async execute(id, params, signal, onUpdate, ctx) {
+      updateHasUI(Boolean(ctx.hasUI));
       const owner = ctx.sessionManager.getSessionId();
       const cwd = ctx.cwd;
       const nativeAsync = runtime.consumeAsyncCall(owner, id);
       const executionKind = runtime.executionKind(ctx);
-      const tools = runtime.collectTools(ctx);
+      const allTools = readAllTools(pi);
+      const tools = runtime.scopeTools(
+        enrichToolsWithLiveSession(
+          runtime.collectTools(ctx),
+          allTools,
+          ctx,
+          runtime.getRegisteredTools(),
+        ),
+        ctx,
+      );
       preflightCodeModeSource(params.code, {
         mode: executionKind,
         availableToolNames: tools.map((tool) => tool.name),
-        outsideToolNames: registeredToolNames(registeredToolRunner(ctx)),
+        outsideToolNames: allTools
+          ? catalogToolNames({ getAllTools: () => allTools })
+          : registeredToolNames(registeredToolRunner(ctx)),
       });
       tracker.start(id);
       try {
@@ -105,6 +170,8 @@ function createExecTool(
             cwd,
             toolCallId: id,
             extensionContext: ctx,
+            allTools,
+            commitStoreEntries: createStoreCommitter(pi, ctx, owner),
             preflight,
             onUpdate,
             defaultYieldTimeMs: nativeAsync ? 250 : undefined,
@@ -113,30 +180,34 @@ function createExecTool(
           tools,
         );
         tracker.finish(id, response.kind === "yielded" ? "yielded" : "done");
-        return toCodeModeToolResult(response);
+        return await formatRuntimeResponseWithArtifacts(response);
       } catch (error) {
         tracker.finish(id);
         throw error;
       }
     },
-    renderCall: ((
-      args: { code?: unknown },
-      theme: CodeModeRenderTheme,
-      context: CodeModeRenderContext,
-    ) => renderExecCall(args, theme, context, tracker)) as any,
-    renderResult: renderResult as any,
+    renderCall: reinterpretHostValue<
+      NonNullable<ToolDefinition<typeof EXEC_PARAMETERS>["renderCall"]>
+    >((args: { code?: unknown }, theme: CodeModeRenderTheme, context: CodeModeRenderContext) =>
+      renderExecCall(args, theme, context, tracker),
+    ),
+    renderResult:
+      reinterpretHostValue<NonNullable<ToolDefinition<typeof EXEC_PARAMETERS>["renderResult"]>>(
+        renderResult,
+      ),
   };
 }
 
 function createWaitTool(
+  pi: ExtensionAPI,
   runtime: SharedCodeModeRuntime,
   tracker: RenderTracker,
   renderResult: ReturnType<typeof createResultRenderer>,
   waitAttempts: Map<string, number>,
   preflight: NonNullable<ToolExecutionContext["preflight"]>,
+  updateHasUI: (value: boolean) => void,
 ): ToolDefinition<typeof WAIT_PARAMETERS> {
   const constrainedSampling = getExperimentalToolSampling("wait");
-  // SAFETY: renderWaitCall and createResultRenderer implement this registered tool's renderer callback shapes; assertions bridge SDK generic variance only.
   const tool: ToolDefinition<typeof WAIT_PARAMETERS> = {
     name: "wait",
     label: "Wait",
@@ -144,6 +215,8 @@ function createWaitTool(
     promptSnippet: "Resume or terminate an exec cell",
     parameters: WAIT_PARAMETERS,
     async execute(id, params, signal, onUpdate, ctx) {
+      updateHasUI(Boolean(ctx.hasUI));
+      const owner = readSessionId(ctx);
       tracker.start(id);
       try {
         const client = await runtime.getClient(ctx);
@@ -151,6 +224,8 @@ function createWaitTool(
           cwd: ctx.cwd,
           toolCallId: id,
           extensionContext: ctx,
+          allTools: readAllTools(pi),
+          commitStoreEntries: createStoreCommitter(pi, ctx, owner),
           preflight,
           onUpdate,
         };
@@ -201,19 +276,26 @@ function createWaitTool(
         if (response.kind === "yielded") waitAttempts.set(params.cell_id, attempt + 1);
         else waitAttempts.delete(params.cell_id);
         tracker.finish(id, response.kind === "yielded" ? "yielded" : "done");
-        return toCodeModeToolResult(response, params.max_tokens);
+        return await formatRuntimeResponseWithArtifacts(response, { maxTokens: params.max_tokens });
       } catch (error) {
         waitAttempts.delete(params.cell_id);
         tracker.finish(id);
         throw error;
       }
     },
-    renderCall: ((
-      args: { cell_id?: unknown; terminate?: unknown },
-      theme: CodeModeRenderTheme,
-      context: CodeModeRenderContext,
-    ) => renderWaitCall(args, theme, context, tracker)) as any,
-    renderResult: renderResult as any,
+    renderCall: reinterpretHostValue<
+      NonNullable<ToolDefinition<typeof WAIT_PARAMETERS>["renderCall"]>
+    >(
+      (
+        args: { cell_id?: unknown; terminate?: unknown },
+        theme: CodeModeRenderTheme,
+        context: CodeModeRenderContext,
+      ) => renderWaitCall(args, theme, context, tracker),
+    ),
+    renderResult:
+      reinterpretHostValue<NonNullable<ToolDefinition<typeof WAIT_PARAMETERS>["renderResult"]>>(
+        renderResult,
+      ),
   };
   if (constrainedSampling) tool.constrainedSampling = constrainedSampling;
   return tool;
@@ -322,4 +404,78 @@ function createResultRenderer(runtime: SharedCodeModeRuntime, tracker: RenderTra
       tracker,
       runtime.collectRenderTools(),
     );
+}
+
+function readAllTools(pi: ExtensionAPI): readonly ToolCatalogEntry[] | undefined {
+  return "getAllTools" in pi && isFunctionValue(pi.getAllTools) ? pi.getAllTools() : undefined;
+}
+
+function readSessionId(ctx: ExtensionToolContext): string | undefined {
+  const manager = ctx.sessionManager;
+  if (!manager || !isObjectValue(manager)) return undefined;
+  const getSessionId = "getSessionId" in manager ? manager.getSessionId : undefined;
+  if (!isFunctionValue(getSessionId)) return undefined;
+  const value: unknown = getSessionId.call(manager);
+  return isStringValue(value) ? value : undefined;
+}
+
+function createStoreCommitter(
+  pi: ExtensionAPI,
+  ctx: ExtensionToolContext,
+  expectedOwner: string | undefined,
+): ((delta: CodemodeStoreEntryData) => void) | undefined {
+  if (!("appendEntry" in pi && isFunctionValue(pi.appendEntry))) return undefined;
+  return (delta) => {
+    if (expectedOwner !== undefined && readSessionId(ctx) !== expectedOwner) return;
+    pi.appendEntry(CODEMODE_STORE_ENTRY_TYPE, delta);
+  };
+}
+
+function enrichToolsWithLiveSession(
+  baseTools: CodeModeToolDefinition[],
+  allTools: readonly ToolCatalogEntry[] | undefined,
+  ctx: ExtensionToolContext,
+  registeredTools?: readonly AgentTool[],
+): CodeModeToolDefinition[] {
+  if (!allTools) return baseTools;
+  const allByName = new Map(allTools.map((tool) => [tool.name, tool]));
+  const result: CodeModeToolDefinition[] = [];
+  const indexByName = new Map<string, number>();
+  for (const tool of baseTools) {
+    if (!("command" in tool) && tool.deferLoading) {
+      const catalogEntry = allByName.get(tool.name);
+      if (catalogEntry?.exposure === "hidden" || catalogEntry?.exposure === "model-only") {
+        continue;
+      }
+    }
+    indexByName.set(tool.name, result.length);
+    result.push(tool);
+  }
+  const normalizedCatalog: ToolCatalogEntry[] = allTools.map((tool) => ({
+    ...tool,
+    description: isStringValue(tool.description) ? tool.description : "",
+  }));
+  const bridgeOptions: CollectBridgedToolsOptions = {
+    hasUI: Boolean(ctx.hasUI),
+    excludeEditWrite: true,
+  };
+  if (Array.isArray(ctx.tools)) bridgeOptions.callableTools = ctx.tools;
+  if (registeredTools !== undefined) bridgeOptions.registeredTools = registeredTools;
+  const liveBridged = collectBridgedToolsFromPi(
+    { getAllTools: () => normalizedCatalog },
+    bridgeOptions,
+  );
+  for (const bridged of liveBridged) {
+    const existingIndex = indexByName.get(bridged.name);
+    if (existingIndex === undefined) {
+      indexByName.set(bridged.name, result.length);
+      result.push(bridged);
+      continue;
+    }
+    const existing = result[existingIndex]!;
+    if (!("command" in existing) && existing.deferLoading) {
+      result[existingIndex] = bridged;
+    }
+  }
+  return result;
 }

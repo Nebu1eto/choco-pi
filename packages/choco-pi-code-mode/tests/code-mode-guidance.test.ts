@@ -174,17 +174,30 @@ test("bridged catalog is sorted and renders one bounded summary per line", () =>
   );
 });
 
-test("the prompt says Code Mode has no read or grep tool, and names tool_search only when present", () => {
-  const without = buildCodeModeToolsPrompt([tool("exec_command"), tool("module_report", true)]);
-  assert.match(without, /^Code Mode has no read or grep tool\.$/m);
+test("the prompt notes read/grep inside exec with apply_patch for edit/write, and names tool_search only when present", () => {
+  const without = buildCodeModeToolsPrompt([
+    tool("exec_command"),
+    tool("read", true),
+    tool("grep", true),
+    tool("module_report", true),
+  ]);
+  assert.match(
+    without,
+    /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec\.$/m,
+  );
+  assert.doesNotMatch(without, /Code Mode has no read or grep tool/);
   assert.doesNotMatch(without, /tool_search finds/);
-  const withSearch = buildCodeModeToolsPrompt([tool("exec_command"), tool("tool_search", true)]);
+  const withSearch = buildCodeModeToolsPrompt([
+    tool("exec_command"),
+    tool("read", true),
+    tool("tool_search", true),
+  ]);
   assert.match(
     withSearch,
-    /^Code Mode has no read or grep tool\. tool_search finds Pi tools callable as tools\.<name>\.$/m,
+    /^In Code Mode, edit and write use tools\.apply_patch; tools\.read and tools\.grep are callable inside exec\. tool_search finds Pi tools callable as tools\.<name>\.$/m,
   );
   assert.equal(
-    buildCodeModeToolsPrompt([tool("exec_command"), tool("tool_search", true)]),
+    buildCodeModeToolsPrompt([tool("exec_command"), tool("read", true), tool("tool_search", true)]),
     withSearch,
     "byte-identical for the same tools",
   );

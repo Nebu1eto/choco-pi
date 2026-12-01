@@ -16,14 +16,13 @@ interface SourceToken {
 }
 
 const RESTRICTED_CAPABILITIES =
-  "Restricted code mode is fresh JavaScript with tools, models, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS, text(), notify(), and yield_control(); it has no Deno, console, imports, Node, filesystem/network, or browser globals. Notebook cells instead use persistent Deno TypeScript with console, imports/npm, Deno, and Web APIs.";
+  "Restricted code mode is fresh JavaScript with tools, models, console, searchTools, describeTool, describeNamespace, image, generatedImage, store, load, exit, setTimeout, clearTimeout, ALL_TOOLS, text(), notify(), and yield_control(); it has no Deno, imports, Node, filesystem/network, or browser globals. Notebook cells instead use persistent Deno TypeScript with console, imports/npm, Deno, and Web APIs.";
 
 const UNAVAILABLE_GLOBALS = new Map<string, string>([
   [
     "Deno",
     "use a bridged Pi tool or tools.exec_command for filesystem and process work; notebook cells DO have Deno",
   ],
-  ["console", "use text()/notify() to emit output; notebook cells DO have console"],
   [
     "require",
     "use a bridged Pi tool or tools.exec_command; restricted cells do not load Node modules",

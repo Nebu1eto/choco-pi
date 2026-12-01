@@ -25,4 +25,10 @@ test("bridgedToolUsage memoizes per definition and recomputes when parameters ch
 
   const second = definition(hostParams(obj({ other: str() }, { open: true })));
   assert.equal(bridgedToolUsage(second), "await tools.probe({other})");
+
+  const nonIdentifier: ToolDefinition = {
+    ...definition(hostParams(obj({ query: str() }, { open: true }))),
+    name: "mcp.docs/search",
+  };
+  assert.equal(bridgedToolUsage(nonIdentifier), 'await tools["mcp.docs/search"]({query})');
 });

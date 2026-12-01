@@ -1,31 +1,22 @@
-import {
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type {
+  ExtensionContext,
   ExtensionRunner,
-  type ExtensionContext,
-  type ToolDefinition,
+  ToolDefinition,
+  ToolExposure,
+  ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
-import { isStaleContextError } from "@choco-pi/shared/lifecycle";
-import { isBoundaryValue, type BoundaryValue } from "../../adapter/runtime-values.ts";
+import {
+  conditionalProperties,
+  isBoundaryValue,
+  type BoundaryValue,
+} from "../../adapter/runtime-values.ts";
 import { toNestedTool } from "../../adapter/code-mode/nested-tool-adapter.ts";
+import { isString } from "../../value-guards.ts";
 import { enhanceCodeModeNestedToolError } from "./nested-tool-errors.ts";
 import type { ProgrammaticCodeModeToolDefinition } from "./types.ts";
-
-function withLiveCtx<Result>(action: () => Result): Result | undefined {
-  try {
-    return action();
-  } catch (error) {
-    if (isBoundaryValue(error) && isStaleContextError(error)) return undefined;
-    throw error;
-  }
-}
-
-type BridgedRunnerPrototype = typeof ExtensionRunner.prototype & {
-  __chocoPiCodeModeToolBridgeVersion?: number;
-  __chocoPiCodeModeToolBridgeRunners?: ExtensionRunner[] | undefined;
-};
-
-const BRIDGE_CAPTURE_VERSION = 1;
 
 export const BRIDGE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   "exec",
@@ -59,95 +50,51 @@ export const UI_TOOL_NAMES: ReadonlySet<string> = new Set([
   "evaluate_browser",
 ]);
 
+const EDIT_WRITE_TOOLS: ReadonlySet<string> = new Set(["edit", "write"]);
+const VALID_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FALLBACK_SUMMARY_WORD_LIMIT = 12;
 
-function fallbackToolSummary(description: string): string {
+/** Tool catalog entry returned by Pi 1.7.0 `pi.getAllTools()`. */
+export type ToolCatalogEntry = ToolInfo & {
+  readonly label?: string;
+  readonly promptSnippet?: string;
+  readonly outputSchema?: BoundaryValue;
+};
+
+/** Read-only tool catalog source matching `Pick<ExtensionAPI, "getAllTools">`. */
+export interface ToolCatalogSource {
+  getAllTools(): readonly ToolCatalogEntry[];
+}
+
+/** Options controlling which Pi tools are bridged into code mode. */
+export interface CollectBridgedToolsOptions {
+  hasUI?: boolean;
+  excludeEditWrite?: boolean;
+  callableTools?: readonly AgentTool[];
+  registeredTools?: readonly AgentTool[];
+}
+
+/** Legacy registered-tool source kept for compatibility with direct runner fixtures. */
+export type RegisteredToolSource = Pick<ExtensionRunner, "getAllRegisteredTools">;
+
+function fallbackToolSummary(description: string | undefined): string {
+  if (!isString(description) || description.length === 0) return "";
   const firstSentence = description.split(/(?<=[.!?])(?:\s|$)/, 1)[0]?.trim() ?? "";
   const words = firstSentence.split(/\s+/).filter(Boolean);
   if (words.length <= FALLBACK_SUMMARY_WORD_LIMIT) return words.join(" ");
   return words.slice(0, FALLBACK_SUMMARY_WORD_LIMIT).join(" ") + "…";
 }
 
-export type RegisteredToolSource = Pick<ExtensionRunner, "getAllRegisteredTools">;
+/** No-op compatibility shim retained while callers migrate to `pi.getAllTools()`. */
+export function installRegisteredToolCapture(): void {}
 
-function bridgedRunnerPrototype(): BridgedRunnerPrototype {
-  // SAFETY: Both added properties are this module's bookkeeping on the SDK prototype.
-  return ExtensionRunner.prototype as BridgedRunnerPrototype;
+/** Compatibility shim returning `undefined`; live sessions read tools via `pi.getAllTools()`. */
+export function registeredToolRunner(_ctx?: ExtensionContext): RegisteredToolSource | undefined {
+  return undefined;
 }
 
-type RuntimeSessionManager = ExtensionContext["sessionManager"] | undefined;
-
-function liveRunnerProbe(
-  runner: ExtensionRunner,
-): { sessionManager: RuntimeSessionManager } | undefined {
-  return withLiveCtx(() => {
-    const context = runner.createContext();
-    context.isIdle();
-    return { sessionManager: context.sessionManager };
-  });
-}
-
-function pruneStaleRunners(runners: ExtensionRunner[]): void {
-  for (let index = runners.length - 1; index >= 0; index -= 1) {
-    const runner = runners[index];
-    if (!runner || !liveRunnerProbe(runner)) runners.splice(index, 1);
-  }
-}
-
-function rememberRunner(runner: ExtensionRunner): void {
-  const runners = (bridgedRunnerPrototype().__chocoPiCodeModeToolBridgeRunners ??= []);
-  pruneStaleRunners(runners);
-  const existingIndex = runners.indexOf(runner);
-  if (existingIndex !== -1) runners.splice(existingIndex, 1);
-  runners.push(runner);
-}
-
-export function installRegisteredToolCapture(): void {
-  const prototype = bridgedRunnerPrototype();
-  if (prototype.__chocoPiCodeModeToolBridgeVersion === BRIDGE_CAPTURE_VERSION) return;
-  const getAllRegisteredTools = prototype.getAllRegisteredTools;
-  prototype.getAllRegisteredTools = function captureRegisteredTools(this: ExtensionRunner) {
-    rememberRunner(this);
-    return getAllRegisteredTools.call(this);
-  };
-  prototype.__chocoPiCodeModeToolBridgeVersion = BRIDGE_CAPTURE_VERSION;
-}
-
-export function registeredToolRunner(ctx?: ExtensionContext): RegisteredToolSource | undefined {
-  const runners = bridgedRunnerPrototype().__chocoPiCodeModeToolBridgeRunners ?? [];
-  pruneStaleRunners(runners);
-  const targetSessionManager = ctx ? withLiveCtx(() => ctx.sessionManager) : undefined;
-  let newestLive: ExtensionRunner | undefined;
-  for (let index = runners.length - 1; index >= 0; index -= 1) {
-    const runner = runners[index];
-    if (!runner) continue;
-    const probe = liveRunnerProbe(runner);
-    if (!probe) {
-      runners.splice(index, 1);
-      continue;
-    }
-    if (targetSessionManager !== undefined && probe.sessionManager === targetSessionManager)
-      return runner;
-    newestLive ??= runner;
-  }
-  return newestLive;
-}
-
-export function resetRegisteredToolCapture(ctx?: ExtensionContext): void {
-  const runners = bridgedRunnerPrototype().__chocoPiCodeModeToolBridgeRunners ?? [];
-  if (!ctx) {
-    runners.length = 0;
-    return;
-  }
-  const targetSessionManager = withLiveCtx(() => ctx.sessionManager);
-  if (!targetSessionManager) return;
-  for (let index = runners.length - 1; index >= 0; index -= 1) {
-    const runner = runners[index];
-    if (!runner) continue;
-    const sessionManager = withLiveCtx(() => runner.createContext().sessionManager);
-    if (!sessionManager || sessionManager === targetSessionManager) runners.splice(index, 1);
-  }
-}
+/** No-op compatibility shim retained while callers migrate to `pi.getAllTools()`. */
+export function resetRegisteredToolCapture(_ctx?: ExtensionContext): void {}
 
 const isToolParameters = compile(
   obj({ properties: opt(map(unknown())), required: opt(arr(str())) }, { open: true }),
@@ -243,17 +190,57 @@ function usageParams(
     .join(", ");
 }
 
-export function registeredToolNames(
-  runner: RegisteredToolSource | undefined = registeredToolRunner(),
+/** Return sorted non-hidden tool names from a Pi 1.7.0 tool catalog source. */
+export function catalogToolNames(source: ToolCatalogSource | undefined): string[] {
+  if (!source) return [];
+  return source
+    .getAllTools()
+    .filter((tool) => tool.exposure !== "hidden")
+    .map((tool) => tool.name)
+    .sort((left, right) => left.localeCompare(right));
+}
+
+/** Return sorted direct-only tool names (non-hidden `model-only` or bridge-excluded tools absent from the cell). */
+export function directOnlyToolNames(
+  source: ToolCatalogSource | undefined,
+  cellToolNames: readonly string[],
 ): string[] {
-  if (!runner) return [];
-  return runner
+  if (!source) return [];
+  const inCell = new Set(cellToolNames);
+  return source
+    .getAllTools()
+    .filter(
+      (tool) =>
+        tool.exposure !== "hidden" &&
+        !inCell.has(tool.name) &&
+        (tool.exposure === "model-only" || BRIDGE_EXCLUDED_TOOLS.has(tool.name)),
+    )
+    .map((tool) => tool.name)
+    .sort((left, right) => left.localeCompare(right));
+}
+
+/** Return sorted non-hidden tool names from either a Pi 1.7.0 catalog or a legacy runner source. */
+export function registeredToolNames(
+  source: RegisteredToolSource | ToolCatalogSource | undefined = registeredToolRunner(),
+): string[] {
+  if (!source) return [];
+  if ("getAllTools" in source) return catalogToolNames(source);
+  return source
     .getAllRegisteredTools()
+    .filter(({ definition }) => definition.exposure !== "hidden")
     .map(({ definition }) => definition.name)
     .sort((left, right) => left.localeCompare(right));
 }
 
-export function bridgedToolUsage(definition: ToolDefinition): string {
+type UsageDefinition = Pick<ToolDefinition, "name" | "parameters">;
+
+const usageCache = new WeakMap<
+  UsageDefinition,
+  { parameters: ToolDefinition["parameters"]; usage: string }
+>();
+
+/** Format and memoize a compact JavaScript call signature for a bridged tool definition. */
+export function bridgedToolUsage(definition: UsageDefinition): string {
   const cached = usageCache.get(definition);
   if (cached && cached.parameters === definition.parameters) return cached.usage;
   const usage = computeBridgedToolUsage(definition);
@@ -261,52 +248,126 @@ export function bridgedToolUsage(definition: ToolDefinition): string {
   return usage;
 }
 
-const usageCache = new WeakMap<
-  ToolDefinition,
-  { parameters: ToolDefinition["parameters"]; usage: string }
->();
-
-function computeBridgedToolUsage(definition: ToolDefinition): string {
+function computeBridgedToolUsage(definition: UsageDefinition): string {
+  const access = VALID_IDENTIFIER.test(definition.name)
+    ? "tools." + definition.name
+    : "tools[" + JSON.stringify(definition.name) + "]";
   const parameters = isToolParameters(definition.parameters) ? definition.parameters : undefined;
   const names = parameters?.properties ? Object.keys(parameters.properties) : [];
-  if (names.length === 0) return "await tools." + definition.name + "()";
+  if (names.length === 0) return "await " + access + "()";
   const params = usageParams(parameters?.properties ?? {}, parameters?.required ?? [], 0);
-  return "await tools." + definition.name + "({" + params + "})";
+  return "await " + access + "({" + params + "})";
 }
 
+function wrapBridgedDefinition(
+  definition: ToolDefinition,
+  outputSchema?: BoundaryValue,
+): ProgrammaticCodeModeToolDefinition {
+  const nested = toNestedTool(
+    definition,
+    bridgedToolUsage(definition),
+    {},
+    {
+      deferLoading: true,
+      dispatch: "session",
+    },
+  );
+  const toolName = definition.name;
+  return {
+    ...nested,
+    ...conditionalProperties(outputSchema !== undefined, { outputSchema }),
+    summary: definition.promptSnippet?.trim() || fallbackToolSummary(definition.description ?? ""),
+    async invoke(input, context, signal) {
+      const cwd = context.cwd;
+      try {
+        return await nested.invoke(input, context, signal);
+      } catch (error) {
+        const parsedError = error instanceof Error ? error : new Error(String(error));
+        throw await enhanceCodeModeNestedToolError(toolName, input, parsedError, cwd);
+      }
+    },
+  };
+}
+
+/** Bridge eligible Pi 1.7.0 tools from `pi.getAllTools()` into code mode. */
+export function collectBridgedToolsFromPi(
+  pi: ToolCatalogSource | undefined,
+  options: CollectBridgedToolsOptions = {},
+): ProgrammaticCodeModeToolDefinition[] {
+  if (!pi) return [];
+  const hasUI = options.hasUI ?? true;
+  const excludeEditWrite = options.excludeEditWrite ?? true;
+  const callableByName = new Map((options.callableTools ?? []).map((tool) => [tool.name, tool]));
+  const registeredByName = new Map(
+    (options.registeredTools ?? []).map((tool) => [tool.name, tool]),
+  );
+  const bridged: ProgrammaticCodeModeToolDefinition[] = [];
+  for (const info of pi.getAllTools()) {
+    const exposure: ToolExposure = info.exposure;
+    if (exposure === "hidden" || exposure === "model-only") continue;
+    if (BRIDGE_EXCLUDED_TOOLS.has(info.name)) continue;
+    if (excludeEditWrite && EDIT_WRITE_TOOLS.has(info.name)) continue;
+    if (!hasUI && UI_TOOL_NAMES.has(info.name)) continue;
+    const backingTool = callableByName.get(info.name) ?? registeredByName.get(info.name);
+    const prepareArguments = backingTool?.prepareArguments;
+    const outputSchema =
+      info.outputSchema !== undefined
+        ? info.outputSchema
+        : backingTool?.outputSchema !== undefined && isBoundaryValue(backingTool.outputSchema)
+          ? backingTool.outputSchema
+          : undefined;
+    const definition: ToolDefinition = {
+      name: info.name,
+      label: backingTool?.label ?? info.label ?? info.name,
+      description: info.description ?? "",
+      parameters: info.parameters,
+      exposure,
+      ...conditionalProperties(info.promptSnippet !== undefined, {
+        promptSnippet: info.promptSnippet,
+      }),
+      ...conditionalProperties(info.promptGuidelines !== undefined, {
+        promptGuidelines: info.promptGuidelines,
+      }),
+      ...conditionalProperties(info.namespace !== undefined, {
+        namespace: info.namespace,
+      }),
+      ...conditionalProperties(prepareArguments !== undefined, {
+        prepareArguments,
+      }),
+      async execute(toolCallId, params, signal, onUpdate) {
+        if (backingTool !== undefined) {
+          return backingTool.execute(toolCallId, params, signal, onUpdate);
+        }
+        throw new Error(
+          `Code mode tool error [not_available]: ${info.name} is not callable in this session.`,
+        );
+      },
+    };
+    bridged.push(wrapBridgedDefinition(definition, outputSchema));
+  }
+  return bridged;
+}
+
+/** Bridge eligible tools from a legacy registered-tool runner fixture. */
 export function collectBridgedTools(
   runner: RegisteredToolSource | undefined = registeredToolRunner(),
   hasUI = true,
+  options: { excludeEditWrite?: boolean } = {},
 ): ProgrammaticCodeModeToolDefinition[] {
   if (!runner) return [];
+  const excludeEditWrite = options.excludeEditWrite === true;
   const bridged: ProgrammaticCodeModeToolDefinition[] = [];
   for (const registered of runner.getAllRegisteredTools()) {
     const definition = registered.definition;
+    if (definition.exposure === "hidden" || definition.exposure === "model-only") continue;
     if (BRIDGE_EXCLUDED_TOOLS.has(definition.name)) continue;
+    if (excludeEditWrite && EDIT_WRITE_TOOLS.has(definition.name)) continue;
     if (!hasUI && UI_TOOL_NAMES.has(definition.name)) continue;
-    const nested = toNestedTool(
-      definition,
-      bridgedToolUsage(definition),
-      {},
-      {
-        deferLoading: true,
-        dispatch: "session",
-      },
-    );
-    const toolName = definition.name;
-    bridged.push({
-      ...nested,
-      summary: definition.promptSnippet?.trim() || fallbackToolSummary(definition.description),
-      async invoke(input, context, signal) {
-        const cwd = context.cwd;
-        try {
-          return await nested.invoke(input, context, signal);
-        } catch (error) {
-          const parsedError = error instanceof Error ? error : new Error(String(error));
-          throw await enhanceCodeModeNestedToolError(toolName, input, parsedError, cwd);
-        }
-      },
-    });
+    const outputSchema =
+      definition.outputSchema !== undefined && isBoundaryValue(definition.outputSchema)
+        ? definition.outputSchema
+        : undefined;
+    bridged.push(wrapBridgedDefinition(definition, outputSchema));
   }
   return bridged;
 }

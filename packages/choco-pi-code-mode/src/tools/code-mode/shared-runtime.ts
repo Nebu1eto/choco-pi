@@ -1,3 +1,4 @@
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { memoizedImport } from "../../memoized-import.ts";
 import type { BoundaryValue } from "../boundary.ts";
 import type { CodeModeHostClient } from "./host-client.ts";
@@ -48,7 +49,8 @@ export interface CodeModeExecutionClient {
 }
 
 export interface CodeModeToolProvider {
-  getTools(ctx?: BoundaryValue): CodeModeToolDefinition[];
+  getTools(ctx?: BoundaryValue, registeredTools?: readonly AgentTool[]): CodeModeToolDefinition[];
+  scopeTools?(tools: CodeModeToolDefinition[], ctx?: BoundaryValue): CodeModeToolDefinition[];
   documentationPath?: string | undefined;
   isActive?(ctx: BoundaryValue): boolean;
   providesRenderers?: boolean | undefined;
@@ -66,6 +68,7 @@ export class SharedCodeModeRuntime {
   private clientStartupAbort: AbortController | undefined;
   private customPromptToolsSnapshot: CodeModeToolDefinition[] | undefined;
   private promptSectionSnapshot: string | undefined;
+  private registeredToolsSnapshot: readonly AgentTool[] | undefined;
 
   addProvider(provider: CodeModeToolProvider): CodeModeProviderId {
     const id = new CodeModeProviderId();
@@ -98,6 +101,7 @@ export class SharedCodeModeRuntime {
 
   resetPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
     this.promptSectionSnapshot = undefined;
+    this.registeredToolsSnapshot = undefined;
     return this.refreshPromptTools(ctx);
   }
 
@@ -117,9 +121,27 @@ export class SharedCodeModeRuntime {
     return this.promptSectionSnapshot;
   }
 
+  setRegisteredTools(tools: readonly AgentTool[] | undefined): void {
+    this.registeredToolsSnapshot = tools ? [...tools] : undefined;
+  }
+
+  getRegisteredTools(): readonly AgentTool[] | undefined {
+    return this.registeredToolsSnapshot;
+  }
+
+  scopeTools(tools: CodeModeToolDefinition[], ctx?: BoundaryValue): CodeModeToolDefinition[] {
+    let scoped = tools;
+    for (const provider of this.activeProviders(ctx)) {
+      if (provider.scopeTools) scoped = provider.scopeTools(scoped, ctx);
+    }
+    return scoped;
+  }
+
   collectRenderTools(): CodeModeToolDefinition[] {
     return collectUniqueTools(
       [...this.providers.values()].filter((provider) => provider.providesRenderers),
+      undefined,
+      this.registeredToolsSnapshot,
     );
   }
 
@@ -183,6 +205,7 @@ export class SharedCodeModeRuntime {
   async checkpointNotebook(): Promise<void> {}
 
   async shutdownHost(): Promise<void> {
+    this.registeredToolsSnapshot = undefined;
     while (this.clientPromise) {
       const pending = this.clientPromise;
       this.clientPromise = undefined;
@@ -195,7 +218,7 @@ export class SharedCodeModeRuntime {
   }
 
   private collectProviderTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
-    return collectUniqueTools(this.activeProviders(ctx), ctx);
+    return collectUniqueTools(this.activeProviders(ctx), ctx, this.registeredToolsSnapshot);
   }
 }
 
@@ -223,8 +246,9 @@ function applyCustomPromptState(
 function collectUniqueTools(
   providers: CodeModeToolProvider[],
   ctx?: BoundaryValue,
+  registeredTools?: readonly AgentTool[],
 ): CodeModeToolDefinition[] {
-  const tools = providers.flatMap((provider) => provider.getTools(ctx));
+  const tools = providers.flatMap((provider) => provider.getTools(ctx, registeredTools));
   const byName = new Map<string, CodeModeToolDefinition>();
   const unique: CodeModeToolDefinition[] = [];
   for (const tool of tools) {

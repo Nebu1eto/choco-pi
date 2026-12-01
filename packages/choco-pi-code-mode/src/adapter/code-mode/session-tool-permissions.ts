@@ -22,7 +22,8 @@ export function codeModeExecutionKindForPermissions(
 ): "code" | "notebook" {
   if (requested !== "notebook") return requested;
   const canMutateFiles = activeToolNames.has("edit") || activeToolNames.has("write");
-  if (canMutateFiles || activeToolNames.has("bash")) return "notebook";
+  const canRunShellCommands = activeToolNames.has("bash") || activeToolNames.has("powershell");
+  if (canMutateFiles || canRunShellCommands) return "notebook";
   return "code";
 }
 
@@ -31,10 +32,17 @@ export function scopeCodeModeToolsToSessionPermissions<Tool extends NamedTool>(
   activeToolNames: ReadonlySet<string>,
 ): Tool[] {
   const canMutateFiles = activeToolNames.has("edit") || activeToolNames.has("write");
-  const canRunShellCommands = activeToolNames.has("bash");
+  const canRunShellCommands = activeToolNames.has("bash") || activeToolNames.has("powershell");
   return tools.filter((tool) => {
-    if (tool.name === "apply_patch") return canMutateFiles;
-    if (tool.name === "exec_command" || tool.name === "write_stdin") {
+    if (tool.name === "apply_patch" || tool.name === "edit" || tool.name === "write") {
+      return canMutateFiles;
+    }
+    if (
+      tool.name === "exec_command" ||
+      tool.name === "write_stdin" ||
+      tool.name === "bash" ||
+      tool.name === "powershell"
+    ) {
       return canRunShellCommands;
     }
     return true;

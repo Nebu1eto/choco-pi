@@ -12,7 +12,7 @@ import {
 import { replaceCodeModeToolsPrompt } from "./custom-tool-prompt.ts";
 import { registerPublicCodeModeTools } from "./public-tools.ts";
 import { SharedCodeModeRuntime, type CodeModeToolProvider } from "./shared-runtime.ts";
-import { registerCodeModeEvents } from "./tool-events.ts";
+import { readCodemodePromptOptions, registerCodeModeEvents } from "./tool-events.ts";
 
 const REGISTRATION_KEY = Symbol.for("@howaboua/pi-codex-conversion.code-mode");
 
@@ -116,6 +116,7 @@ export async function registerCodeModeTools(
         previousSection,
         nextTools,
         documentationPath,
+        readCodemodePromptOptions(pi),
       );
       runtime.setPromptSection(replacement.section);
       return replacement.systemPrompt;

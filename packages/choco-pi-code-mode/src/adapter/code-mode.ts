@@ -1,3 +1,5 @@
+import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { conditionalProperties, isJsonObject } from "./runtime-values.ts";
 import { isNumber, isString } from "../value-guards.ts";
 import type { JsonObject, BoundaryValue } from "./runtime-values.ts";
@@ -16,8 +18,9 @@ import {
 import type { ProgrammaticCodeModeToolDefinition } from "../tools/code-mode/types.ts";
 import {
   collectBridgedTools,
-  installRegisteredToolCapture,
+  collectBridgedToolsFromPi,
   registeredToolRunner,
+  type ToolCatalogSource,
 } from "../tools/code-mode/registered-tool-bridge.ts";
 import { prepareCodeModeApplyPatchInput } from "../tools/apply-patch/code-mode-input.ts";
 import { createApplyPatchTool } from "../tools/apply-patch/tool.ts";
@@ -54,17 +57,22 @@ export async function registerCodexCodeMode(
   const isActive = (ctx: BoundaryValue) =>
     // SAFETY: registerCodeModeTools invokes isActive with Pi's current ExtensionContext.
     policy.isActive(ctx as ExtensionContext);
-  installRegisteredToolCapture();
   const customToolsRuntime = await registerCustomTools(pi, undefined, {
     isActive,
   });
   const programmaticRuntime = await registerCodeModeTools(pi, {
-    // SAFETY: registerCodeModeTools supplies either Pi's current ExtensionContext or no context.
-    getTools: (ctx) =>
+    getTools: (ctx, registeredTools) =>
       createNestedTools(
         runtime,
         activeRegisteredSessionToolNames(pi, runtime.state.previousToolNames),
-        ctx as ExtensionContext | undefined,
+        reinterpretHostValue<ExtensionContext | undefined>(ctx),
+        pi,
+        registeredTools,
+      ),
+    scopeTools: (tools) =>
+      scopeCodeModeToolsToSessionPermissions(
+        tools,
+        activeRegisteredSessionToolNames(pi, runtime.state.previousToolNames),
       ),
     isActive,
     executionKind: (ctx) =>
@@ -107,6 +115,8 @@ export function createNestedTools(
   runtime: CodeModeHost,
   activeToolNames: ReadonlySet<string>,
   ctx?: ExtensionContext,
+  pi?: ToolCatalogSource,
+  registeredTools?: readonly AgentTool[],
 ): ProgrammaticCodeModeToolDefinition[] {
   const options = {
     describeImagesForTextModels: runtime.state.config.tools.viewImageFallback,
@@ -209,7 +219,15 @@ export function createNestedTools(
   }
   if (runtime.codeMode.optionalNestedTools)
     tools.push(...runtime.codeMode.optionalNestedTools(ctx));
-  tools.push(...collectBridgedTools(registeredToolRunner(ctx), ctx?.hasUI ?? false));
+  tools.push(
+    ...(pi
+      ? collectBridgedToolsFromPi(pi, {
+          hasUI: ctx?.hasUI ?? false,
+          excludeEditWrite: true,
+          ...conditionalProperties(registeredTools !== undefined, { registeredTools }),
+        })
+      : collectBridgedTools(registeredToolRunner(ctx), ctx?.hasUI ?? false)),
+  );
   return scopeCodeModeToolsToSessionPermissions(tools, activeToolNames);
 }
 

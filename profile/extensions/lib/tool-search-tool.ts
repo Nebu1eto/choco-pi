@@ -1,5 +1,12 @@
 import type { ExtensionAPI, ToolDefinition, ToolExposure } from "@earendil-works/pi-coding-agent";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import {
+  createToolSearchIndex,
+  searchToolIndex,
+  type ToolSearchEntry as IndexedToolSearchEntry,
+  type ToolSearchNamespace,
+} from "@choco-pi/shared/tool-search-index";
 import { hostParams } from "./schema-bridge.ts";
 import { toolCallSignature } from "@choco-pi/code-mode/tool-signature";
 import { isBoundaryValue } from "@choco-pi/code-mode/runtime-values";
@@ -20,31 +27,7 @@ export const EXEC_DIRECT_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 
 const NEVER_RETURNED: ReadonlySet<string> = new Set(["exec", "wait", TOOL_SEARCH_TOOL_NAME]);
 
-export const DISABLED_TOOL_NAMES: ReadonlySet<string> = new Set(["grep"]);
-
-const STOP_WORDS: ReadonlySet<string> = new Set([
-  "a",
-  "an",
-  "and",
-  "are",
-  "as",
-  "at",
-  "be",
-  "by",
-  "for",
-  "from",
-  "in",
-  "is",
-  "it",
-  "of",
-  "on",
-  "or",
-  "that",
-  "the",
-  "this",
-  "to",
-  "with",
-]);
+export const DISABLED_TOOL_NAMES: ReadonlySet<string> = new Set<string>();
 
 const FILE_TOOL_WORDS: ReadonlySet<string> = new Set([
   "read",
@@ -57,29 +40,20 @@ const FILE_TOOL_WORDS: ReadonlySet<string> = new Set([
   "sed",
 ]);
 
-function stem(word: string): string {
-  if (word.length > 4 && word.endsWith("ies")) return word.slice(0, -3) + "y";
-  if (word.length > 4 && /(?:ches|shes|sses|xes|zes)$/.test(word)) return word.slice(0, -2);
-  if (word.length > 3 && word.endsWith("s") && !word.endsWith("ss")) return word.slice(0, -1);
-  return word;
-}
-
-export function searchWords(text: string): string[] {
-  return text
-    .normalize("NFC")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((word) => word.length > 0 && !STOP_WORDS.has(word))
-    .map(stem);
-}
-
 function normalizeToken(token: string): string {
   return token
     .replace(/^[+-]+/, "")
     .replace(/^tools\./, "")
     .replace(/\(.*$/, "");
+}
+
+function stripQueryOperators(query: string): string {
+  return query
+    .trim()
+    .split(/\s+/)
+    .map(normalizeToken)
+    .filter((token) => token.length > 0)
+    .join(" ");
 }
 
 export interface NormalizedToolQuery {
@@ -95,51 +69,20 @@ export function normalizeToolQuery(query: string): NormalizedToolQuery {
     .filter((token) => token.length > 0);
   return {
     exact: tokens.join(" ").toLowerCase(),
-    terms: [...new Set(tokens.flatMap(searchWords))],
+    terms: [
+      ...new Set(
+        tokens.flatMap((token) =>
+          token
+            .normalize("NFC")
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+            .toLowerCase()
+            .split(/[^\p{L}\p{N}]+/u)
+            .filter((word) => word.length > 0),
+        ),
+      ),
+    ],
   };
-}
-
-export interface ToolSearchDocument {
-  name: string;
-  description: string;
-}
-
-function isExactName(exact: string, name: string): boolean {
-  const lower = name.toLowerCase();
-  return exact.length > 0 && (lower === exact || lower.endsWith("__" + exact));
-}
-
-export function rankTools<T extends ToolSearchDocument>(
-  query: string,
-  documents: readonly T[],
-  limit: number,
-): T[] {
-  const { exact, terms } = normalizeToolQuery(query);
-  if ((terms.length === 0 && exact === "") || limit <= 0) return [];
-  const scored: Array<{ document: T; exact: boolean; nameHits: number; textHits: number }> = [];
-  for (const document of documents) {
-    const nameWords = new Set(searchWords(document.name));
-    const textWords = new Set(searchWords(document.description));
-    let nameHits = 0;
-    let textHits = 0;
-    for (const term of terms) {
-      if (nameWords.has(term)) nameHits += 1;
-      else if (textWords.has(term)) textHits += 1;
-    }
-    const isExact = isExactName(exact, document.name);
-    if (!isExact && nameHits === 0 && textHits === 0) continue;
-    scored.push({ document, exact: isExact, nameHits, textHits });
-  }
-  return scored
-    .sort(
-      (left, right) =>
-        Number(right.exact) - Number(left.exact) ||
-        right.nameHits - left.nameHits ||
-        right.textHits - left.textHits ||
-        compareNames(left.document.name, right.document.name),
-    )
-    .slice(0, limit)
-    .map(({ document }) => document);
 }
 
 function compareNames(left: string, right: string): number {
@@ -197,11 +140,22 @@ export function firstSentence(description: string): string {
 
 type ToolInfoEntry = ReturnType<ExtensionAPI["getAllTools"]>[number];
 
+const BRIDGED_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read",
+  "grep",
+  "bash",
+  "powershell",
+  "find",
+  "ls",
+]);
+
 function outsideExecBridge(tool: ToolInfoEntry): boolean {
   const source = tool.sourceInfo;
   return (
     source.source === "sdk" ||
-    (source.source === "builtin" && source.path === "builtin:" + tool.name)
+    (source.source === "builtin" &&
+      source.path === "builtin:" + tool.name &&
+      !BRIDGED_BUILTIN_TOOL_NAMES.has(tool.name))
   );
 }
 
@@ -220,6 +174,7 @@ export interface ToolSearchEntry {
   name: string;
   description: string;
   call: string;
+  namespace?: string;
 }
 
 export interface ToolSearchOutcome {
@@ -234,7 +189,7 @@ function isDeclaredExposure(exposure: ToolExposure | undefined): boolean {
 }
 
 const CODE_MODE_FILE_NOTE =
-  "Code Mode has no read or grep tool: read and search files with tools.exec_command (rg, sed -n) inside exec, and edit them with tools.apply_patch.";
+  "In Code Mode, edit and write use tools.apply_patch; tools.read, tools.grep, and tools.exec_command are callable inside exec.";
 const CODE_MODE_EMPTY_GUIDANCE =
   "Pi tools are called as tools.<name>(...) inside exec, and ALL_TOOLS lists them; read and search files with tools.exec_command (rg, sed -n).";
 const NORMAL_EMPTY_GUIDANCE =
@@ -251,8 +206,83 @@ function execCall(tool: ToolInfoEntry): string {
 
 function formatEntries(entries: readonly ToolSearchEntry[]): string {
   return entries
-    .map((entry) => "- " + entry.name + ": " + entry.call + " — " + entry.description)
+    .map((entry) => {
+      const ns = entry.namespace !== undefined ? " [" + entry.namespace + "]" : "";
+      return "- " + entry.name + ns + ": " + entry.call + " — " + entry.description;
+    })
     .join("\n");
+}
+
+interface MutableIndexNamespace {
+  name: string;
+  aliases?: readonly string[];
+  description?: string;
+  instructions?: string;
+}
+
+interface MutableIndexEntry {
+  name: string;
+  description: string;
+  parameters?: RuntimeValue;
+  promptGuidelines?: readonly string[];
+  namespace?: ToolSearchNamespace;
+  exposure?: string;
+}
+
+function toIndexEntry(tool: ToolInfoEntry): IndexedToolSearchEntry {
+  const entry: MutableIndexEntry = {
+    name: tool.name,
+    description: tool.description,
+    exposure: tool.exposure,
+  };
+  if (isBoundaryValue(tool.parameters)) {
+    entry.parameters = tool.parameters;
+  }
+  if (tool.promptGuidelines !== undefined && tool.promptGuidelines.length > 0) {
+    entry.promptGuidelines = tool.promptGuidelines;
+  }
+  if (tool.namespace !== undefined) {
+    const ns: MutableIndexNamespace = { name: tool.namespace.name };
+    if (tool.namespace.aliases !== undefined) ns.aliases = tool.namespace.aliases;
+    if (tool.namespace.description !== undefined) ns.description = tool.namespace.description;
+    if (tool.namespace.instructions !== undefined) ns.instructions = tool.namespace.instructions;
+    entry.namespace = ns;
+  }
+  return entry;
+}
+
+function rankCandidates(
+  candidates: readonly ToolInfoEntry[],
+  query: string,
+  limit: number,
+  namespace?: string,
+): ToolInfoEntry[] {
+  const byName = new Map<string, ToolInfoEntry>();
+  for (const tool of candidates) {
+    if (!byName.has(tool.name)) byName.set(tool.name, tool);
+  }
+  const index = createToolSearchIndex(candidates.map(toIndexEntry));
+  const matches = searchToolIndex(
+    index,
+    stripQueryOperators(query),
+    namespace !== undefined ? { limit, namespace } : { limit },
+  );
+  const ranked: ToolInfoEntry[] = [];
+  for (const match of matches) {
+    const tool = byName.get(match.name);
+    if (tool !== undefined) ranked.push(tool);
+  }
+  return ranked;
+}
+
+function toResultEntry(tool: ToolInfoEntry, call: string): ToolSearchEntry {
+  const entry: ToolSearchEntry = {
+    name: tool.name,
+    description: firstSentence(tool.description),
+    call,
+  };
+  if (tool.namespace !== undefined) entry.namespace = tool.namespace.name;
+  return entry;
 }
 
 function emptyResult(query: string, closeNames: readonly string[], guidance: string): string {
@@ -266,6 +296,7 @@ export function searchTools(
   options: ToolSearchOptions,
   query: string,
   limit: number,
+  namespace?: string,
 ): ToolSearchOutcome {
   const { host } = options;
   const isAvailable = options.isAvailable ?? ((name: string) => !DISABLED_TOOL_NAMES.has(name));
@@ -290,12 +321,8 @@ export function searchTools(
       EXEC_DIRECT_ONLY_TOOL_NAMES.has(tool.name) || outsideExecBridge(tool)
         ? "declared tool; call it directly"
         : execCall(tool);
-    const matches = rankTools(query, callable, limit);
-    const entries = matches.map((tool) => ({
-      name: tool.name,
-      description: firstSentence(tool.description),
-      call: callFor(tool),
-    }));
+    const matches = rankCandidates(callable, query, limit, namespace);
+    const entries = matches.map((tool) => toResultEntry(tool, callFor(tool)));
     const lines =
       entries.length > 0
         ? [
@@ -327,18 +354,19 @@ export function searchTools(
       tool.exposure === "codemode" ||
       isDeclaredExposure(tool.exposure),
   );
-  const matches = rankTools(query, candidates, limit);
+  const matches = rankCandidates(candidates, query, limit, namespace);
   const loaded = matches.filter((tool) => !activeSet.has(tool.name)).map((tool) => tool.name);
   if (loaded.length > 0) {
     host.setActiveTools([...active, ...loaded]);
     options.onActivate?.(loaded);
   }
   const loadedSet = new Set(loaded);
-  const entries = matches.map((tool) => ({
-    name: tool.name,
-    description: firstSentence(tool.description),
-    call: loadedSet.has(tool.name) ? "loaded for your next call" : "already available",
-  }));
+  const entries = matches.map((tool) =>
+    toResultEntry(
+      tool,
+      loadedSet.has(tool.name) ? "loaded for your next call" : "already available",
+    ),
+  );
   const output =
     entries.length > 0
       ? (loaded.length > 0
@@ -366,6 +394,7 @@ const toolSearchParameters = hostParams(
   obj({
     query: str({ description: "Tool name or capability words." }),
     limit: opt(num({ description: "Maximum tools to return; defaults to 8." })),
+    namespace: opt(str({ description: "Optional tool namespace name or alias to filter by." })),
   }),
 );
 
@@ -378,14 +407,14 @@ export function createToolSearchToolDefinition(
     description: TOOL_SEARCH_DESCRIPTION,
     promptSnippet: "Find tools by name or capability",
     parameters: toolSearchParameters,
-    exposure: "direct",
+    exposure: "model-only",
     defaultActive: false,
     reachesTools: () => "all",
-    async execute(_toolCallId, { query, limit }) {
+    async execute(_toolCallId, { query, limit, namespace }) {
       if (query.trim() === "") throw new Error("query must not be empty");
       const max = limit ?? DEFAULT_TOOL_SEARCH_LIMIT;
       if (!Number.isInteger(max) || max <= 0) throw new Error("limit must be a positive integer");
-      const outcome = searchTools(options, query, max);
+      const outcome = searchTools(options, query, max, namespace);
       return { content: [{ type: "text", text: outcome.output }], details: outcome };
     },
   };

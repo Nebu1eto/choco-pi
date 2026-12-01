@@ -1,7 +1,34 @@
-import { isObjectValue, isStringValue } from "../boundary.ts";
+import { isFunctionValue, isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { buildCodeModeToolsPrompt, injectCodeModeToolsPrompt } from "./custom-tool-prompt.ts";
+import {
+  buildCodeModeToolsPrompt,
+  DEFAULT_INLINE_TOKEN_BUDGET,
+  injectCodeModeToolsPrompt,
+  type BuildCodeModeToolsPromptOptions,
+} from "./custom-tool-prompt.ts";
 import type { SharedCodeModeRuntime } from "./shared-runtime.ts";
+
+/** Reads `codemode.mode` and `codemode.inlineBudget` from Pi settings with safe defaults. */
+export function readCodemodePromptOptions(
+  pi: ExtensionAPI,
+): Required<BuildCodeModeToolsPromptOptions> {
+  const settings =
+    "getSettings" in pi && isFunctionValue(pi.getSettings) ? pi.getSettings() : undefined;
+  const codemode =
+    settings &&
+    isObjectValue(settings) &&
+    "codemode" in settings &&
+    isObjectValue(settings.codemode)
+      ? settings.codemode
+      : undefined;
+  const mode = codemode && codemode["mode"] === "only" ? "only" : "on";
+  const rawBudget = codemode ? codemode["inlineBudget"] : undefined;
+  const inlineBudget =
+    isNumberValue(rawBudget) && Number.isFinite(rawBudget) && rawBudget >= 0
+      ? rawBudget
+      : DEFAULT_INLINE_TOKEN_BUDGET;
+  return { mode, inlineBudget };
+}
 
 export function registerCodeModeEvents(pi: ExtensionAPI, runtime: SharedCodeModeRuntime): void {
   pi.on("session_start", (_event, ctx) => {
@@ -18,13 +45,15 @@ export function registerCodeModeEvents(pi: ExtensionAPI, runtime: SharedCodeMode
       (provider) => provider.documentationPath,
     )?.documentationPath;
     const promptTools = runtime.collectPromptTools(ctx);
+    const promptOptions = readCodemodePromptOptions(pi);
     runtime.setPromptSection(
-      buildCodeModeToolsPrompt(promptTools, documentationPath, event.systemPrompt),
+      buildCodeModeToolsPrompt(promptTools, documentationPath, event.systemPrompt, promptOptions),
     );
     const systemPrompt = injectCodeModeToolsPrompt(
       event.systemPrompt,
       promptTools,
       documentationPath,
+      promptOptions,
     );
     return systemPrompt === event.systemPrompt ? undefined : { systemPrompt };
   });

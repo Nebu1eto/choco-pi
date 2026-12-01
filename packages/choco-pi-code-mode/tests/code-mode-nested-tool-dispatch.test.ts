@@ -354,3 +354,192 @@ test("session-dispatched results keep their response_id", async () => {
     { output: "fetched", response_id: "resp-2", url_count: 1 },
   );
 });
+
+test("session shell tools preserve full_output_error for zero and non-zero exits", async () => {
+  const definition: ToolDefinition = {
+    name: "powershell",
+    label: "powershell",
+    description: "powershell",
+    parameters: hostParams(obj({ command: str() }, { open: true })),
+    async execute() {
+      throw new Error("direct execution must not run");
+    },
+  };
+  const okStructured = {
+    output: "truncated ok",
+    truncated: true,
+    full_output_error: "ENOSPC: no space left on device",
+    exit_code: 0,
+    wall_time_seconds: 0.4,
+  };
+  const failStructured = {
+    output: "truncated boom",
+    truncated: true,
+    full_output_error: "EACCES: permission denied",
+    exit_code: 2,
+    wall_time_seconds: 0.9,
+  };
+  let callIndex = 0;
+  const extensionContext = createToolContextFixture({
+    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
+    async executeTool(name) {
+      callIndex += 1;
+      const isFailure = callIndex === 2;
+      return {
+        toolCall: { type: "toolCall", id: `exec-1/${callIndex}`, name, arguments: {} },
+        result: {
+          content: [{ type: "text", text: isFailure ? "failed" : "ok" }],
+          details: undefined,
+          structuredContent: isFailure ? failStructured : okStructured,
+        },
+        isError: isFailure,
+      };
+    },
+  });
+  const tool = bridged(definition);
+  const ctx = { cwd: "/tmp", toolCallId: "exec-1", extensionContext };
+
+  assert.deepEqual(
+    await tool.invoke({ command: "Write-Output ok" }, ctx, new AbortController().signal),
+    okStructured,
+  );
+  assert.deepEqual(
+    await tool.invoke({ command: "exit 2" }, ctx, new AbortController().signal),
+    failStructured,
+  );
+});
+
+test("MCP tools pass through structuredContent for normal and isError results", async () => {
+  const definition: ToolDefinition = {
+    name: "mcp_query",
+    label: "mcp_query",
+    description: "mcp_query",
+    parameters: hostParams(obj({ query: str() }, { open: true })),
+    async execute() {
+      throw new Error("direct execution must not run");
+    },
+  };
+  const normalPayload = {
+    content: [{ type: "text", text: "rows: 2" }],
+    structuredContent: { rows: [1, 2], total: 2 },
+    isError: false,
+  };
+  const errorPayload = {
+    content: [{ type: "text", text: "rate limited" }],
+    structuredContent: { code: "RATE_LIMITED", retryAfterMs: 5000 },
+    isError: true,
+  };
+  let callIndex = 0;
+  const extensionContext = createToolContextFixture({
+    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
+    async executeTool(name) {
+      callIndex += 1;
+      const isError = callIndex === 2;
+      return {
+        toolCall: { type: "toolCall", id: `exec-1/${callIndex}`, name, arguments: {} },
+        result: {
+          content: [{ type: "text", text: isError ? "rate limited" : "rows: 2" }],
+          details: undefined,
+          structuredContent: isError ? errorPayload : normalPayload,
+        },
+        isError,
+      };
+    },
+  });
+  const tool = bridged(definition);
+  const ctx = { cwd: "/tmp", toolCallId: "exec-1", extensionContext };
+
+  assert.deepEqual(
+    await tool.invoke({ query: "SELECT 1" }, ctx, new AbortController().signal),
+    normalPayload,
+  );
+  assert.deepEqual(
+    await tool.invoke({ query: "SELECT 2" }, ctx, new AbortController().signal),
+    errorPayload,
+  );
+});
+
+test("read returns structured image block instead of flattening content and details", async () => {
+  const imageStructured = {
+    type: "image",
+    data: "iVBORw0KGgo=",
+    mimeType: "image/png",
+    note: "Read image file [image/png]",
+  };
+  const definition: ToolDefinition = {
+    name: "read",
+    label: "read",
+    description: "read",
+    parameters: hostParams(obj({ path: str() }, { open: true })),
+    async execute() {
+      return {
+        content: [
+          { type: "text", text: imageStructured.note },
+          { type: "image", data: imageStructured.data, mimeType: imageStructured.mimeType },
+        ],
+        details: undefined,
+        structuredContent: imageStructured,
+      };
+    },
+  };
+  const extensionContext = createToolContextFixture({
+    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
+    async executeTool(name) {
+      const result = await definition.execute(
+        "exec-1/1",
+        { path: "shot.png" },
+        new AbortController().signal,
+        undefined,
+        extensionContext,
+      );
+      return {
+        toolCall: { type: "toolCall", id: "exec-1/1", name, arguments: { path: "shot.png" } },
+        result,
+        isError: false,
+      };
+    },
+  });
+  const ctx = { cwd: "/tmp", toolCallId: "exec-1", extensionContext };
+
+  assert.deepEqual(
+    await bridged(definition).invoke({ path: "shot.png" }, ctx, new AbortController().signal),
+    imageStructured,
+  );
+  assert.deepEqual(
+    await toNestedTool(definition, "await tools.read({ path })").invoke(
+      { path: "shot.png" },
+      ctx,
+      new AbortController().signal,
+    ),
+    imageStructured,
+  );
+});
+
+test("explicit resultValue override still takes precedence over structuredContent", async () => {
+  const tool = toNestedTool(
+    {
+      name: "custom_override",
+      label: "custom_override",
+      description: "custom_override",
+      parameters: hostParams(obj({}, { open: true })),
+      async execute() {
+        return {
+          content: [{ type: "text", text: "ignored" }],
+          details: { raw: true },
+          structuredContent: { fromStructured: true },
+        };
+      },
+    },
+    "await tools.custom_override()",
+    {},
+    { resultValue: () => ({ overridden: true }) },
+  );
+  assert.deepEqual(
+    await tool.invoke(
+      {},
+      { cwd: "/tmp", extensionContext: createToolContextFixture() },
+      new AbortController().signal,
+    ),
+    { overridden: true },
+  );
+});

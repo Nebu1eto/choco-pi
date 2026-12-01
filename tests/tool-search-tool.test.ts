@@ -1,21 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ToolExposure } from "@earendil-works/pi-coding-agent";
+import type { ToolExposure, ToolNamespace } from "@earendil-works/pi-coding-agent";
+import type { JsonRecord } from "@choco-pi/shared/runtime-values";
 import {
   closeToolNames,
+  createToolSearchToolDefinition,
+  DISABLED_TOOL_NAMES,
   normalizeToolQuery,
-  rankTools,
   searchTools,
   type ToolSearchHost,
 } from "../profile/extensions/lib/tool-search-tool.ts";
 import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 
-const CATALOG: Array<{
+interface CatalogItem {
   name: string;
   description: string;
   exposure?: ToolExposure;
   sourceInfo?: { source: string; path: string };
-}> = [
+  parameters?: JsonRecord;
+  promptGuidelines?: readonly string[];
+  namespace?: ToolNamespace;
+}
+
+const CATALOG: CatalogItem[] = [
   { name: "exec", description: "Run JavaScript source only; no JSON/fences" },
   {
     name: "wait",
@@ -45,7 +52,11 @@ const CATALOG: Array<{
     name: "lsp_diagnostics",
     description: "Check files or directories for language-server diagnostics.",
   },
-  { name: "grep", description: "Search file contents for a pattern." },
+  {
+    name: "grep",
+    description: "Search file contents for a pattern.",
+    sourceInfo: { source: "builtin", path: "builtin:grep" },
+  },
   {
     name: "read",
     description: "Read the contents of a file.",
@@ -77,16 +88,18 @@ interface FakeHost extends ToolSearchHost {
   commits: string[][];
 }
 
-function host(active: string[]): FakeHost {
+function host(active: string[], catalog: readonly CatalogItem[] = CATALOG): FakeHost {
   const state = { active: [...active] };
   const commits: string[][] = [];
   const fake = {
     commits,
     getAllTools: () =>
-      CATALOG.map((tool) => ({
+      catalog.map((tool) => ({
         name: tool.name,
         description: tool.description,
-        parameters: {},
+        parameters: tool.parameters ?? {},
+        promptGuidelines: tool.promptGuidelines,
+        namespace: tool.namespace,
         exposure: tool.exposure ?? "direct",
         sourceInfo: tool.sourceInfo ?? { source: "extension", path: tool.name },
       })),
@@ -118,21 +131,93 @@ for (const query of ["+read file", "+read +grep", "+read +write +grep"]) {
   test(`Code Mode: ${JSON.stringify(query)} from the session logs gets tools or guidance, never a bare empty result`, () => {
     const outcome = searchTools({ host: host(CODE_MODE) }, query, 8);
     assert.doesNotMatch(outcome.output, /^No matching tools found\.$/);
+    assert.doesNotMatch(outcome.output, /Code Mode has no read or grep/);
     assert.match(
       outcome.output,
-      /exec_command \(rg, sed -n\)/,
-      "names the Code Mode way to read files",
+      /tools\.apply_patch; tools\.read, tools\.grep, and tools\.exec_command are callable inside exec\./,
+      "names the Code Mode file tools",
     );
     assert.ok(
-      !outcome.tools.some((tool) => tool.name === "grep"),
-      "disabled grep is never offered",
-    );
-    assert.ok(
-      !outcome.tools.some((tool) => tool.name === "read" || tool.name === "write"),
-      "Pi base tools are not callable inside exec and are never offered",
+      !outcome.tools.some((tool) => tool.name === "write"),
+      "builtin write is replaced by apply_patch and is not offered in Code Mode",
     );
   });
 }
+
+test("Code Mode search returns tools.grep(...) and tools.read(...) inside exec", () => {
+  const grepOutcome = searchTools({ host: host(CODE_MODE) }, "grep", 8);
+  const grepEntry = grepOutcome.tools.find((tool) => tool.name === "grep");
+  assert.ok(grepEntry, "grep is discoverable in Code Mode");
+  assert.match(grepEntry.call, /^tools\.grep\(.*\) inside exec$/);
+  assert.doesNotMatch(grepOutcome.output, /Code Mode has no read or grep/);
+
+  const readOutcome = searchTools({ host: host(CODE_MODE) }, "read", 8);
+  const readEntry = readOutcome.tools.find((tool) => tool.name === "read");
+  assert.ok(readEntry, "read is discoverable in Code Mode");
+  assert.match(readEntry.call, /^tools\.read\(.*\) inside exec$/);
+  assert.doesNotMatch(readOutcome.output, /Code Mode has no read or grep/);
+});
+
+test("Code Mode bridges builtin read, grep, bash, powershell, find, ls while excluding edit and write", () => {
+  const custom: CatalogItem[] = [
+    { name: "exec", description: "Run JavaScript" },
+    {
+      name: "read",
+      description: "Read a file.",
+      sourceInfo: { source: "builtin", path: "builtin:read" },
+    },
+    {
+      name: "grep",
+      description: "Search files.",
+      sourceInfo: { source: "builtin", path: "builtin:grep" },
+    },
+    {
+      name: "bash",
+      description: "Run bash commands.",
+      sourceInfo: { source: "builtin", path: "builtin:bash" },
+    },
+    {
+      name: "powershell",
+      description: "Run powershell commands.",
+      sourceInfo: { source: "builtin", path: "builtin:powershell" },
+    },
+    {
+      name: "find",
+      description: "Find files by glob.",
+      sourceInfo: { source: "builtin", path: "builtin:find" },
+    },
+    {
+      name: "ls",
+      description: "List directory contents.",
+      sourceInfo: { source: "builtin", path: "builtin:ls" },
+    },
+    {
+      name: "edit",
+      description: "Edit a file.",
+      sourceInfo: { source: "builtin", path: "builtin:edit" },
+    },
+    {
+      name: "write",
+      description: "Write a file.",
+      sourceInfo: { source: "builtin", path: "builtin:write" },
+    },
+    { name: "shell_start", description: "Start a managed shell." },
+  ];
+  const fake = host([...CODE_MODE, "shell_start"], custom);
+  for (const name of ["read", "grep", "bash", "powershell", "find", "ls"]) {
+    const outcome = searchTools({ host: fake }, name, 8);
+    const match = outcome.tools.find((tool) => tool.name === name);
+    assert.ok(match, name + " is bridged in Code Mode");
+    assert.equal(match.call, "tools." + name + "(...) inside exec");
+  }
+  for (const excluded of ["edit", "write"]) {
+    const outcome = searchTools({ host: fake }, excluded, 8);
+    assert.ok(!outcome.tools.some((tool) => tool.name === excluded), excluded + " stays excluded");
+  }
+  const direct = searchTools({ host: fake }, "shell_start", 8);
+  assert.equal(direct.tools[0]?.name, "shell_start");
+  assert.equal(direct.tools[0]?.call, "declared tool; call it directly");
+});
 
 test("Code Mode search keeps tools from built-in extensions such as MCP", () => {
   const outcome = searchTools({ host: host(CODE_MODE) }, "documentation page", 5);
@@ -158,20 +243,110 @@ test("capability words find session_read", () => {
   assert.ok(names.slice(0, 3).includes("session_read"), names.join(", "));
 });
 
-test("name words outrank description words, and ties sort by name", () => {
-  const ranked = rankTools(
-    "search",
-    [
-      { name: "zeta", description: "search things" },
-      { name: "beta_search", description: "other" },
-      { name: "alpha", description: "search more" },
-    ],
-    5,
-  );
+test("tool_search definition sets exposure model-only and reachesTools all", async () => {
+  const fake = host(NORMAL);
+  const def = createToolSearchToolDefinition({ host: fake });
+  assert.equal(def.exposure, "model-only");
+  assert.equal(def.reachesTools?.({}), "all");
+  assert.equal(DISABLED_TOOL_NAMES.has("grep"), false);
+});
+
+test("grep is no longer disabled and is discoverable in normal mode", () => {
+  const fake = host(NORMAL);
+  const outcome = searchTools({ host: fake }, "grep", 8);
+  assert.equal(outcome.tools[0]?.name, "grep");
+  assert.ok(outcome.loaded.includes("grep"));
+  assert.ok(fake.getActiveTools().includes("grep"));
+});
+
+test("BM25 ranking: name words outrank description words, and rare IDF terms beat common terms", () => {
+  const custom: CatalogItem[] = [
+    { name: "zeta", description: "search things" },
+    { name: "beta_search", description: "other" },
+    { name: "alpha", description: "search more" },
+  ];
+  const nameFirst = searchTools({ host: host(CODE_MODE, custom) }, "search", 5);
   assert.deepEqual(
-    ranked.map((tool) => tool.name),
+    nameFirst.tools.map((tool) => tool.name),
     ["beta_search", "alpha", "zeta"],
   );
+
+  const idfCatalog: CatalogItem[] = [
+    { name: "item_a", description: "sync data item" },
+    { name: "item_b", description: "sync data item" },
+    { name: "item_c", description: "sync data item" },
+    { name: "item_d", description: "sync telemetry histogram" },
+  ];
+  const idfOutcome = searchTools({ host: host(CODE_MODE, idfCatalog) }, "sync histogram", 4);
+  assert.equal(idfOutcome.tools[0]?.name, "item_d");
+});
+
+test("BM25 indexes recursive $ref parameter schemas, namespace metadata, and CJK text", async () => {
+  const custom: CatalogItem[] = [
+    {
+      name: "mcp__tracker__create_ticket",
+      description: "Create a work item.",
+      exposure: "deferred",
+      namespace: {
+        name: "mcp__tracker",
+        aliases: ["tracker", "issues"],
+        description: "Linear issue tracking workspace",
+        instructions: "Always include triage priority labels",
+      },
+      parameters: {
+        type: "object",
+        $defs: {
+          milestoneRef: {
+            type: "object",
+            properties: {
+              sprint_cadence: { type: "string", description: "Quarterly milestone cadence" },
+            },
+          },
+        },
+        properties: {
+          milestone: { $ref: "#/$defs/milestoneRef" },
+        },
+      },
+    },
+    {
+      name: "mcp__docs__search_cn",
+      description: "搜索中文技术文档和知识库",
+      exposure: "deferred",
+      namespace: {
+        name: "mcp__docs",
+        aliases: ["docs"],
+        description: "Documentation server",
+      },
+    },
+  ];
+
+  const refOutcome = searchTools({ host: host(CODE_MODE, custom) }, "sprint_cadence", 5);
+  assert.equal(refOutcome.tools[0]?.name, "mcp__tracker__create_ticket");
+  assert.equal(refOutcome.tools[0]?.namespace, "mcp__tracker");
+  assert.match(refOutcome.output, /mcp__tracker__create_ticket \[mcp__tracker\]/);
+
+  const nsOutcome = searchTools({ host: host(CODE_MODE, custom) }, "triage priority", 5);
+  assert.equal(nsOutcome.tools[0]?.name, "mcp__tracker__create_ticket");
+
+  const cjkOutcome = searchTools({ host: host(CODE_MODE, custom) }, "知识库", 5);
+  assert.equal(cjkOutcome.tools[0]?.name, "mcp__docs__search_cn");
+
+  const aliasFiltered = searchTools({ host: host(CODE_MODE, custom) }, "search", 5, "docs");
+  assert.deepEqual(
+    aliasFiltered.tools.map((tool) => tool.name),
+    ["mcp__docs__search_cn"],
+  );
+
+  const def = createToolSearchToolDefinition({ host: host(CODE_MODE, custom) });
+  const execResult = await def.execute(
+    "call-1",
+    { query: "work item", namespace: "issues" },
+    undefined,
+    undefined,
+    reinterpretHostValue<Parameters<typeof def.execute>[4]>({}),
+  );
+  assert.equal(execResult.details.tools[0]?.name, "mcp__tracker__create_ticket");
+  assert.deepEqual(execResult.details.loaded, []);
 });
 
 test("Code Mode search is a lookup: the active tools never change", () => {

@@ -2,7 +2,7 @@ import { isBoolean, isNumber, isString } from "../../value-guards.ts";
 import { conditionalProperties } from "../runtime-values.ts";
 import { isBoundaryValue, isJsonObject, type BoundaryValue } from "../runtime-values.ts";
 import { validateToolArguments, type JsonObject as PiJsonObject } from "@earendil-works/pi-ai";
-import { arr, bool, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { CoercingValidator } from "@earendil-works/pi-schema";
 import { formats } from "@earendil-works/pi-schema/formats";
 import type {
@@ -11,7 +11,6 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { HostSchema } from "../../schema-bridge.ts";
-import { finiteNum } from "../../value-guards.ts";
 import { toolCallSignature, unknownParameterHints } from "../../tools/code-mode/tool-signature.ts";
 
 const isPiJsonObject = compile({
@@ -32,19 +31,6 @@ const isPiJsonObject = compile({
 }).check;
 
 const TOOL_SCOPE_SYMBOL = Symbol.for("choco-pi.tool-scope.v1");
-
-const isShellStructuredContent = compile(
-  obj(
-    {
-      output: str(),
-      truncated: bool(),
-      full_output_path: opt(str()),
-      exit_code: finiteNum(),
-      wall_time_seconds: finiteNum(),
-    },
-    { open: true },
-  ),
-).check;
 
 const isShortString = compile(str({ maxLength: 256 })).check;
 const RETRIEVABLE_RESERVED_KEYS = new Set(["output"]);
@@ -106,6 +92,16 @@ export function toNestedTool<TParams extends HostSchema, TDetails, TState>(
       yieldTimeMs: contract.yieldTimeMs,
     }),
     ...conditionalProperties(kind === "function", { inputSchema: tool.parameters }),
+    ...conditionalProperties(tool.exposure !== undefined, { exposure: tool.exposure }),
+    ...conditionalProperties(tool.namespace !== undefined, { namespace: tool.namespace }),
+    ...conditionalProperties(
+      tool.promptGuidelines !== undefined && tool.promptGuidelines.length > 0,
+      { promptGuidelines: tool.promptGuidelines },
+    ),
+    ...conditionalProperties(
+      tool.outputSchema !== undefined && isBoundaryValue(tool.outputSchema),
+      { outputSchema: tool.outputSchema },
+    ),
     ...conditionalProperties<Pick<ProgrammaticCodeModeToolDefinition, "renderCall">>(
       Boolean(tool.renderCall),
       {
@@ -176,11 +172,11 @@ export function toNestedTool<TParams extends HostSchema, TDetails, TState>(
             onUpdate: (update) => forwardUpdate(update, context),
           });
           const result: AgentToolResult<unknown> = outcome.result;
-          const structured = shellStructuredResult(result);
+          const structured = structuredResult(result);
           if (outcome.isError && structured === undefined)
             throw new Error(resultText(result) || `${tool.name} failed`);
           context.captureResult?.(result);
-          return structured ?? compactNestedResult(result);
+          return structured !== undefined ? structured : compactNestedResult(result);
         }
         const result = await tool.execute(
           toolCallId,
@@ -193,7 +189,8 @@ export function toNestedTool<TParams extends HostSchema, TDetails, TState>(
         const resultError = direct?.resultError?.(result);
         if (resultError) throw new Error(resultError);
         context.captureResult?.(result);
-        return direct?.resultValue?.(result) ?? compactNestedResult(result);
+        const customValue = direct?.resultValue?.(result);
+        return customValue !== undefined ? customValue : compactNestedResult(result);
       } finally {
         lifecycle.end?.(toolCallId);
       }
@@ -458,20 +455,10 @@ function forwardUpdate<TDetails>(
   context.onUpdate?.({ content, details: update.details });
 }
 
-function shellStructuredResult<TDetails>(
-  result: AgentToolResult<TDetails>,
-): BoundaryValue | undefined {
+function structuredResult<TDetails>(result: AgentToolResult<TDetails>): BoundaryValue | undefined {
   const structured = result.structuredContent;
-  if (!isShellStructuredContent(structured)) return undefined;
-  return {
-    output: structured.output,
-    truncated: structured.truncated,
-    ...conditionalProperties(structured.full_output_path !== undefined, {
-      full_output_path: structured.full_output_path,
-    }),
-    exit_code: structured.exit_code,
-    wall_time_seconds: structured.wall_time_seconds,
-  };
+  if (structured === undefined) return undefined;
+  return isBoundaryValue(structured) ? structured : undefined;
 }
 
 function resultText<TDetails>(result: AgentToolResult<TDetails>): string {
@@ -486,10 +473,10 @@ function snakeCaseKey(key: string): string {
 }
 
 function compactNestedResult<TDetails>(result: AgentToolResult<TDetails>): BoundaryValue {
+  const structured = structuredResult(result);
+  if (structured !== undefined) return structured;
   const images = result.content.filter((item) => item.type === "image");
   if (images.length > 0) return { content: result.content, details: result.details };
-  const structured = shellStructuredResult(result);
-  if (structured !== undefined) return structured;
   if (isJsonObject(result.details) && "output" in result.details) return result.details;
   const retrievable = retrievableResult(result);
   if (retrievable !== undefined) return retrievable;

@@ -1,145 +1,206 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ExtensionRunner, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
 import {
+  createSyntheticSourceInfo,
+  ExtensionRunner,
+  type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import { obj, str } from "@earendil-works/pi-schema";
+import { scopeCodeModeToolsToSessionPermissions } from "../src/adapter/code-mode/session-tool-permissions.ts";
+import { hostParams } from "../src/schema-bridge.ts";
+import type { BoundaryValue } from "../src/tools/boundary.ts";
+import {
+  collectBridgedToolsFromPi,
   installRegisteredToolCapture,
   registeredToolRunner,
   resetRegisteredToolCapture,
+  type ToolCatalogSource,
 } from "../src/tools/code-mode/registered-tool-bridge.ts";
+import type { ToolExecutionContext } from "../src/tools/code-mode/types.ts";
 
-type HostBoundaryValue = {} | null | undefined;
-
-function reinterpretHostValue<Target>(value: HostBoundaryValue): Target {
-  // SAFETY: Test fixtures deliberately provide only the host members reached by each test.
-  return value as Target;
+function makeCatalog(names: readonly string[]): ToolCatalogSource {
+  return {
+    getAllTools: () =>
+      names.map((name) => ({
+        name,
+        description: `Tool ${name}`,
+        parameters: hostParams(obj({ q: str() }, { open: true })),
+        exposure: "direct" as const,
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      })),
+  };
 }
 
-interface SessionManagerFixture {
-  id: string;
+function makeAgentTool(
+  name: string,
+  execute: AgentTool["execute"],
+  outputSchema?: AgentTool["outputSchema"],
+): AgentTool {
+  const tool: AgentTool = {
+    name,
+    label: `Live ${name}`,
+    description: `Live tool ${name}`,
+    parameters: hostParams(obj({ q: str() }, { open: true })),
+    execute,
+  };
+  if (outputSchema !== undefined) tool.outputSchema = outputSchema;
+  return tool;
 }
 
-function captureRunner(context: ExtensionContext): ExtensionRunner {
-  const runner = reinterpretHostValue<ExtensionRunner>({
-    extensions: [],
-    createContext: () => context,
+test("installRegisteredToolCapture does not monkey-patch ExtensionRunner.prototype", () => {
+  const before = ExtensionRunner.prototype.getAllRegisteredTools;
+  installRegisteredToolCapture();
+  assert.equal(ExtensionRunner.prototype.getAllRegisteredTools, before);
+  assert.equal(registeredToolRunner(), undefined);
+  resetRegisteredToolCapture();
+});
+
+test("separate Pi catalog sources stay isolated across concurrent sessions", () => {
+  const rootPi = makeCatalog(["read", "grep", "module_report"]);
+  const childPi = makeCatalog(["read", "symbol_search"]);
+
+  assert.deepEqual(
+    collectBridgedToolsFromPi(rootPi).map((tool) => tool.name),
+    ["read", "grep", "module_report"],
+  );
+  assert.deepEqual(
+    collectBridgedToolsFromPi(childPi).map((tool) => tool.name),
+    ["read", "symbol_search"],
+  );
+  assert.deepEqual(
+    collectBridgedToolsFromPi(rootPi).map((tool) => tool.name),
+    ["read", "grep", "module_report"],
+  );
+});
+
+test("collectBridgedToolsFromPi binds live registeredTools for inactive direct tools while preferring ctx.executeTool for callable tools", async () => {
+  const calls: string[] = [];
+  const catalog: ToolCatalogSource = {
+    getAllTools: () => [
+      {
+        name: "read",
+        description: "Read file",
+        parameters: hostParams(obj({ q: str() }, { open: true })),
+        exposure: "direct" as const,
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      },
+      {
+        name: "lsp_diagnostics",
+        description: "LSP diagnostics",
+        parameters: hostParams(obj({ q: str() }, { open: true })),
+        exposure: "direct" as const,
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      },
+      {
+        name: "web_search",
+        description: "Web search",
+        parameters: hostParams(obj({ q: str() }, { open: true })),
+        exposure: "deferred" as const,
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      },
+      {
+        name: "unbound_tool",
+        description: "Unbound",
+        parameters: hostParams(obj({ q: str() }, { open: true })),
+        exposure: "direct" as const,
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      },
+    ],
+  };
+  const readTool = makeAgentTool("read", async (_id, params) => {
+    calls.push(`registered:read:${JSON.stringify(params)}`);
+    return { content: [{ type: "text", text: "file contents" }], details: undefined };
   });
-  ExtensionRunner.prototype.getAllRegisteredTools.call(runner);
-  return runner;
-}
+  const lspOutputSchema = { type: "object", properties: { count: { type: "number" } } };
+  const lspTool = makeAgentTool(
+    "lsp_diagnostics",
+    async (_id, params) => {
+      calls.push(`registered:lsp_diagnostics:${JSON.stringify(params)}`);
+      return {
+        content: [{ type: "text", text: "ok" }],
+        details: undefined,
+        structuredContent: { count: 0 },
+      };
+    },
+    lspOutputSchema,
+  );
+  const webSearchTool = makeAgentTool("web_search", async () => {
+    calls.push("registered:web_search");
+    return { content: [{ type: "text", text: "fallback" }], details: undefined };
+  });
 
-function sessionContext(sessionManager: SessionManagerFixture): ExtensionContext {
-  return reinterpretHostValue<ExtensionContext>({ sessionManager, isIdle: () => true });
-}
+  const bridged = collectBridgedToolsFromPi(catalog, {
+    callableTools: [webSearchTool],
+    registeredTools: [readTool, lspTool, webSearchTool],
+  });
+  const byName = new Map(bridged.map((tool) => [tool.name, tool]));
+  assert.deepEqual(byName.get("lsp_diagnostics")?.outputSchema, lspOutputSchema);
 
-test("a live subagent runner does not hijack the calling session's registry", () => {
-  resetRegisteredToolCapture();
-  installRegisteredToolCapture();
-
-  const rootContext = sessionContext({ id: "root" });
-  const rootRunner = captureRunner(rootContext);
-  const firstChild = captureRunner(sessionContext({ id: "child-1" }));
-  const secondChild = captureRunner(sessionContext({ id: "child-2" }));
-
-  assert.equal(registeredToolRunner(rootContext), rootRunner);
-  assert.equal(registeredToolRunner(), secondChild);
-  assert.equal(registeredToolRunner(sessionContext({ id: "child-1" })), secondChild);
-  assert.ok(firstChild);
-
-  resetRegisteredToolCapture();
-});
-
-test("a ctx without a session manager falls back to the newest live runner", () => {
-  resetRegisteredToolCapture();
-  installRegisteredToolCapture();
-
-  const rootRunner = captureRunner(sessionContext({ id: "root" }));
-  const childRunner = captureRunner(sessionContext({ id: "child" }));
-  const bareContext = reinterpretHostValue<ExtensionContext>({ isIdle: () => true });
-
-  assert.equal(registeredToolRunner(bareContext), childRunner);
-  assert.ok(rootRunner);
-
-  resetRegisteredToolCapture();
-});
-
-test("a stale runner is pruned even when a newer live runner precedes it", () => {
-  resetRegisteredToolCapture();
-  installRegisteredToolCapture();
-
-  const rootContext = sessionContext({ id: "root" });
-  const rootRunner = captureRunner(rootContext);
-  let childStale = false;
-  const childContext = reinterpretHostValue<ExtensionContext>({
-    sessionManager: { id: "child" },
-    isIdle() {
-      if (childStale)
-        throw new Error("This extension ctx is stale after session replacement or reload.");
-      return true;
+  const extensionContext = reinterpretHostValue<ExtensionToolContext>({
+    cwd: process.cwd(),
+    hasUI: false,
+    tools: [webSearchTool],
+    executeTool: async (name: string, args: BoundaryValue) => {
+      calls.push(`executeTool:${name}:${JSON.stringify(args)}`);
+      return {
+        isError: false,
+        result: { content: [{ type: "text", text: "via-session" }], details: undefined },
+      };
     },
   });
-  const childRunner = captureRunner(childContext);
+  const execContext: ToolExecutionContext = { cwd: process.cwd(), extensionContext };
+  const signal = new AbortController().signal;
 
-  assert.equal(registeredToolRunner(), childRunner);
-  assert.equal(registeredToolRunner(rootContext), rootRunner);
-  childStale = true;
-  assert.equal(registeredToolRunner(), rootRunner);
-  assert.equal(registeredToolRunner(rootContext), rootRunner);
-
-  resetRegisteredToolCapture();
-});
-
-function capturedRunners(): readonly ExtensionRunner[] {
-  const prototype = reinterpretHostValue<{
-    __chocoPiCodeModeToolBridgeRunners?: ExtensionRunner[];
-  }>(ExtensionRunner.prototype);
-  return prototype.__chocoPiCodeModeToolBridgeRunners ?? [];
-}
-
-interface DisposableContext {
-  context: ExtensionContext;
-  dispose: () => void;
-}
-
-function disposableContext(id: string): DisposableContext {
-  let stale = false;
-  const context = reinterpretHostValue<ExtensionContext>({
-    sessionManager: { id },
-    isIdle() {
-      if (stale)
-        throw new Error("This extension ctx is stale after session replacement or reload.");
-      return true;
+  assert.equal(
+    await byName.get("read")!.invoke({ q: "README.md" }, execContext, signal),
+    "file contents",
+  );
+  assert.deepEqual(
+    await byName.get("lsp_diagnostics")!.invoke({ q: "src/" }, execContext, signal),
+    {
+      count: 0,
     },
-  });
-  return { context, dispose: () => (stale = true) };
-}
-
-test("disposed subagent runners behind the root runner are released", () => {
-  resetRegisteredToolCapture();
-  installRegisteredToolCapture();
-
-  const rootContext = sessionContext({ id: "root" });
-  const rootRunner = captureRunner(rootContext);
-  const children = [disposableContext("child-1"), disposableContext("child-2")];
-  for (const child of children) captureRunner(child.context);
-  for (const child of children) child.dispose();
-
-  ExtensionRunner.prototype.getAllRegisteredTools.call(rootRunner);
-  assert.equal(registeredToolRunner(rootContext), rootRunner);
-
-  assert.deepEqual(capturedRunners(), [rootRunner], "no disposed session stays pinned");
-  resetRegisteredToolCapture();
+  );
+  assert.equal(
+    await byName.get("web_search")!.invoke({ q: "pi" }, execContext, signal),
+    "via-session",
+  );
+  await assert.rejects(
+    () => byName.get("unbound_tool")!.invoke({ q: "x" }, execContext, signal),
+    /not_available/,
+  );
+  assert.deepEqual(calls, [
+    'registered:read:{"q":"README.md"}',
+    'registered:lsp_diagnostics:{"q":"src/"}',
+    'executeTool:web_search:{"q":"pi"}',
+  ]);
 });
 
-test("capturing a new runner releases runners disposed since the last capture", () => {
-  resetRegisteredToolCapture();
-  installRegisteredToolCapture();
-
-  const rootRunner = captureRunner(sessionContext({ id: "root" }));
-  const child = disposableContext("child");
-  captureRunner(child.context);
-  child.dispose();
-  const nextRunner = captureRunner(sessionContext({ id: "next" }));
-
-  assert.deepEqual(capturedRunners(), [rootRunner, nextRunner]);
-  resetRegisteredToolCapture();
+test("scopeCodeModeToolsToSessionPermissions blocks bash, powershell, edit, and write in read-only sessions", () => {
+  const tools = [
+    { name: "read" },
+    { name: "grep" },
+    { name: "lsp_diagnostics" },
+    { name: "bash" },
+    { name: "powershell" },
+    { name: "exec_command" },
+    { name: "write_stdin" },
+    { name: "edit" },
+    { name: "write" },
+    { name: "apply_patch" },
+  ];
+  assert.deepEqual(
+    scopeCodeModeToolsToSessionPermissions(tools, new Set(["read", "grep"])).map((t) => t.name),
+    ["read", "grep", "lsp_diagnostics"],
+  );
+  assert.deepEqual(
+    scopeCodeModeToolsToSessionPermissions(tools, new Set(["read", "bash"])).map((t) => t.name),
+    ["read", "grep", "lsp_diagnostics", "bash", "powershell", "exec_command", "write_stdin"],
+  );
+  assert.deepEqual(
+    scopeCodeModeToolsToSessionPermissions(tools, new Set(["read", "write"])).map((t) => t.name),
+    ["read", "grep", "lsp_diagnostics", "edit", "write", "apply_patch"],
+  );
 });

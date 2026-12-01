@@ -86,7 +86,7 @@ function fakeHost(tools: FakeTool[], active: string[]): FakeHost {
   return host;
 }
 
-const searchTool: FakeTool = { name: "tool_search" };
+const searchTool: FakeTool = { name: "tool_search", exposure: "model-only" };
 
 test("registers choco-pi's tool_search, which replaces Pi's built-in", () => {
   const host = fakeHost([searchTool], []);
@@ -150,7 +150,14 @@ test("a fresh session start carries search-loaded tools but not inactive-by-poli
   assert.deepEqual(host.active, ["read", "mcp__radius__issues", "tool_search"]);
 });
 
-test("removes disabled grep from the surface", () => {
+test("keeps tool_search with exposure model-only declarable on the lean surface", () => {
+  const host = fakeHost([{ name: "read" }, { name: "tool_search", exposure: "model-only" }], []);
+  host.emit("session_start");
+  host.emit("before_agent_start");
+  assert.deepEqual(host.active, ["read", "tool_search"]);
+});
+
+test("omits grep from the default lean surface because it is not always-active", () => {
   const host = fakeHost([{ name: "read" }, { name: "grep" }, searchTool], ["read", "grep"]);
   host.emit("session_start");
   host.emit("before_agent_start");
@@ -297,6 +304,9 @@ test("real Pi session: tool_search is active on turn one and loads late deferred
     const { session } = fixture;
     await new Promise((resolve) => setImmediate(resolve));
     assert.ok(session.getActiveToolNames().includes("tool_search"));
+    const searchDef = session.getToolDefinition("tool_search");
+    assert.equal(searchDef?.exposure, "model-only");
+    assert.equal(searchDef?.reachesTools?.({}), "all");
     assert.ok(!session.getActiveToolNames().includes("mcp__radius__list_issues"));
 
     registerLate?.();

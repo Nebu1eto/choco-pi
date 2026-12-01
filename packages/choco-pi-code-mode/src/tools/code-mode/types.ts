@@ -1,8 +1,15 @@
 import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
 import type { Usage } from "@earendil-works/pi-ai";
-import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentToolResult,
+  ExtensionToolContext,
+  ToolExposure,
+} from "@earendil-works/pi-coding-agent";
+import type { ToolSearchNamespace } from "@choco-pi/shared/tool-search-index";
 import type { Component } from "@earendil-works/pi-tui";
 import type { CodeModeToolPreflightRunner } from "./nested-tool-preflight.ts";
+import type { ToolCatalogEntry } from "./registered-tool-bridge.ts";
+import type { CodemodeStoreEntryData } from "./session-store.ts";
 
 export type CustomToolInputMode = "arg" | "stdin";
 
@@ -34,6 +41,10 @@ export interface CustomToolDefinition extends CodeModeToolMetadata {
 export interface ProgrammaticCodeModeToolDefinition extends CodeModeToolMetadata {
   kind: "function" | "freeform";
   inputSchema?: unknown;
+  exposure?: ToolExposure;
+  namespace?: ToolSearchNamespace;
+  promptGuidelines?: readonly string[];
+  outputSchema?: BoundaryValue;
   invoke(
     input: BoundaryValue,
     context: ToolExecutionContext,
@@ -59,6 +70,8 @@ export interface ToolExecutionContext {
   defaultYieldTimeMs?: number | undefined;
   toolCallId?: string | undefined;
   extensionContext?: ExtensionToolContext | undefined;
+  allTools?: readonly ToolCatalogEntry[] | undefined;
+  commitStoreEntries?: ((delta: CodemodeStoreEntryData) => void) | undefined;
   preflight?: CodeModeToolPreflightRunner | undefined;
   onUpdate?: ((result: AgentToolResult<unknown>) => void) | undefined;
   captureResult?: ((result: RuntimeToolResult) => void) | undefined;

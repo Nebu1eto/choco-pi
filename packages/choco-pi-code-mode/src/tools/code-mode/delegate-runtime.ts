@@ -1,8 +1,10 @@
 import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
+import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
 import { runCustomTool } from "./custom-tool-runner.ts";
 import { isCustomToolDefinition, type DelegateRequestMessage } from "./host-protocol.ts";
 import { CodeModeModelCalls, MODELS_TOOL_NAME } from "./model-globals.ts";
 import { runCodeModeToolPreflight } from "./nested-tool-preflight.ts";
+import { STORE_BRIDGE_TOOL_NAME } from "./session-store.ts";
 import { codeModeNameForToolIdentity } from "./tool-identity.ts";
 import { CodeModeTraceStore } from "./trace-store.ts";
 import { toolResultFromValue, truncateTraceText } from "./trace-values.ts";
@@ -202,6 +204,12 @@ export class CodeModeDelegateRuntime {
     if (!context) throw new Error("Code-mode cell context is unavailable");
     if (tool.name === MODELS_TOOL_NAME)
       return this.invokeModels(cellId, context, input, traceId, controller);
+    if (tool.name === CATALOG_TOOL_NAME && !isCustomToolDefinition(tool)) {
+      return tool.invoke(input, context, controller.signal);
+    }
+    if (tool.name === STORE_BRIDGE_TOOL_NAME && !isCustomToolDefinition(tool)) {
+      return tool.invoke(input, { ...context, toolCallId: cellId }, controller.signal);
+    }
     const trace = this.traces.start(
       cellId,
       `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
@@ -313,7 +321,9 @@ export class CodeModeDelegateRuntime {
             message: `Failed to serialize nested tool result: ${error instanceof Error ? error.message : String(error)}`,
           },
         });
-      } catch {}
+      } catch {
+        this.cancel(id);
+      }
     }
   }
 }

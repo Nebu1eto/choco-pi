@@ -13,14 +13,27 @@ import {
 import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
 import { loadExtensionFromFactory } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/index.js";
 import { createNestedTools } from "../src/adapter/code-mode.ts";
-import { activeRegisteredSessionToolNames } from "../src/adapter/code-mode/session-tool-permissions.ts";
+import {
+  activeRegisteredSessionToolNames,
+  codeModeExecutionKindForPermissions,
+  scopeCodeModeToolsToSessionPermissions,
+} from "../src/adapter/code-mode/session-tool-permissions.ts";
 import { registerStandaloneCodeMode, type StandaloneCodeMode } from "../src/standalone.ts";
 
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-standalone-host-selection-"));
 process.env["PI_CODING_AGENT_DIR"] = agentDir;
 test.after(() => rm(agentDir, { recursive: true, force: true }));
 
-const REGISTERED_TOOLS = ["read", "bash", "edit", "write", "web_search", "exec", "wait"];
+const REGISTERED_TOOLS = [
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "web_search",
+  "exec",
+  "wait",
+];
 
 interface Notification {
   message: string;
@@ -189,5 +202,40 @@ test("a current host preparation failure still notifies", async () => {
   assert.deepEqual(notifications, [
     { message: "Code Mode host setup failed: host setup exploded", level: "error" },
   ]);
+  await shutdown(host.handle);
+});
+
+test("PowerShell-only sessions keep shell nested tools, notebook permission, and standalone replacement", async () => {
+  const activeToolNames = new Set(["powershell", "read"]);
+  assert.equal(codeModeExecutionKindForPermissions("notebook", activeToolNames), "notebook");
+  assert.deepEqual(
+    scopeCodeModeToolsToSessionPermissions(
+      [
+        { name: "exec_command" },
+        { name: "write_stdin" },
+        { name: "apply_patch" },
+        { name: "view_image" },
+      ],
+      activeToolNames,
+    ).map((tool) => tool.name),
+    ["exec_command", "write_stdin", "view_image"],
+  );
+
+  const host = await harness(["read", "powershell"]);
+  host.handle.registration.prepare = () => Promise.resolve();
+  const ctx = contextWithNotifications([]);
+  await host.fire("model_select", ctx);
+  assert.deepEqual(host.active(), ["exec", "wait"]);
+  assert.deepEqual(host.handle.host.state.previousToolNames, ["read", "powershell"]);
+  const nested = host.nestedToolNames(ctx);
+  assert.ok(nested.includes("exec_command"));
+  assert.ok(nested.includes("write_stdin"));
+  assert.equal(nested.includes("apply_patch"), false);
+
+  host.setHostActive(["read"]);
+  await host.fire("model_select", ctx);
+  const revoked = host.nestedToolNames(ctx);
+  assert.equal(revoked.includes("exec_command"), false);
+  assert.equal(revoked.includes("write_stdin"), false);
   await shutdown(host.handle);
 });

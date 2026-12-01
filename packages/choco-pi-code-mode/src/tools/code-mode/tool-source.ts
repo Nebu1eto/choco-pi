@@ -2,7 +2,9 @@ import {
   BRIDGE_EXCLUDED_TOOLS,
   registeredToolNames,
   registeredToolRunner,
+  type ToolCatalogEntry,
 } from "./registered-tool-bridge.ts";
+import { CATALOG_TOOL_NAME } from "./codemode-catalog.ts";
 import { unavailableToolsGuardPreamble } from "./tools-namespace.ts";
 import type { CodeModeToolDefinition } from "./types.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -11,14 +13,45 @@ export function scopeAllToolsToDeferredCustom(
   source: string,
   tools: CodeModeToolDefinition[],
   ctx?: ExtensionContext,
-  registeredNames: readonly string[] = registeredToolNames(registeredToolRunner(ctx)),
+  registeredNames?: readonly string[],
+  allTools?: readonly ToolCatalogEntry[],
+  directOnlyNames?: readonly string[],
 ): string {
-  const deferredNames = tools.filter((tool) => tool.deferLoading).map((tool) => tool.name);
+  const deferredNames = tools
+    .filter(
+      (tool) =>
+        tool.deferLoading &&
+        tool.name !== CATALOG_TOOL_NAME &&
+        ("command" in tool || tool.exposure !== "hidden"),
+    )
+    .map((tool) => tool.name);
   const cellNames = tools.map((tool) => tool.name);
-  const directOnly = registeredNames.filter(
-    (name) => BRIDGE_EXCLUDED_TOOLS.has(name) && !cellNames.includes(name),
+  const visibleAllTools = allTools?.filter((tool) => tool.exposure !== "hidden");
+  const effectiveRegisteredNames =
+    registeredNames ??
+    (visibleAllTools
+      ? visibleAllTools.map((tool) => tool.name).sort((left, right) => left.localeCompare(right))
+      : registeredToolNames(registeredToolRunner(ctx)));
+  const directOnly =
+    directOnlyNames !== undefined
+      ? [...directOnlyNames]
+      : visibleAllTools
+        ? visibleAllTools
+            .filter(
+              (tool) =>
+                !cellNames.includes(tool.name) &&
+                (tool.exposure === "model-only" || BRIDGE_EXCLUDED_TOOLS.has(tool.name)),
+            )
+            .map((tool) => tool.name)
+            .sort((left, right) => left.localeCompare(right))
+        : effectiveRegisteredNames.filter(
+            (name) => BRIDGE_EXCLUDED_TOOLS.has(name) && !cellNames.includes(name),
+          );
+  const namespaceGuard = unavailableToolsGuardPreamble(
+    cellNames,
+    effectiveRegisteredNames,
+    directOnly,
   );
-  const namespaceGuard = unavailableToolsGuardPreamble(cellNames, registeredNames, directOnly);
   return `globalThis.ALL_TOOLS=globalThis.ALL_TOOLS.filter(({name})=>${JSON.stringify(deferredNames)}.includes(name));Object.defineProperty(globalThis.ALL_TOOLS,"direct_only",{value:Object.freeze(${JSON.stringify(directOnly)})});${namespaceGuard}${source}`;
 }
 

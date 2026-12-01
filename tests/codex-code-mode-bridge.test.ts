@@ -18,6 +18,7 @@ import {
   BRIDGE_EXCLUDED_TOOLS,
   bridgedToolUsage,
   collectBridgedTools,
+  directOnlyToolNames,
   type RegisteredToolSource,
 } from "../packages/choco-pi-code-mode/src/tools/code-mode/registered-tool-bridge.ts";
 import { buildBridgedToolsLine } from "../packages/choco-pi-code-mode/src/tools/code-mode/custom-tool-prompt.ts";
@@ -103,15 +104,42 @@ test("a cold capture yields no bridged tools instead of throwing", () => {
   assert.deepEqual(collectBridgedTools(undefined), []);
 });
 
-test("tool_search is callable inside exec as tools.tool_search", () => {
+test("tool_search declares exposure model-only and stays direct-only instead of bridging into exec", () => {
   const search = createToolSearchToolDefinition({
     host: { getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => {} },
   });
-  assert.equal(BRIDGE_EXCLUDED_TOOLS.has("tool_search"), false);
-  const registered = { ...makeTool(search.name, obj({})), parameters: search.parameters };
-  const [bridged] = collectBridgedTools(makeRunner([registered]));
-  assert.equal(bridged?.name, "tool_search");
-  assert.equal(bridged?.usage, "await tools.tool_search({query, limit?})");
+  assert.equal(search.exposure, "model-only");
+  const registered: ToolDefinition = {
+    ...makeTool(search.name, obj({})),
+    parameters: search.parameters,
+    exposure: search.exposure,
+  };
+  const ordinary = makeTool("symbol_search", obj({ query: str() }, { open: true }));
+  const bridged = collectBridgedTools(makeRunner([registered, ordinary]));
+  assert.deepEqual(
+    bridged.map((tool) => tool.name),
+    ["symbol_search"],
+  );
+  assert.equal(bridged[0]?.usage, "await tools.symbol_search({query})");
+  const catalog = {
+    getAllTools: () => [
+      {
+        name: search.name,
+        description: search.description,
+        parameters: search.parameters,
+        exposure: search.exposure ?? "direct",
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      },
+      {
+        name: ordinary.name,
+        description: ordinary.description,
+        parameters: ordinary.parameters,
+        exposure: "direct" as const,
+        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+      },
+    ],
+  };
+  assert.deepEqual(directOnlyToolNames(catalog, ["symbol_search"]), ["tool_search"]);
 });
 
 test("tool_search's direct-only list matches the bridge's non-native exclusions", () => {

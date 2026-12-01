@@ -207,9 +207,11 @@ test("a settled stale child context cannot escape through usage refresh", () => 
   assert.equal(keepaliveArms, 0);
 });
 
-test("session replacement drops the old registered-tool runner and captures the next one", async () => {
+test("session replacement handles switch cleanly without monkey-patching ExtensionRunner", async () => {
   resetRegisteredToolCapture();
+  const originalGetAllRegisteredTools = ExtensionRunner.prototype.getAllRegisteredTools;
   installRegisteredToolCapture();
+  assert.equal(ExtensionRunner.prototype.getAllRegisteredTools, originalGetAllRegisteredTools);
   const oldSessionManager = {};
   const oldRunnerContext = reinterpretHostValue<ExtensionContext>({
     sessionManager: oldSessionManager,
@@ -218,23 +220,7 @@ test("session replacement drops the old registered-tool runner and captures the 
   const oldRunnerFixture = { extensions: [], createContext: () => oldRunnerContext };
   const oldRunner = reinterpretHostValue<ExtensionRunner>(oldRunnerFixture);
   ExtensionRunner.prototype.getAllRegisteredTools.call(oldRunner);
-  assert.equal(registeredToolRunner(), oldRunner);
-
-  let childStale = false;
-  const childRunnerContext = reinterpretHostValue<ExtensionContext>({
-    sessionManager: {},
-    isIdle() {
-      if (childStale)
-        throw new Error("This extension ctx is stale after session replacement or reload.");
-      return true;
-    },
-  });
-  const childRunnerFixture = { extensions: [], createContext: () => childRunnerContext };
-  const childRunner = reinterpretHostValue<ExtensionRunner>(childRunnerFixture);
-  ExtensionRunner.prototype.getAllRegisteredTools.call(childRunner);
-  assert.equal(registeredToolRunner(), childRunner);
-  childStale = true;
-  assert.equal(registeredToolRunner(), oldRunner);
+  assert.equal(registeredToolRunner(), undefined);
 
   const handlers = new Map<string, RegisteredHandler>();
   const registrationFixture = {
@@ -242,22 +228,12 @@ test("session replacement drops the old registered-tool runner and captures the 
       handlers.set(event, handler);
     },
   };
-  // SAFETY: The registration helper exercises only the fixture's on method.
-  const pi = registrationFixture as ExtensionAPI;
+  const pi = reinterpretHostValue<ExtensionAPI>(registrationFixture);
   const runtime = createCodexExtensionRuntime(extensionApiFixture());
   registerSessionReplacementEvents(pi, runtime);
   const beforeSwitch = handlers.get("session_before_switch");
   assert.ok(beforeSwitch);
   await beforeSwitch(undefined, oldRunnerContext);
   assert.equal(registeredToolRunner(), undefined);
-
-  const nextRunnerContext = reinterpretHostValue<ExtensionContext>({
-    sessionManager: {},
-    isIdle: () => true,
-  });
-  const nextRunnerFixture = { extensions: [], createContext: () => nextRunnerContext };
-  const nextRunner = reinterpretHostValue<ExtensionRunner>(nextRunnerFixture);
-  ExtensionRunner.prototype.getAllRegisteredTools.call(nextRunner);
-  assert.equal(registeredToolRunner(), nextRunner);
   resetRegisteredToolCapture();
 });
