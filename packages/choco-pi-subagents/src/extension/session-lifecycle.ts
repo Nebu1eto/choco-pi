@@ -70,6 +70,7 @@ export function installSessionStart(pi: ExtensionAPI, rt: SubagentsRuntime) {
           (snapshot) => snapshot.agent,
         ),
       );
+      rt.workflowResume.hydrate(ctx, rootSessionId);
     } else {
       rt.core.manager.setJournalSink(undefined);
     }
@@ -262,6 +263,7 @@ export function installSessionLifecycle(pi: ExtensionAPI, rt: SubagentsRuntime) 
       delete rt.registry.globalManagerRegistry[rt.registry.MANAGER_KEY];
     }
     rt.scheduling.stopScheduler();
+    if (suspend) rt.workflowRuntime.workflowManager.suspendAll();
     rt.workflowRuntime.workflowManager.dispose();
     rt.workflowRuntime.workflowAdmissions.clear();
     if (suspend) {

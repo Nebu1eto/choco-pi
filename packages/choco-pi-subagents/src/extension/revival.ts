@@ -1,7 +1,15 @@
 import { ensureEnabledModels } from "../enabled-models.ts";
 import { type AgentActivity, getDisplayName } from "../ui/agent-widget.ts";
 import type { ExtensionContext, AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type JournalAgentSnapshot, reduceJournal } from "../revival-journal.ts";
+import { isAdmissionOpen } from "@choco-pi/shared/stop-control";
+import {
+  type JournalAgentSnapshot,
+  type JournalSnapshotWithMeta,
+  buildInterruptionPrompt,
+  reduceJournal,
+  startupDisposition,
+} from "../revival-journal.ts";
+import { isResumableAfterStop } from "../manager/suspend-revival.ts";
 import {
   type RevivalRunCallbacks,
   type RevivalReport,
@@ -158,14 +166,155 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     rt.state.revivalTimer = setTimeout(() => {
       rt.state.revivalTimer = undefined;
       if (generation !== rt.state.revivalGeneration) return;
-      const snapshots = [...reduceJournal(ctx.sessionManager.getEntries(), rootSessionId).values()];
-      rt.core.manager
-        .reviveFromJournal(snapshots, revivalContext(ctx, generation))
-        .catch((error) => {
-          if (generation !== rt.state.revivalGeneration) return;
-          console.error("[choco-pi-subagents] Subagent revival failed", error);
-        });
+      if (!isAdmissionOpen(rootSessionId)) return;
+      void (async () => {
+        if (!(await refreshAgentsForSession())) return;
+        if (generation !== rt.state.revivalGeneration || !isAdmissionOpen(rootSessionId)) return;
+        rt.workflowResume.resumeAfterStart(ctx, rootSessionId);
+        const snapshots = reduceJournal(ctx.sessionManager.getEntries(), rootSessionId);
+        await rt.core.manager.reviveFromJournal(
+          [...snapshots.values()].filter((snapshot) => !isWorkflowOwned(snapshot.agent, snapshots)),
+          revivalContext(ctx, generation),
+        );
+      })().catch((error) => {
+        if (generation !== rt.state.revivalGeneration) return;
+        console.error("[choco-pi-subagents] Subagent revival failed", error);
+      });
     }, REVIVAL_START_DELAY_MS);
+  }
+
+  function isWorkflowOwned(
+    agent: Pick<JournalAgentSnapshot, "options" | "parentAgentId">,
+    snapshots: ReadonlyMap<string, JournalSnapshotWithMeta>,
+  ): boolean {
+    const seen = new Set<string>();
+    let current: Pick<JournalAgentSnapshot, "options" | "parentAgentId"> | undefined = agent;
+    while (current !== undefined) {
+      if (current.options.workflowId !== undefined) return true;
+      const parentId: string | undefined = current.parentAgentId;
+      if (parentId === undefined || seen.has(parentId)) return false;
+      seen.add(parentId);
+      const live = rt.core.manager.getRecord(parentId);
+      if (live?.workflowId !== undefined) return true;
+      current = snapshots.get(parentId)?.agent;
+    }
+    return false;
+  }
+
+  function isDescendantOf(
+    agent: Pick<JournalAgentSnapshot, "parentAgentId">,
+    ancestorId: string,
+    snapshots: ReadonlyMap<string, JournalSnapshotWithMeta>,
+  ): boolean {
+    const seen = new Set<string>();
+    let parentId: string | undefined = agent.parentAgentId;
+    while (parentId !== undefined && !seen.has(parentId)) {
+      if (parentId === ancestorId) return true;
+      seen.add(parentId);
+      parentId =
+        snapshots.get(parentId)?.agent.parentAgentId ??
+        rt.core.manager.getRecord(parentId)?.parentAgentId;
+    }
+    return false;
+  }
+
+  async function resumeLiveRecord(
+    ctx: ExtensionContext,
+    record: AgentRecord,
+    prompt: string,
+  ): Promise<boolean> {
+    const admission = await rt.registry.admitReviewRound(
+      ctx,
+      record.type,
+      record.verdictTask?.workTask,
+      "agent-resume",
+    );
+    if (admission.kind === "refused") return false;
+    const reviewTicket = rt.registry.ticketOf(admission);
+    let resumed: AgentRecord | undefined;
+    try {
+      resumed = await rt.core.manager.resume(record.id, prompt, undefined, {
+        isBackground: true,
+        reviewTicket,
+      });
+    } catch {
+      resumed = undefined;
+    }
+    if (resumed === undefined) {
+      if (reviewTicket !== undefined) await rt.registry.reviewRounds.release(reviewTicket);
+      return false;
+    }
+    rt.views.fleet.markRunning(record.id);
+    rt.views.fleet.update();
+    return true;
+  }
+
+  function reviveDescendants(
+    ctx: ExtensionContext,
+    parentId: string,
+    stoppedEpoch: number | undefined,
+  ): void {
+    const root = rt.state.activeRootSessionId;
+    if (root === undefined) return;
+    const generation = rt.state.revivalGeneration;
+    const snapshots = reduceJournal(ctx.sessionManager.getEntries(), root);
+    if (stoppedEpoch !== undefined) {
+      const prompt = buildInterruptionPrompt({ unclean: false, steers: [], cause: "stop" });
+      for (const record of rt.core.manager.listAgents()) {
+        if (record.stoppedEpoch !== stoppedEpoch || record.status !== "stopped") continue;
+        if (!isDescendantOf(record, parentId, snapshots)) continue;
+        void resumeLiveRecord(ctx, record, prompt);
+      }
+    }
+    const saved = [...snapshots.values()].filter(
+      (snapshot) =>
+        rt.core.manager.getRecord(snapshot.agent.id) === undefined &&
+        isDescendantOf(snapshot.agent, parentId, snapshots),
+    );
+    if (saved.length === 0) return;
+    rt.core.manager
+      .reviveFromJournal(saved, revivalContext(ctx, generation), { stoppedEpoch })
+      .catch((error) => {
+        if (generation !== rt.state.revivalGeneration) return;
+        console.error("[choco-pi-subagents] Subagent revival failed", error);
+      });
+  }
+
+  function resumeTargets(ctx: ExtensionContext, rootSessionId: string, stoppedEpoch: number) {
+    const snapshots = reduceJournal(ctx.sessionManager.getEntries(), rootSessionId);
+    const live = rt.core.manager
+      .listAgents()
+      .filter(
+        (record) =>
+          record.stoppedEpoch === stoppedEpoch &&
+          record.status === "stopped" &&
+          record.workflowId === undefined &&
+          !record.sideConversation &&
+          !isWorkflowOwned({ options: {}, parentAgentId: record.parentAgentId }, snapshots),
+      );
+    const saved = [...snapshots.values()].filter((snapshot) => {
+      const agent = snapshot.agent;
+      if (rt.core.manager.getRecord(agent.id) !== undefined) return false;
+      if (isWorkflowOwned(agent, snapshots)) return false;
+      if (agent.stoppedEpoch === stoppedEpoch) return isResumableAfterStop(agent);
+      const disposition = startupDisposition(snapshot).kind;
+      return disposition === "revive" || disposition === "rearm-wait";
+    });
+    return { live, saved };
+  }
+
+  async function resumeAfterReopen(
+    ctx: ExtensionContext,
+    targets: ReturnType<typeof resumeTargets>,
+    stoppedEpoch: number,
+  ): Promise<void> {
+    const generation = rt.state.revivalGeneration;
+    const prompt = buildInterruptionPrompt({ unclean: false, steers: [], cause: "stop" });
+    await Promise.all(targets.live.map((record) => resumeLiveRecord(ctx, record, prompt)));
+    if (generation !== rt.state.revivalGeneration || targets.saved.length === 0) return;
+    await rt.core.manager.reviveFromJournal(targets.saved, revivalContext(ctx, generation), {
+      stoppedEpoch,
+    });
   }
 
   async function resumeDormantFromTool(
@@ -285,6 +434,9 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     journalEligible,
     scheduleRevival,
     revivalContext,
+    reviveDescendants,
+    resumeTargets,
+    resumeAfterReopen,
     refreshAgentsForSession,
     revivalTrackers,
     findTopLevelDormant,

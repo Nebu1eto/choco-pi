@@ -16,6 +16,7 @@ import {
   STOP_CONTROL_PROTOCOL,
   STOP_CONTROL_REGISTRY_KEY,
   STOP_CONTROL_REPORT_CHANNEL,
+  STOP_CONTROL_RESUME_CHANNEL,
   STOP_CONTROL_REVOKE_CHANNEL,
   STOP_CONTROL_STOP_SHELLS_CHANNEL,
 } from "@choco-pi/shared/stop-control";
@@ -26,6 +27,7 @@ export const STOP_REGISTRY_KEY = STOP_CONTROL_REGISTRY_KEY;
 export const STOP_REVOKE_CHANNEL = STOP_CONTROL_REVOKE_CHANNEL;
 export const STOP_SHELLS_CHANNEL = STOP_CONTROL_STOP_SHELLS_CHANNEL;
 export const STOP_REPORT_CHANNEL = STOP_CONTROL_REPORT_CHANNEL;
+export const STOP_RESUME_CHANNEL = STOP_CONTROL_RESUME_CHANNEL;
 export const STOP_ENTRY_TYPE = "choco-pi:stop-control";
 
 export const CODE_MODE_PREFLIGHT_PROTOCOL = "@howaboua/pi-codex-conversion/code-mode-preflight/v1";
@@ -33,7 +35,6 @@ export const CODE_MODE_PREFLIGHT_REQUEST = `${CODE_MODE_PREFLIGHT_PROTOCOL}/requ
 export const CODE_MODE_PREFLIGHT_AVAILABLE = `${CODE_MODE_PREFLIGHT_PROTOCOL}/available`;
 
 export const STOP_USAGE = "Usage: /stop [all | agent <id-or-handle>]";
-export const NOT_STOPPED_NOTICE = "Work is not stopped; nothing to resume.";
 
 const COUNT_BOUND = Number.MAX_SAFE_INTEGER;
 
@@ -59,6 +60,14 @@ const StopShellsSchema = obj({
 });
 export type StopShellsPayload = Static<typeof StopShellsSchema>;
 
+const ResumeSchema = obj({
+  requestId: str({ minLength: 1 }),
+  rootSessionId: str({ minLength: 1 }),
+  epoch: epochSchema,
+  stoppedEpoch: epochSchema,
+});
+export type ResumePayload = Static<typeof ResumeSchema>;
+
 const ReportSchema = obj({
   requestId: str({ minLength: 1 }),
   participant: oneOf(["subagents", "shells", "goal"]),
@@ -82,10 +91,11 @@ const ProtocolOnlySchema = obj({ protocol: lit(CODE_MODE_PREFLIGHT_PROTOCOL) }, 
 export const isStopState = compile(StopStateSchema).check;
 export const isRevokePayload = compile(RevokeSchema).check;
 export const isStopShellsPayload = compile(StopShellsSchema).check;
+export const isResumePayload = compile(ResumeSchema).check;
 export const isParticipantReport = compile(ReportSchema).check;
 const isProtocolRequest = compile(ProtocolOnlySchema).check;
 
-export type StopEventPayload = RevokePayload | StopShellsPayload;
+export type StopEventPayload = RevokePayload | StopShellsPayload | ResumePayload;
 
 const OPEN_STATE: StopState = { epoch: 0, closed: false };
 
@@ -474,8 +484,35 @@ export function formatSettledNotice(request: StopRequest): string {
   return failures.length > 0 ? `${base} Failures: ${failures.join("; ")}` : base;
 }
 
-export function formatResumeNotice(epoch: number): string {
-  return `Work admission reopened (epoch ${epoch}). Stopped agents, workflows, shells and the goal stay stopped; start or resume them explicitly.`;
+export function formatNotStoppedNotice(epoch: number): string {
+  return epoch === 0
+    ? "Work is not stopped; nothing to resume."
+    : `Work is not stopped (already reopened at epoch ${epoch}); nothing to resume.`;
+}
+
+export interface ResumeCounts {
+  agents?: number;
+  workflows?: number;
+}
+
+const RESUME_TAIL =
+  "Stopped shells do not restart, and a paused goal stays paused until /goal resume.";
+
+export function formatResumeNotice(
+  epoch: number,
+  stoppedEpoch: number,
+  counts: ResumeCounts | undefined,
+): string {
+  const head = `Work admission reopened (epoch ${epoch}).`;
+  if (counts === undefined) {
+    return `${head} Subagents are not loaded, so no stopped agents or workflows were resumed. ${RESUME_TAIL}`;
+  }
+  const agents = counts.agents ?? 0;
+  const workflows = counts.workflows ?? 0;
+  if (agents === 0 && workflows === 0) {
+    return `${head} No agents or workflows from the stop at epoch ${stoppedEpoch} need resuming. ${RESUME_TAIL}`;
+  }
+  return `${head} Resuming work stopped at epoch ${stoppedEpoch}: ${agents} agent(s), ${workflows} workflow(s), each continuing from its saved state. ${RESUME_TAIL}`;
 }
 
 export function formatHeldMessageNotice(fromSessionId: string): string {
@@ -641,13 +678,32 @@ export function createStopController(
     },
     resume(io) {
       if (!rootSessionId) return;
-      const next = reopenedStateFor(readStopState(rootSessionId));
+      const root = rootSessionId;
+      const before = readStopState(root);
+      const next = reopenedStateFor(before);
       if (!next) {
-        io.notify(NOT_STOPPED_NOTICE, "info");
+        io.notify(formatNotStoppedNotice(before.epoch), "info");
         return;
       }
+      const lease = generation;
       persist(next);
-      io.notify(formatResumeNotice(next.epoch), "info");
+      const request: ResumePayload = {
+        requestId: randomUUID(),
+        rootSessionId: root,
+        epoch: next.epoch,
+        stoppedEpoch: before.epoch,
+      };
+      let counts: ResumeCounts | undefined;
+      const unsubscribe = host.events.on(STOP_REPORT_CHANNEL, (value) => {
+        if (!isParticipantReport(value) || value.requestId !== request.requestId) return;
+        if (value.participant === "subagents") counts = { ...value.counts };
+      });
+      try {
+        host.events.emit(STOP_RESUME_CHANNEL, request);
+      } finally {
+        unsubscribe();
+      }
+      deliver(io, lease, formatResumeNotice(next.epoch, before.epoch, counts));
     },
   };
 }

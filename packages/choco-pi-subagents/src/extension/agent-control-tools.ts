@@ -4,6 +4,7 @@ import { obj, str, bool, oneOf, opt, arr } from "@earendil-works/pi-schema";
 import {
   SUBAGENT_TREE_TOOL_NAME,
   buildSubagentTree,
+  formatDormantSection,
   SUBAGENT_STATUS_TOOL_NAME,
   buildSubagentStatusBatch,
 } from "../subagent-tree.ts";
@@ -26,6 +27,14 @@ import { isRunningStatus } from "../types.ts";
 import { resolveStopOutcome } from "../stop-subagent.ts";
 import { errorResult, textResult, formatLifetimeTokens } from "./helpers.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
+
+function appendSection(text: string, section: string | undefined): string {
+  if (section === undefined) return text;
+  const live = text.endsWith("\nNo agents.")
+    ? `${text.slice(0, -"No agents.".length)}No live agents.`
+    : text;
+  return `${live}\n\n${section}`;
+}
 
 export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
   pi.registerTool(
@@ -114,7 +123,18 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
           };
         }
         return {
-          content: [{ type: "text" as const, text: view.text }],
+          content: [
+            {
+              type: "text" as const,
+              text:
+                params.root === undefined
+                  ? appendSection(
+                      view.text,
+                      formatDormantSection(rt.core.manager.listDormant(), params.status ?? "all"),
+                    )
+                  : view.text,
+            },
+          ],
           details: { agents: view.entries },
         };
       },

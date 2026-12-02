@@ -144,6 +144,7 @@ export interface AgentRecord {
   worktreeRepo?: string;
   revivals?: number;
   stoppedByUser?: boolean;
+  stoppedEpoch?: number;
   spawnPrompt?: string;
   runOptions?: JournalRunOptions;
   spawnCwd?: string;
@@ -262,7 +263,7 @@ export interface ScheduleStoreData {
 
 export interface StopWorkflowPort {
   runningFor(rootSessionId: string): string[];
-  cancel(workflowId: string): boolean;
+  cancel(workflowId: string, stoppedEpoch?: number): boolean;
 }
 
 export interface UserStopResult {

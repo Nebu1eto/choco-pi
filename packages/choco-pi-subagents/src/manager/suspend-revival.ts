@@ -264,8 +264,8 @@ export async function prepareRevival(
     reason,
     journal: true,
   });
-  if (snapshot.options.workflowId !== undefined || snapshot.options.sideConversation === true) {
-    return permanent("Workflow steps and /btw answers are not revivable.");
+  if (snapshot.options.sideConversation === true) {
+    return permanent("/btw answers are not revivable.");
   }
   let type: SubagentType = snapshot.type;
   if (context.resolveType !== undefined) {
@@ -420,6 +420,8 @@ export function revivalSpawnOptions(
       saved.invocation === undefined ? undefined : { ...saved.invocation, runInBackground: true },
     depth: snapshot.depth,
     parentAgentId: snapshot.parentAgentId,
+    workflowId: saved.workflowId,
+    workflowStepId: saved.workflowStepId,
     rootSessionId: mgr.journalSink?.rootSessionId,
     resumeSessionFile: prepared.claim?.file,
     adoptWorktree: prepared.adopt,
@@ -578,6 +580,7 @@ export async function reviveFromJournal(
   mgr: ManagerState,
   snapshots: Iterable<RevivalSnapshot>,
   context: RevivalContext,
+  options?: { stoppedEpoch?: number },
 ): Promise<RevivalReport[]> {
   const reports: RevivalReport[] = [];
   const report = (
@@ -619,9 +622,19 @@ export async function reviveFromJournal(
   }
   const dormant: JournalAgentSnapshot[] = [];
   const candidates: Candidate[] = [];
+  const resumedFromStop = new Set<string>();
   for (const input of inputs) {
     const snapshot = input.agent;
     if (mgr.agents.has(snapshot.id) || mgr.revivalReservations.has(snapshot.id)) continue;
+    if (
+      options?.stoppedEpoch !== undefined &&
+      snapshot.stoppedEpoch === options.stoppedEpoch &&
+      isResumableAfterStop(snapshot)
+    ) {
+      resumedFromStop.add(snapshot.id);
+      candidates.push({ snapshot, mode: "revive", clean: true, revivals: 0 });
+      continue;
+    }
     const disposition = startupDisposition(input);
     if (disposition.kind === "dormant") {
       dormant.push(snapshot);
@@ -738,6 +751,7 @@ export async function reviveFromJournal(
                 steers: item.steers,
                 children,
                 interruptedReplyRequestId: snapshot.interruptedReplyRequestId,
+                cause: resumedFromStop.has(snapshot.id) ? "stop" : "restart",
               });
       try {
         startPreparedRevival(mgr, item, context, prompt);
@@ -759,11 +773,27 @@ export async function reviveFromJournal(
           item.claim === undefined
             ? "restarts from its original prompt"
             : `continues from its saved session${item.clean === false ? ` (unclean exit, revival ${item.revivals} of 2)` : ""}`;
-        report("revived", snapshot, `Revived: ${how}.`);
+        report(
+          "revived",
+          snapshot,
+          resumedFromStop.has(snapshot.id) ? `Resumed after /stop: ${how}.` : `Revived: ${how}.`,
+        );
       }
     }
     return reports;
   } finally {
     for (const candidate of candidates) mgr.revivalReservations.delete(candidate.snapshot.id);
   }
+}
+
+const RESUMABLE_AFTER_STOP: ReadonlySet<JournalAgentSnapshot["status"]> = new Set([
+  "stopped",
+  "interrupted",
+  "running",
+  "queued",
+  "waiting_for_reset",
+]);
+
+export function isResumableAfterStop(snapshot: JournalAgentSnapshot): boolean {
+  return RESUMABLE_AFTER_STOP.has(snapshot.status) && snapshot.options.sideConversation !== true;
 }

@@ -22,6 +22,7 @@ import { installPreferenceState, installLoadedSettings } from "./extension/setti
 import { installBackgroundResume } from "./extension/background-resume.ts";
 import { installAgentTools } from "./extension/agent-tool.ts";
 import { installWorkflowTools } from "./extension/workflow-tools.ts";
+import { installWorkflowResume } from "./extension/workflow-resume.ts";
 import { installAgentControlTools } from "./extension/agent-control-tools.ts";
 import { installAgentsMenu } from "./extension/agents-menu.ts";
 import { installSettingsMenu } from "./extension/settings-menu.ts";
@@ -68,6 +69,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     widgetMode: "background",
     fleetViewEnabled: true,
     unsubscribeRevoke: undefined,
+    unsubscribeResume: undefined,
     agentMentionMode: "model",
     defaultJoinMode: "smart",
     schedulingEnabled: true,
@@ -126,6 +128,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     get workflowRuntime() {
       return workflowRuntime;
     },
+    get workflowTools() {
+      return workflowTools;
+    },
+    get workflowResume() {
+      return workflowResume;
+    },
     get stopControl() {
       return stopControl;
     },
@@ -176,7 +184,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   const agentTool = installAgentTools(pi, rt);
 
-  installWorkflowTools(pi, rt);
+  const workflowTools = installWorkflowTools(pi, rt);
+
+  const workflowResume = installWorkflowResume(pi, rt);
 
   installAgentControlTools(pi, rt);
 

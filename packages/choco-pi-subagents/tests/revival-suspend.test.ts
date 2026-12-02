@@ -158,10 +158,9 @@ test("records outside the journal keep today's abort semantics", async (t) => {
   const session = await env.childSession();
   const { manager, runs, completions } = managed(t);
   const entries = journal(manager, env.owner);
-  const step = manager.spawn(env.pi, env.context(), "implementer", "step", {
+  const step = manager.spawn(env.pi, env.context(), "implementer", "btw", {
     ...background,
-    workflowId: "wf",
-    workflowStepId: "s1",
+    sideConversation: true,
   });
   await flush();
   const pending = manager.suspendAll();
@@ -173,6 +172,31 @@ test("records outside the journal keep today's abort semantics", async (t) => {
   await flush();
   assert.deepEqual(entriesOf(entries, step), []);
   assert.deepEqual(completions, ["stopped"]);
+});
+
+test("suspend journals a running workflow step as interrupted with its workflow identity", async (t) => {
+  const env = await setup(t);
+  const session = await env.childSession();
+  const { manager, runs, completions } = managed(t);
+  const entries = journal(manager, env.owner);
+  const step = manager.spawn(env.pi, env.context(), "implementer", "step", {
+    ...background,
+    workflowId: "wf",
+    workflowStepId: "s1",
+  });
+  await flush();
+  const pending = manager.suspendAll();
+  runs[0].resolve({ responseText: "", session, aborted: true, steered: false });
+  const summary = await pending;
+  await flush();
+  assert.deepEqual(summary.suspended, [step]);
+  const last = entriesOf(entries, step).at(-1);
+  assert.equal(last?.suspended, true);
+  assert.equal(last?.agent.status, "interrupted");
+  assert.equal(last?.agent.options.workflowId, "wf");
+  assert.equal(last?.agent.options.workflowStepId, "s1");
+  assert.equal(last?.agent.stoppedByUser, undefined);
+  assert.deepEqual(completions, [], "a suspended step publishes no stop");
 });
 
 test("suspend of a parked record journals waiting_for_reset with its steers", async (t) => {

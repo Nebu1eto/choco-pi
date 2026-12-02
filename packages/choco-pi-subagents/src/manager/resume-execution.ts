@@ -164,6 +164,7 @@ export async function resume(
 
   const runGeneration = beginResultGeneration(record);
   record.stoppedByUser = undefined;
+  record.stoppedEpoch = undefined;
   transition(mgr, record, "running");
   record.startedAt = Date.now();
   record.completedAt = undefined;

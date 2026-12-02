@@ -38,7 +38,7 @@ export default function stopControl(pi: ExtensionAPI): void {
     handler: async (args, ctx) => controller.stop(args, commandIo(ctx)),
   });
   pi.registerCommand("resume-work", {
-    description: "Reopen work admission after /stop (stopped work stays stopped)",
+    description: "Reopen work after /stop and resume the agents and workflows it stopped",
     handler: async (_args, ctx) => controller.resume(commandIo(ctx)),
   });
 }

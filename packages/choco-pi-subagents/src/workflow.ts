@@ -99,7 +99,8 @@ export type WorkflowStatus =
   | "completed"
   | "completed_with_errors"
   | "error"
-  | "cancelled";
+  | "cancelled"
+  | "interrupted";
 
 export type WorkflowStepResult = {
   id: string;
@@ -145,6 +146,29 @@ export type WorkflowStepRunner = {
     prompt: string,
     context: WorkflowRunnerContext,
   ): Promise<WorkflowRunnerResult>;
+  adopt?(
+    step: WorkflowStepDefinition,
+    agentId: string,
+    prompt: string,
+    context: WorkflowRunnerContext,
+  ): Promise<WorkflowRunnerResult>;
+};
+
+export type WorkflowEvent =
+  | { kind: "start"; workflowId: string; startedAt: number; definition: WorkflowDefinition }
+  | { kind: "definition"; workflowId: string; definition: WorkflowDefinition; sealed: boolean }
+  | { kind: "step"; workflowId: string; step: WorkflowStepResult }
+  | { kind: "cancel"; workflowId: string }
+  | { kind: "settle"; workflowId: string; result: WorkflowResult };
+
+export type WorkflowEventSink = (event: WorkflowEvent) => void;
+
+export type WorkflowRestore = {
+  workflowId: string;
+  startedAt: number;
+  sealed: boolean;
+  steps: readonly WorkflowStepResult[];
+  adopt: ReadonlySet<string>;
 };
 
 function unavailableProvider(error: string | undefined): string | undefined {
@@ -308,6 +332,12 @@ function terminal(status: WorkflowStepStatus): boolean {
   return status !== "pending" && status !== "running";
 }
 
+export function keepsOnRestore(status: WorkflowStepStatus): boolean {
+  return status === "completed" || status === "error" || status === "skipped";
+}
+
+const MAX_ARCHIVED_WORKFLOWS = 200;
+
 class WorkflowController {
   readonly id: string;
   readonly completion: Promise<WorkflowResult>;
@@ -328,30 +358,94 @@ class WorkflowController {
   private cancelled = false;
   private failFastError: string | undefined;
   private status: WorkflowStatus = "running";
-  private readonly startedAt = Date.now();
+  private readonly startedAt: number;
   private completedAt: number | undefined;
+  private suspended = false;
+  private readonly onEvent?: WorkflowEventSink;
+  private readonly adoptOnStart = new Set<string>();
 
   constructor(
     definition: WorkflowDefinition,
     runner: WorkflowStepRunner,
     maxConcurrent: number,
     onComplete?: (result: WorkflowResult) => void,
+    onEvent?: WorkflowEventSink,
+    restore?: WorkflowRestore,
   ) {
-    this.id = randomUUID().slice(0, 17);
+    this.id = restore?.workflowId ?? randomUUID().slice(0, 17);
+    this.startedAt = restore?.startedAt ?? Date.now();
     this.definition = definition;
     this.runner = runner;
     this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
     this.onComplete = onComplete;
-    this.sealed = definition.dynamic !== true;
-    for (const step of definition.steps)
-      this.states.set(step.id, { id: step.id, status: "pending" });
+    this.onEvent = onEvent;
+    this.sealed = restore?.sealed ?? definition.dynamic !== true;
+    const saved = new Map((restore?.steps ?? []).map((step) => [step.id, step]));
+    for (const step of definition.steps) {
+      const prior = saved.get(step.id);
+      if (prior !== undefined && keepsOnRestore(prior.status)) {
+        this.states.set(step.id, { ...prior });
+      } else if (prior?.agentId !== undefined && restore?.adopt.has(step.id) === true) {
+        this.states.set(step.id, { id: step.id, status: "pending", agentId: prior.agentId });
+        this.adoptOnStart.add(step.id);
+      } else {
+        this.states.set(step.id, { id: step.id, status: "pending" });
+      }
+    }
+    if (restore !== undefined) {
+      const hardError = definition.steps.find(
+        (step) => this.states.get(step.id)?.status === "error" && step.continue_on_error !== true,
+      );
+      if (hardError !== undefined) {
+        this.failFastError = `Step "${hardError.id}" failed: ${this.states.get(hardError.id)?.error ?? "unknown error"}`;
+        for (const step of definition.steps) {
+          const state = this.states.get(step.id)!;
+          if (state.status !== "pending" || this.adoptOnStart.has(step.id)) continue;
+          state.status = "skipped";
+          state.error = this.failFastError;
+          state.completedAt = Date.now();
+          this.emitStep(state);
+        }
+      }
+    } else {
+      this.emit({
+        kind: "start",
+        workflowId: this.id,
+        startedAt: this.startedAt,
+        definition: this.definition,
+      });
+    }
     this.completion = new Promise((resolve) => {
       this.resolveCompletion = resolve;
     });
   }
 
   start(): void {
-    queueMicrotask(() => this.pump());
+    queueMicrotask(() => {
+      if (this.suspended) return;
+      for (const step of this.definition.steps) {
+        if (!this.adoptOnStart.has(step.id)) continue;
+        this.adoptOnStart.delete(step.id);
+        this.launch(step, this.states.get(step.id)?.agentId);
+      }
+      this.pump();
+    });
+  }
+
+  suspend(): void {
+    if (this.settled) return;
+    this.suspended = true;
+  }
+
+  private emit(event: WorkflowEvent): void {
+    if (this.suspended || this.onEvent === undefined) return;
+    try {
+      this.onEvent(event);
+    } catch {}
+  }
+
+  private emitStep(state: WorkflowStepResult): void {
+    this.emit({ kind: "step", workflowId: this.id, step: { ...state } });
   }
 
   snapshot(): WorkflowResult {
@@ -378,12 +472,16 @@ class WorkflowController {
     return this.completedAt !== undefined && this.completedAt < cutoff;
   }
 
+  isSettled(): boolean {
+    return this.settled || this.suspended;
+  }
+
   shouldNotifySteps(): boolean {
     return this.definition.dynamic === true && !this.sealed && !this.cancelled && !this.settled;
   }
 
   updateSteps(steps: WorkflowStepDefinition[], resolveType: WorkflowTypeResolver): WorkflowResult {
-    if (this.settled || this.cancelled || this.failFastError)
+    if (this.settled || this.cancelled || this.failFastError || this.suspended)
       throw new Error(`Workflow "${this.id}" is already terminal.`);
     if (steps.length === 0) throw new Error("workflow_update requires at least one step.");
 
@@ -411,27 +509,41 @@ class WorkflowController {
     for (const step of validated.steps) {
       if (!this.states.has(step.id)) this.states.set(step.id, { id: step.id, status: "pending" });
     }
+    this.emit({
+      kind: "definition",
+      workflowId: this.id,
+      definition: this.definition,
+      sealed: this.sealed,
+    });
     this.status = "running";
     this.pump();
     return this.snapshot();
   }
 
   finish(): WorkflowResult {
-    if (this.settled) return this.snapshot();
+    if (this.settled || this.suspended) return this.snapshot();
     this.sealed = true;
+    this.emit({
+      kind: "definition",
+      workflowId: this.id,
+      definition: this.definition,
+      sealed: true,
+    });
     this.pump();
     return this.snapshot();
   }
 
   cancel(): WorkflowResult {
-    if (this.settled) return this.snapshot();
+    if (this.settled || this.suspended) return this.snapshot();
     this.cancelled = true;
     this.status = "cancelled";
+    this.emit({ kind: "cancel", workflowId: this.id });
     for (const state of this.states.values()) {
       if (state.status === "pending") {
         state.status = "cancelled";
         state.error = "Workflow cancelled before this step started.";
         state.completedAt = Date.now();
+        this.emitStep(state);
       }
     }
     for (const controller of this.stepControllers.values()) controller.abort();
@@ -440,6 +552,7 @@ class WorkflowController {
   }
 
   private pump(): void {
+    if (this.suspended) return;
     if (this.settled || this.cancelled || this.failFastError) {
       if (this.runningCount === 0 && !this.settled)
         this.settle(this.cancelled ? "cancelled" : "error");
@@ -502,12 +615,13 @@ class WorkflowController {
       });
   }
 
-  private launch(step: WorkflowStepDefinition): void {
+  private launch(step: WorkflowStepDefinition, adoptAgentId?: string): void {
     const state = this.states.get(step.id)!;
     state.status = "running";
     state.startedAt = Date.now();
     this.runningCount++;
     this.status = "running";
+    this.emitStep(state);
 
     const controller = new AbortController();
     this.stepControllers.set(step.id, controller);
@@ -521,6 +635,15 @@ class WorkflowController {
           }, step.timeout_ms);
     const outputs = new Map<string, Pick<WorkflowStepResult, "output">>();
     for (const [id, result] of this.states) outputs.set(id, result);
+
+    const context: WorkflowRunnerContext = {
+      workflowId: this.id,
+      signal: controller.signal,
+      onAgentStarted: (agentId) => {
+        state.agentId = agentId;
+        this.emitStep(state);
+      },
+    };
 
     let prompt: string;
     try {
@@ -538,27 +661,23 @@ class WorkflowController {
       return;
     }
 
-    void this.runner
-      .run(step, prompt, {
-        workflowId: this.id,
-        signal: controller.signal,
-        onAgentStarted: (agentId) => {
-          state.agentId = agentId;
-        },
-      })
-      .then(
-        (result) => this.finishStep(step, result, timedOut, timer),
-        (error) =>
-          this.finishStep(
-            step,
-            {
-              status: controller.signal.aborted ? "cancelled" : "error",
-              error: error instanceof Error ? error.message : String(error),
-            },
-            timedOut,
-            timer,
-          ),
-      );
+    const run =
+      adoptAgentId !== undefined && this.runner.adopt !== undefined
+        ? this.runner.adopt(step, adoptAgentId, prompt, context)
+        : this.runner.run(step, prompt, context);
+    void run.then(
+      (result) => this.finishStep(step, result, timedOut, timer),
+      (error) =>
+        this.finishStep(
+          step,
+          {
+            status: controller.signal.aborted ? "cancelled" : "error",
+            error: error instanceof Error ? error.message : String(error),
+          },
+          timedOut,
+          timer,
+        ),
+    );
   }
 
   private finishStep(
@@ -568,6 +687,7 @@ class WorkflowController {
     timer: ReturnType<typeof setTimeout> | undefined,
   ): void {
     if (timer) clearTimeout(timer);
+    if (this.suspended) return;
     this.stepControllers.delete(step.id);
     const state = this.states.get(step.id)!;
     state.agentId ??= result.agentId;
@@ -584,6 +704,7 @@ class WorkflowController {
         : result.error;
     state.completedAt = Date.now();
     this.runningCount--;
+    this.emitStep(state);
 
     const providerAbortError = this.providerAborts.get(step.id);
     this.providerAborts.delete(step.id);
@@ -602,6 +723,7 @@ class WorkflowController {
         pending.status = "skipped";
         pending.error = this.failFastError;
         pending.completedAt = Date.now();
+        this.emitStep(pending);
       }
       for (const active of this.stepControllers.values()) active.abort();
     }
@@ -626,6 +748,7 @@ class WorkflowController {
       state.status = "skipped";
       state.error = error;
       state.completedAt = Date.now();
+      this.emitStep(state);
     }
     for (const [stepId, active] of this.stepControllers) {
       const step = this.definition.steps.find((candidate) => candidate.id === stepId);
@@ -667,11 +790,12 @@ class WorkflowController {
   }
 
   private settle(status: WorkflowStatus): void {
-    if (this.settled) return;
+    if (this.settled || this.suspended) return;
     this.settled = true;
     this.status = status;
     this.completedAt = Date.now();
     const result = this.snapshot();
+    this.emit({ kind: "settle", workflowId: this.id, result });
     this.resolveCompletion(result);
     for (const resolve of this.progressWaiters) resolve(result);
     this.progressWaiters.clear();
@@ -683,12 +807,15 @@ class WorkflowController {
 
 export class WorkflowManager {
   private readonly workflows = new Map<string, WorkflowController>();
+  private readonly archive = new Map<string, WorkflowResult>();
   private readonly consumed = new Set<string>();
   private readonly cleanupInterval: ReturnType<typeof setInterval>;
   private readonly onComplete?: (result: WorkflowResult) => void;
+  private readonly onEvent?: WorkflowEventSink;
 
-  constructor(onComplete?: (result: WorkflowResult) => void) {
+  constructor(onComplete?: (result: WorkflowResult) => void, onEvent?: WorkflowEventSink) {
     this.onComplete = onComplete;
+    this.onEvent = onEvent;
     this.cleanupInterval = setInterval(() => this.cleanup(), 60_000);
     this.cleanupInterval.unref();
   }
@@ -700,14 +827,67 @@ export class WorkflowManager {
     maxConcurrent: number,
   ): WorkflowResult {
     const definition = validateWorkflowDefinition(input, resolveType);
-    const controller = new WorkflowController(definition, runner, maxConcurrent, this.onComplete);
+    const controller = new WorkflowController(
+      definition,
+      runner,
+      maxConcurrent,
+      this.onComplete,
+      this.onEvent,
+    );
     this.workflows.set(controller.id, controller);
     controller.start();
     return controller.snapshot();
   }
 
+  restore(
+    input: WorkflowBoundaryValue,
+    restore: WorkflowRestore,
+    resolveType: WorkflowTypeResolver,
+    runner: WorkflowStepRunner,
+    maxConcurrent: number,
+  ): WorkflowResult {
+    const live = this.workflows.get(restore.workflowId);
+    if (live !== undefined && !live.isSettled()) {
+      throw new Error(`Workflow "${restore.workflowId}" is still running.`);
+    }
+    const definition = validateWorkflowDefinition(input, resolveType);
+    const controller = new WorkflowController(
+      definition,
+      runner,
+      maxConcurrent,
+      this.onComplete,
+      this.onEvent,
+      restore,
+    );
+    this.workflows.set(controller.id, controller);
+    this.archive.delete(controller.id);
+    this.consumed.delete(controller.id);
+    controller.start();
+    return controller.snapshot();
+  }
+
+  remember(result: WorkflowResult): void {
+    if (this.workflows.has(result.workflowId)) return;
+    this.archive.delete(result.workflowId);
+    this.archive.set(result.workflowId, result);
+    while (this.archive.size > MAX_ARCHIVED_WORKFLOWS) {
+      const oldest = this.archive.keys().next();
+      if (oldest.done === true) break;
+      this.archive.delete(oldest.value);
+    }
+  }
+
+  isLive(id: string): boolean {
+    const workflow = this.workflows.get(id);
+    return workflow !== undefined && !workflow.isSettled();
+  }
+
+  suspendAll(): void {
+    for (const workflow of this.workflows.values()) workflow.suspend();
+  }
+
   get(id: string): WorkflowResult | undefined {
-    return this.workflows.get(id)?.snapshot();
+    return this.workflows.get(id)?.snapshot() ?? this.archive.get(id);
   }
 
   wait(id: string): Promise<WorkflowResult> | undefined {
@@ -720,20 +900,27 @@ export class WorkflowManager {
     resolveType: WorkflowTypeResolver,
   ): WorkflowResult {
     const workflow = this.workflows.get(id);
-    if (!workflow) throw new Error(`Workflow not found: "${id}".`);
+    if (!workflow) throw this.missing(id);
     return workflow.updateSteps(steps, resolveType);
   }
 
   finish(id: string): WorkflowResult {
     const workflow = this.workflows.get(id);
-    if (!workflow) throw new Error(`Workflow not found: "${id}".`);
+    if (!workflow) throw this.missing(id);
     return workflow.finish();
   }
 
   cancel(id: string): WorkflowResult {
     const workflow = this.workflows.get(id);
-    if (!workflow) throw new Error(`Workflow not found: "${id}".`);
+    if (!workflow) throw this.missing(id);
     return workflow.cancel();
+  }
+
+  private missing(id: string): Error {
+    const archived = this.archive.get(id);
+    return archived === undefined
+      ? new Error(`Workflow not found: "${id}".`)
+      : new Error(`Workflow "${id}" is ${archived.status} and no longer running in this session.`);
   }
 
   shouldNotifySteps(id: string): boolean {
@@ -754,6 +941,7 @@ export class WorkflowManager {
       if (!workflow.isSettledBefore(cutoff)) continue;
       this.workflows.delete(id);
       this.consumed.delete(id);
+      this.remember(workflow.snapshot());
     }
   }
 
@@ -761,6 +949,7 @@ export class WorkflowManager {
     clearInterval(this.cleanupInterval);
     for (const workflow of this.workflows.values()) workflow.cancel();
     this.workflows.clear();
+    this.archive.clear();
     this.consumed.clear();
   }
 }

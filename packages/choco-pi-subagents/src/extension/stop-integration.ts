@@ -3,6 +3,8 @@ import {
   type StopReport,
   STOP_CONTROL_REPORT_CHANNEL,
   STOP_CONTROL_REVOKE_CHANNEL,
+  STOP_CONTROL_RESUME_CHANNEL,
+  isResumeRequest,
   isRevokeRequest,
 } from "@choco-pi/shared/stop-control";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -17,9 +19,12 @@ export function installStopIntegration(pi: ExtensionAPI, rt: SubagentsRuntime) {
           return admission.root === rootSessionId && (status === "running" || status === "waiting");
         })
         .map(([id]) => id),
-    cancel: (workflowId) => {
+    cancel: (workflowId, stoppedEpoch) => {
       const status = rt.workflowRuntime.workflowManager.get(workflowId)?.status;
       if (status !== "running" && status !== "waiting") return false;
+      if (stoppedEpoch !== undefined) {
+        rt.workflowRuntime.writeWorkflowJournal(workflowId, { kind: "stop", epoch: stoppedEpoch });
+      }
       rt.workflowRuntime.workflowManager.cancel(workflowId);
       return true;
     },
@@ -73,7 +78,7 @@ export function installStopIntegration(pi: ExtensionAPI, rt: SubagentsRuntime) {
         applyStop(
           payload.requestId,
           rootSessionId,
-          rt.core.manager.stopAllForRoot(rootSessionId, stopWorkflowPort),
+          rt.core.manager.stopAllForRoot(rootSessionId, stopWorkflowPort, payload.epoch),
         );
         return;
       }
@@ -111,11 +116,41 @@ export function installStopIntegration(pi: ExtensionAPI, rt: SubagentsRuntime) {
         detail: `No agent matches "${ref}" in this session; nothing was stopped.`,
       });
     });
+    rt.state.unsubscribeResume = pi.events.on(STOP_CONTROL_RESUME_CHANNEL, (payload) => {
+      if (!isResumeRequest(payload)) return;
+      const rootSessionId = rt.state.activeRootSessionId;
+      const ctx = rt.state.currentCtx;
+      if (rootSessionId === undefined || payload.rootSessionId !== rootSessionId || !ctx) return;
+      const stoppedEpoch = payload.stoppedEpoch;
+      const workflows = rt.state.journalActive
+        ? rt.workflowResume.resumeTargets(ctx, rootSessionId, stoppedEpoch)
+        : [];
+      const agents = rt.revival.resumeTargets(ctx, rootSessionId, stoppedEpoch);
+      emitStopReport({
+        requestId: payload.requestId,
+        participant: "subagents",
+        phase: "acknowledged",
+        counts: { agents: agents.live.length + agents.saved.length, workflows: workflows.length },
+      });
+      if (workflows.length === 0 && agents.live.length === 0 && agents.saved.length === 0) return;
+      const generation = rt.state.revivalGeneration;
+      void (async () => {
+        if (!(await rt.revival.refreshAgentsForSession())) return;
+        if (generation !== rt.state.revivalGeneration) return;
+        rt.workflowResume.resumeAfterReopen(ctx, workflows, stoppedEpoch);
+        await rt.revival.resumeAfterReopen(ctx, agents, stoppedEpoch);
+      })().catch((error) => {
+        if (generation !== rt.state.revivalGeneration) return;
+        console.error("[choco-pi-subagents] Resuming stopped work failed", error);
+      });
+    });
   }
 
   function unsubscribeStopControl(): void {
     rt.state.unsubscribeRevoke?.();
     rt.state.unsubscribeRevoke = undefined;
+    rt.state.unsubscribeResume?.();
+    rt.state.unsubscribeResume = undefined;
   }
 
   return { subscribeStopControl, unsubscribeStopControl };

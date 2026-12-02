@@ -325,6 +325,7 @@ export function journalSnapshot(
     revivals: record.revivals ?? 0,
     resultConsumed: record.resultConsumed === true,
     stoppedByUser: record.stoppedByUser,
+    stoppedEpoch: record.stoppedEpoch,
     result: terminal ? record.result : undefined,
     error: terminal ? record.error : undefined,
     steers: override?.steers,

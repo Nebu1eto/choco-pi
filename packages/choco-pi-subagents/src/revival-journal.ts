@@ -154,6 +154,7 @@ export const JournalAgentSnapshotSchema = obj(
     revivals: int({ minimum: 0, maximum: Number.MAX_VALUE }),
     resultConsumed: bool(),
     stoppedByUser: opt(bool()),
+    stoppedEpoch: opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
     result: opt(str()),
     error: opt(str()),
     steers: opt(arr(str())),
@@ -275,6 +276,7 @@ const JOURNAL_DATA_FIELDS: JournalWhitelist = {
     revivals: null,
     resultConsumed: null,
     stoppedByUser: null,
+    stoppedEpoch: null,
     result: null,
     error: null,
     steers: null,
@@ -456,6 +458,7 @@ export function buildJournalData(input: JournalDataInput): SubagentJournalData {
       revivals: agent.revivals,
       resultConsumed: agent.resultConsumed,
       stoppedByUser: agent.stoppedByUser,
+      stoppedEpoch: agent.stoppedEpoch,
       result:
         agent.result === undefined ? undefined : capJournalText(agent.result, agent.sessionFile),
       error: agent.error === undefined ? undefined : capJournalText(agent.error, agent.sessionFile),
@@ -551,13 +554,16 @@ export function buildInterruptionPrompt(input: {
   steers: readonly string[];
   children?: readonly InterruptedChildRun[];
   interruptedReplyRequestId?: string;
+  cause?: "restart" | "stop";
 }): string {
   const cause =
-    input.unclean === undefined
-      ? "Your previous run was interrupted before it finished."
-      : input.unclean
-        ? "Your previous run ended unexpectedly (the host process exited or crashed)."
-        : "Your previous run was interrupted when the host process restarted, reloaded, or switched sessions.";
+    input.cause === "stop"
+      ? "The user stopped your previous run with /stop and has now resumed the work with /resume-work."
+      : input.unclean === undefined
+        ? "Your previous run was interrupted before it finished."
+        : input.unclean
+          ? "Your previous run ended unexpectedly (the host process exited or crashed)."
+          : "Your previous run was interrupted when the host process restarted, reloaded, or switched sessions.";
   const lines = [
     cause,
     "Your last tool call may have run partly or fully. Before repeating any action with side effects, check the current state of the files or system it touched.",

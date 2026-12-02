@@ -287,6 +287,70 @@ test("validation failures become journaled errors and are reported", async (t) =
   assert.equal(sessionFileOwner(file), undefined);
 });
 
+test("/resume-work revives only the agents its own /stop epoch stopped, with the stop prompt", async (t) => {
+  const s = await setup(t);
+  const ours = await sessionFile(s.dir, "stop-ours.jsonl");
+  const older = await sessionFile(s.dir, "stop-older.jsonl");
+  const stopped = snap("rev-epoch", {
+    status: "stopped",
+    stoppedByUser: true,
+    stoppedEpoch: 3,
+    sessionFile: ours,
+  });
+  const earlier = snap("rev-epoch-old", {
+    status: "stopped",
+    stoppedByUser: true,
+    stoppedEpoch: 1,
+    sessionFile: older,
+  });
+
+  const plain = await s.manager.reviveFromJournal(
+    [input(stopped, false), input(earlier, false)],
+    s.context,
+  );
+  assert.deepEqual(plain, [], "a restart never revives work the user stopped");
+  assert.equal(s.h.runs.length, 0);
+
+  const reports = await s.manager.reviveFromJournal(
+    [input(stopped, false), input(earlier, false)],
+    s.context,
+    { stoppedEpoch: 3 },
+  );
+  assert.deepEqual(
+    reports.map((report) => [report.kind, report.agentId]),
+    [["revived", "rev-epoch"]],
+  );
+  assert.match(reports[0]?.message ?? "", /^Resumed after \/stop/);
+  assert.equal(s.h.runs.length, 1);
+  assert.equal(s.h.runOptions[0]?.resumeSessionFile, ours);
+  assert.match(
+    s.h.runPrompts[0] ?? "",
+    /stopped your previous run with \/stop and has now resumed/,
+  );
+  assert.equal(s.manager.getRecord("rev-epoch-old"), undefined);
+  await flush();
+  const entry = lastOf(s.entries, "rev-epoch")?.agent;
+  assert.equal(entry?.status, "running");
+  assert.equal(entry?.stoppedEpoch, undefined, "a resumed run is no longer stopped");
+});
+
+test("a revived workflow step keeps its workflow identity", async (t) => {
+  const s = await setup(t);
+  const file = await sessionFile(s.dir, "step.jsonl");
+  const step = snap("rev-step", {
+    sessionFile: file,
+    options: { isBackground: true, isolated: true, workflowId: "wf-9", workflowStepId: "plan" },
+  });
+  const reports = await s.manager.reviveFromJournal([input(step)], s.context);
+  assert.deepEqual(
+    reports.map((report) => report.kind),
+    ["revived"],
+  );
+  const record = s.manager.getRecord("rev-step");
+  assert.equal(record?.workflowId, "wf-9");
+  assert.equal(record?.workflowStepId, "plan");
+});
+
 test("a revival waits for the previous owner to release the session file", async (t) => {
   const s = await setup(t);
   const file = await sessionFile(s.dir, "w.jsonl");

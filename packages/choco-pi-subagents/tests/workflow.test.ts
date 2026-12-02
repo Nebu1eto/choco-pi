@@ -929,7 +929,7 @@ test("waiting on an idle unsealed dynamic workflow returns promptly", async () =
   }
 });
 
-test("workflow retention evicts only settled records older than ten minutes", async (t) => {
+test("workflow retention archives settled records older than ten minutes as read-only", async (t) => {
   let now = 1_000;
   t.mock.method(Date, "now", () => now);
   t.mock.timers.enable({ apis: ["setInterval"] });
@@ -961,7 +961,12 @@ test("workflow retention evicts only settled records older than ten minutes", as
 
     t.mock.timers.tick(60_000);
 
-    assert.equal(manager.get(old.workflowId), undefined);
+    assert.equal(manager.get(old.workflowId)?.status, "completed");
+    assert.equal(manager.isLive(old.workflowId), false);
+    assert.throws(
+      () => manager.cancel(old.workflowId),
+      /is completed and no longer running in this session/,
+    );
     assert.equal(manager.isConsumed(old.workflowId), false);
     assert.equal(manager.get(fresh.workflowId)?.status, "completed");
     assert.equal(manager.isConsumed(fresh.workflowId), true);

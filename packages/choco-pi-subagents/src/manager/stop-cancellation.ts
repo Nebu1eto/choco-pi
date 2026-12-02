@@ -37,14 +37,29 @@ export function stopAllForRoot(
   mgr: ManagerState,
   rootSessionId: string,
   workflows?: StopWorkflowPort,
+  stoppedEpoch?: number,
 ): UserStopResult {
   const owned = [...mgr.agents.values()].filter(
     (record) => recordRoot(mgr, record) === rootSessionId,
   );
+  if (stoppedEpoch !== undefined) {
+    for (const record of owned) {
+      if (isStoppable(record)) record.stoppedEpoch = stoppedEpoch;
+    }
+  }
   const workflowIds = new Set(workflows?.runningFor(rootSessionId) ?? []);
   for (const record of owned)
     if (record.workflowId !== undefined) workflowIds.add(record.workflowId);
-  return stopTargets(mgr, owned, workflowIds, workflows);
+  return stopTargets(mgr, owned, workflowIds, workflows, stoppedEpoch);
+}
+
+function isStoppable(record: AgentRecord): boolean {
+  return (
+    record.status === "waiting_for_reset" ||
+    record.status === "queued" ||
+    record.status === "running" ||
+    record.status === "waiting_for_reply"
+  );
 }
 
 export function stopTreeForUser(
@@ -91,6 +106,7 @@ export function stopTargets(
   targets: AgentRecord[],
   workflowIds: ReadonlySet<string>,
   workflows: StopWorkflowPort | undefined,
+  stoppedEpoch?: number,
 ): UserStopResult {
   const ownerSessionIds = new Set<string>();
   for (const record of targets) {
@@ -104,7 +120,9 @@ export function stopTargets(
   }
   let cancelledWorkflows = 0;
   if (workflows !== undefined) {
-    for (const workflowId of workflowIds) if (workflows.cancel(workflowId)) cancelledWorkflows++;
+    for (const workflowId of workflowIds) {
+      if (workflows.cancel(workflowId, stoppedEpoch)) cancelledWorkflows++;
+    }
   }
   const ordered = [...targets].sort((a, b) => (b.depth ?? 1) - (a.depth ?? 1));
   const settling: AgentRecord[] = [];

@@ -159,7 +159,7 @@ test("without a sink nothing is journaled and nothing goes dormant", async (t) =
   assert.equal(manager.getJournalHealth().failures, 0);
 });
 
-test("workflow steps and their children are never journaled", async (t) => {
+test("workflow steps and their children are journaled with their workflow identity; /btw answers are not", async (t) => {
   const { env, session } = await setup(t);
   const { manager, runs } = managed(t);
   const { entries } = journal(manager, env.owner);
@@ -180,11 +180,16 @@ test("workflow steps and their children are never journaled", async (t) => {
   for (const run of runs) run.resolve(done(session));
   await flush();
   manager.clearCompleted();
+  const stepEntry = lastOf(entries, step)?.agent;
+  assert.equal(stepEntry?.status, "completed");
+  assert.equal(stepEntry?.options.workflowId, "wf-1");
+  assert.equal(stepEntry?.options.workflowStepId, "s-1");
+  assert.equal(lastOf(entries, child)?.agent.parentAgentId, step);
   assert.deepEqual(
-    entries.filter((entry) => [step, child, side].includes(entry.agent.id)),
+    entries.filter((entry) => entry.agent.id === side),
     [],
   );
-  assert.equal(manager.getDormant(step), undefined);
+  assert.equal(manager.getDormant(step)?.options.workflowStepId, "s-1");
 });
 
 test("an explicit stop journals stopped with stoppedByUser; shutdown stops are not journaled", async (t) => {

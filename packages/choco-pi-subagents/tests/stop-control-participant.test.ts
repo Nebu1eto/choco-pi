@@ -145,6 +145,47 @@ test("root stop cancels workflows before stopping their agents and ignores other
   assert.equal(s.manager.getRecord(otherId)?.status, "running", "another root keeps running");
 });
 
+test("a session-wide stop records its epoch on every stopped record, workflow and journal entry", async (t) => {
+  const s = await setup(t, 1);
+  const entries: { id: string; status: string; stoppedEpoch?: number }[] = [];
+  s.manager.setJournalSink({
+    rootSessionId: s.root,
+    append: (data) =>
+      entries.push({
+        id: data.agent.id,
+        status: data.agent.status,
+        stoppedEpoch: data.agent.stoppedEpoch,
+      }),
+  });
+  const runningId = spawn(s, "running");
+  const queuedId = spawn(s, "queued");
+  const cancelled: [string, number | undefined][] = [];
+  const port: StopWorkflowPort = {
+    runningFor: () => ["wf-7"],
+    cancel: (id, epoch) => {
+      cancelled.push([id, epoch]);
+      return true;
+    },
+  };
+  s.manager.stopAllForRoot(s.root, port, 4);
+  assert.deepEqual(cancelled, [["wf-7", 4]]);
+  for (const id of [runningId, queuedId]) {
+    assert.equal(s.manager.getRecord(id)?.stoppedEpoch, 4);
+  }
+  await flush();
+  for (const id of [runningId, queuedId]) {
+    const last = entries.filter((entry) => entry.id === id).at(-1);
+    assert.equal(last?.status, "stopped");
+    assert.equal(last?.stoppedEpoch, 4, `${id} is journaled with the stop epoch`);
+  }
+
+  const scoped = spawn(s, "single");
+  const record = s.manager.getRecord(scoped);
+  assert.ok(record);
+  s.manager.stopTreeForUser(record, noWorkflows);
+  assert.equal(record.stoppedEpoch, undefined, "a single-agent stop is not undone by /resume-work");
+});
+
 test("agent-scope stop targets the subtree only and allows nested refs", async (t) => {
   const s = await setup(t);
   const parentId = spawn(s, "parent");

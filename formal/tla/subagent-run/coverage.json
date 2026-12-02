@@ -123,7 +123,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/admission-queue.ts",
       "symbol": "queueBackgroundResume",
-      "hash": "sha256:f92b721d09390734a731111453623823b2a50eaef399d6139f903408bae5a532"
+      "hash": "sha256:8af3374058d113a81adc9336b3520bc3e02699031f33f40ef51108e89a79b4a0"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/state.ts",
@@ -148,7 +148,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
       "symbol": "spawnWith",
-      "hash": "sha256:bf534b004813f9816d4f87937103ac223bad420a9dbbbc3345b8b6c00b8c20ff"
+      "hash": "sha256:4c7d913621926fc4aaef3625d66eda17c95584836fdc7b41d2b6e4705fedb433"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
@@ -168,7 +168,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
       "symbol": "resume",
-      "hash": "sha256:cabc40225a1a628edb5e896cd7b3a360c7310b5184d9b718324a506bb3b181aa"
+      "hash": "sha256:6040c5101596a676903fc8d9a03829dcdd0f2922c7c9bb2903769d7d4c7276a6"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
@@ -297,6 +297,6 @@
     }
   ],
   "checkedAt": {
-    "commit": "a2758a40ed42af4516b626495f5be554584dcc41"
+    "commit": "e87e2d03b9e2ed1e5e23df8aa16f81685fa147a9"
   }
 }

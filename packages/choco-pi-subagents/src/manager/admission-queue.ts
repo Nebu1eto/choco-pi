@@ -252,6 +252,7 @@ export function queueBackgroundResume(
   record.isBackground = true;
   beginResultGeneration(record);
   record.stoppedByUser = undefined;
+  record.stoppedEpoch = undefined;
   record.result = undefined;
   record.error = undefined;
   record.cancellation = undefined;

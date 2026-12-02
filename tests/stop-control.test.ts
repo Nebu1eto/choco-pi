@@ -9,6 +9,7 @@ import {
   STOP_PROTOCOL,
   STOP_REGISTRY_KEY,
   STOP_REPORT_CHANNEL,
+  STOP_RESUME_CHANNEL,
   STOP_REVOKE_CHANNEL,
   STOP_SHELLS_CHANNEL,
   STOP_USAGE,
@@ -17,6 +18,7 @@ import {
   createStopController,
   fenceToolCall,
   isPreflightRequest,
+  isResumePayload,
   isRevokePayload,
   isStopShellsPayload,
   parseStopArguments,
@@ -587,7 +589,7 @@ test("bad arguments only produce the usage warning", () => {
   }
 });
 
-test("resume-work: nothing to resume while open, reopens with a fresh epoch and wakes holders", () => {
+test("resume-work: nothing to resume while open, reopens with a fresh epoch and asks participants to resume", () => {
   const h = harness(true);
   const id = nextSessionId();
   try {
@@ -596,16 +598,64 @@ test("resume-work: nothing to resume while open, reopens with a fresh epoch and 
     assert.deepEqual(h.notices, ["Work is not stopped; nothing to resume."]);
     h.controller.stop("", h.io);
     h.notices.length = 0;
+    h.messages.length = 0;
+    const listenersBefore = h.bus.listenerCount(STOP_REPORT_CHANNEL);
     h.controller.resume(h.io);
-    assert.deepEqual(h.notices, [
-      "Work admission reopened (epoch 2). Stopped agents, workflows, shells and the goal stay stopped; start or resume them explicitly.",
-    ]);
+    const reopened =
+      "Work admission reopened (epoch 2). Subagents are not loaded, so no stopped agents or workflows were resumed. Stopped shells do not restart, and a paused goal stays paused until /goal resume.";
+    assert.deepEqual(h.notices, [reopened]);
+    assert.deepEqual(
+      h.messages,
+      [reopened],
+      "the resume notice is persisted, not only a status line",
+    );
+    const request = h.bus.emitted.find((entry) => entry.channel === STOP_RESUME_CHANNEL)?.data;
+    assert.ok(isResumePayload(request));
+    assert.equal(request.rootSessionId, id);
+    assert.equal(request.epoch, 2);
+    assert.equal(request.stoppedEpoch, 1);
+    assert.equal(
+      h.bus.listenerCount(STOP_REPORT_CHANNEL),
+      listenersBefore,
+      "resume leaves no listener",
+    );
     assert.deepEqual(h.appended, [
       { epoch: 1, closed: true },
       { epoch: 2, closed: false },
     ]);
     assert.deepEqual(readStopState(id), { epoch: 2, closed: false });
     assert.equal(h.controller.fence("bash"), undefined);
+    h.notices.length = 0;
+    h.controller.resume(h.io);
+    assert.deepEqual(h.notices, [
+      "Work is not stopped (already reopened at epoch 2); nothing to resume.",
+    ]);
+  } finally {
+    h.controller.shutdown("quit");
+  }
+});
+
+test("resume-work reports what the subagents participant resumes", () => {
+  const h = harness((bus, channel, data) => {
+    if (channel === STOP_RESUME_CHANNEL && isResumePayload(data)) {
+      bus.emit(
+        STOP_REPORT_CHANNEL,
+        reportOf(
+          { participant: "subagents", phase: "acknowledged", counts: { agents: 2, workflows: 1 } },
+          data.requestId,
+        ),
+      );
+    }
+  });
+  const id = nextSessionId();
+  try {
+    h.controller.start(id, []);
+    h.controller.stop("", h.io);
+    h.notices.length = 0;
+    h.controller.resume(h.io);
+    assert.deepEqual(h.notices, [
+      "Work admission reopened (epoch 2). Resuming work stopped at epoch 1: 2 agent(s), 1 workflow(s), each continuing from its saved state. Stopped shells do not restart, and a paused goal stays paused until /goal resume.",
+    ]);
   } finally {
     h.controller.shutdown("quit");
   }

@@ -236,6 +236,13 @@ export class AgentManager {
     return getDormant(this.state, id);
   }
 
+  listDormant(): JournalAgentSnapshot[] {
+    if (this.state.journalSink === undefined) return [];
+    return [...this.state.dormant.values()].filter(
+      (snapshot) => !this.state.agents.has(snapshot.id),
+    );
+  }
+
   findDormantByHandle(handleOrAlias: string): JournalAgentSnapshot | undefined {
     return findDormantByHandle(this.state, handleOrAlias);
   }
@@ -361,8 +368,12 @@ export class AgentManager {
     return abort(this.state, id);
   }
 
-  stopAllForRoot(rootSessionId: string, workflows?: StopWorkflowPort): UserStopResult {
-    return stopAllForRoot(this.state, rootSessionId, workflows);
+  stopAllForRoot(
+    rootSessionId: string,
+    workflows?: StopWorkflowPort,
+    stoppedEpoch?: number,
+  ): UserStopResult {
+    return stopAllForRoot(this.state, rootSessionId, workflows, stoppedEpoch);
   }
 
   stopTreeForUser(record: AgentRecord, workflows?: StopWorkflowPort): UserStopResult {
@@ -388,8 +399,9 @@ export class AgentManager {
   async reviveFromJournal(
     snapshots: Iterable<RevivalSnapshot>,
     context: RevivalContext,
+    options?: { stoppedEpoch?: number },
   ): Promise<RevivalReport[]> {
-    return reviveFromJournal(this.state, snapshots, context);
+    return reviveFromJournal(this.state, snapshots, context, options);
   }
 
   canResumeDormant(id: string): boolean {

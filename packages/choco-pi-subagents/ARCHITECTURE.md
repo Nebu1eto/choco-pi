@@ -450,8 +450,8 @@ the manager's single status choke point (`transition()`) appends a hidden
 result read and usage-wait update. Entries are coalesced per record in one
 microtask; `flushJournal()` writes them synchronously at shutdown. Each entry is
 stamped with the root session id, so a fork or clone that copies the file never
-acts on the original's agents. Workflow steps and `/btw` answers are not
-journaled.
+acts on the original's agents. Workflow steps and the agents they start are
+journaled with their workflow and step ids; `/btw` answers are not journaled.
 
 `session_shutdown` (quit, reload, new, resume, fork) suspends instead of
 stopping: running and queued records are journaled as `interrupted` and parked
@@ -472,6 +472,27 @@ nested children. Parked waits are re-armed and retry the usage-limit policy
 lookup for about 30 s, because the policy extension's `session_start` may run
 after this one. Dormant agents answer `Agent` `resume`, `get_subagent_result`,
 `stop_subagent` and `@handle`.
+
+Workflows keep their own `subagents:workflow-journal` entries: the validated
+definition, every step state change with its agent id and capped output, a
+cancel request, the settle status, a `/stop` epoch, a resume marker and the
+completion notice. `session_start` loads every saved workflow as a read-only
+result. On shutdown the workflow manager detaches its controllers before the
+step agents are suspended, so neither records a stop. After the revival delay, a
+workflow that has neither settled, been cancelled nor been stopped is rebuilt
+under its original id: finished steps keep their outputs, a step with a saved
+agent continues on that agent (live resume or dormant resume, then its own
+descendants revive), and the rest run normally. Agents a workflow owns never
+revive on their own; their workflow continues them. A completion notice lost
+in the restart is delivered once.
+
+While the user's `/stop` is in effect nothing revives or resumes on its own. A
+session-wide `/stop` records its epoch on every stopped agent and workflow.
+`/resume-work` emits `choco-pi:stop-control/v1/resume` with that epoch; this
+package answers with the counts it will resume and then continues exactly
+those agents and workflows, plus any restart-interrupted work the stop held
+back, with a prompt that names the stop. A single-agent stop, `stop_subagent`
+and `workflow_cancel` stay final.
 
 `tests/e2e-revival/run.ts` drives a real Pi 1.0.4 in RPC mode with a scripted
 faux provider through reload, SIGTERM restart, `kill -9` restart, a parked wait

@@ -2,6 +2,7 @@ import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent
 import { obj, oneOf, opt } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
 import type { AgentRecord } from "./types.ts";
+import type { JournalAgentSnapshot } from "./revival-journal.ts";
 import { getLifetimeTotal } from "./usage.ts";
 
 export const SUBAGENT_TREE_TOOL_NAME = "subagent_tree";
@@ -342,4 +343,27 @@ export class DescendantFailureReporter {
     this.reported.add(key);
     return formatDescendantFailure(record, parent);
   }
+}
+export function formatDormantSection(
+  snapshots: readonly JournalAgentSnapshot[],
+  filter: TreeStatusFilter,
+): string | undefined {
+  if (filter === "active" || snapshots.length === 0) return undefined;
+  const lines = snapshots.map((snapshot) => {
+    const parts = [
+      snapshot.handle === undefined ? snapshot.id : `${snapshot.id} (@${snapshot.handle})`,
+      snapshot.type,
+      `saved status=${snapshot.status}`,
+    ];
+    const step = snapshot.options.workflowStepId;
+    if (snapshot.options.workflowId !== undefined) {
+      parts.push(`workflow=${snapshot.options.workflowId}${step === undefined ? "" : `/${step}`}`);
+    }
+    if (snapshot.stoppedEpoch !== undefined) {
+      parts.push(`stopped by /stop epoch ${snapshot.stoppedEpoch}; /resume-work continues it`);
+    }
+    if (snapshot.parentAgentId !== undefined) parts.push(`parent=${snapshot.parentAgentId}`);
+    return `- ${parts.join(" | ")}`;
+  });
+  return `Saved, not running in this runtime (${snapshots.length}):\n${lines.join("\n")}`;
 }

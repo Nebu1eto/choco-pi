@@ -5,6 +5,8 @@ export const STOP_CONTROL_REGISTRY_KEY = Symbol.for(STOP_CONTROL_PROTOCOL);
 export const STOP_CONTROL_REVOKE_CHANNEL = "choco-pi:stop-control/v1/revoke";
 export const STOP_CONTROL_STOP_SHELLS_CHANNEL = "choco-pi:stop-control/v1/stop-shells";
 export const STOP_CONTROL_REPORT_CHANNEL = "choco-pi:stop-control/v1/report";
+/** Emitted by /resume-work after admission reopens; participants continue work that `stoppedEpoch` stopped. */
+export const STOP_CONTROL_RESUME_CHANNEL = "choco-pi:stop-control/v1/resume";
 
 export const ADMISSION_CLOSED_MESSAGE =
   "Agent admission is closed: the user stopped this session's work (/stop). Ask the user to run /resume-work.";
@@ -27,6 +29,15 @@ export interface StopShellsRequest {
   rootSessionId: string;
   epoch: number;
   ownerSessionIds: string[];
+}
+
+export interface ResumeRequest {
+  requestId: string;
+  rootSessionId: string;
+  /** The reopened epoch. */
+  epoch: number;
+  /** The epoch whose /stop is being undone. */
+  stoppedEpoch: number;
 }
 
 export interface StopReport {
@@ -68,6 +79,18 @@ export const isStopShellsRequest = compile(
       rootSessionId: str({ minLength: 1 }),
       epoch: epochSchema(),
       ownerSessionIds: arr(str({ minLength: 1 })),
+    },
+    { open: false },
+  ),
+).check;
+
+export const isResumeRequest = compile(
+  obj(
+    {
+      requestId: str({ minLength: 1 }),
+      rootSessionId: str({ minLength: 1 }),
+      epoch: epochSchema(),
+      stoppedEpoch: epochSchema(),
     },
     { open: false },
   ),

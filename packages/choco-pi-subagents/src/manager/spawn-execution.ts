@@ -230,7 +230,6 @@ export function spawnWith(
     }
   }
   if (
-    options.workflowId !== undefined ||
     options.sideConversation === true ||
     options.mainSessionFork !== undefined ||
     (options.parentAgentId !== undefined && mgr.unjournaled.has(options.parentAgentId))

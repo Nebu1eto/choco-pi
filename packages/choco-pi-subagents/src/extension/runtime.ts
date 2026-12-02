@@ -18,6 +18,8 @@ import type { installSessionLifecycle } from "./session-lifecycle.ts";
 import type { installFleetView } from "./fleet-view.ts";
 import type { installWorkflowManager } from "./workflow-manager.ts";
 import type { installStopIntegration } from "./stop-integration.ts";
+import type { installWorkflowTools } from "./workflow-tools.ts";
+import type { installWorkflowResume } from "./workflow-resume.ts";
 import type { installPreferenceState } from "./settings-state.ts";
 import type { installBackgroundResume } from "./background-resume.ts";
 import type { installAgentTools } from "./agent-tool.ts";
@@ -47,6 +49,7 @@ export interface SubagentsState {
   widgetMode: WidgetMode;
   fleetViewEnabled: boolean;
   unsubscribeRevoke: (() => void) | undefined;
+  unsubscribeResume: (() => void) | undefined;
   agentMentionMode: AgentMentionMode;
   defaultJoinMode: JoinMode;
   schedulingEnabled: boolean;
@@ -71,6 +74,8 @@ export interface SubagentsRuntime {
   readonly sessionLifecycle: ReturnType<typeof installSessionLifecycle>;
   readonly views: ReturnType<typeof installFleetView>;
   readonly workflowRuntime: ReturnType<typeof installWorkflowManager>;
+  readonly workflowTools: ReturnType<typeof installWorkflowTools>;
+  readonly workflowResume: ReturnType<typeof installWorkflowResume>;
   readonly stopControl: ReturnType<typeof installStopIntegration>;
   readonly preferences: ReturnType<typeof installPreferenceState>;
   readonly background: ReturnType<typeof installBackgroundResume>;
