@@ -10,14 +10,17 @@ export function isReservedHandle(handle: string): boolean {
   return RESERVED_HANDLES.has(handle.toLowerCase());
 }
 
-export function handleBase(type: string): string {
-  const slug = type
+export function handleSlug(value: string): string {
+  return value
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, MAX_HANDLE_LENGTH)
     .replace(/-+$/, "");
-  return slug || "agent";
+}
+
+export function handleBase(type: string): string {
+  return handleSlug(type) || "agent";
 }
 
 export function assignHandle(base: string, taken: ReadonlySet<string>): string {
@@ -28,6 +31,39 @@ export function assignHandle(base: string, taken: ReadonlySet<string>): string {
     candidate = `${base}-${n}`;
   }
   return candidate;
+}
+
+export function assignIndexedHandle(
+  base: string,
+  taken: ReadonlySet<string>,
+  startIndex = 1,
+): string {
+  let n = startIndex;
+  let candidate = `${base}-${n}`;
+  while (taken.has(candidate) || RESERVED_HANDLES.has(candidate)) {
+    n++;
+    candidate = `${base}-${n}`;
+  }
+  return candidate;
+}
+
+export function resolveWorkflowChildAlias(
+  workflowStepAlias: string,
+  requestedName: string | undefined,
+  taken: ReadonlySet<string>,
+): string {
+  const stepBase = handleBase(workflowStepAlias);
+  const nameSlug = requestedName === undefined ? "" : handleSlug(requestedName);
+  if (nameSlug === "" || nameSlug === stepBase) {
+    return assignIndexedHandle(stepBase, taken, 1);
+  }
+  const base = nameSlug.startsWith(`${stepBase}-`)
+    ? nameSlug
+    : handleBase(`${stepBase}-${nameSlug}`);
+  if (base === stepBase) {
+    return assignIndexedHandle(stepBase, taken, 1);
+  }
+  return assignHandle(base, taken);
 }
 
 export function resolveHandleToType(handle: string, types: readonly string[]): string | undefined {

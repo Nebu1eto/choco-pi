@@ -50,20 +50,38 @@ export function takenHandles(
 ): Set<string> {
   const taken = new Set<string>();
   for (const record of mgr.agents.values()) {
-    if (record.handle) taken.add(record.handle);
-    if (record !== aliasOwner && record.alias) taken.add(record.alias);
+    if (record.handle) taken.add(record.handle.toLowerCase());
+    if (record !== aliasOwner && record.alias) taken.add(record.alias.toLowerCase());
   }
   if (parentAgentId === undefined) {
     for (const entry of mgr.tombstones.values()) {
-      taken.add(entry.handle);
+      taken.add(entry.handle.toLowerCase());
       const belongsToAliasOwner =
         aliasOwner?.id === entry.id &&
         aliasOwner.handle === entry.handle &&
         aliasOwner.alias === entry.alias;
-      if (entry.alias && !belongsToAliasOwner) taken.add(entry.alias);
+      if (entry.alias && !belongsToAliasOwner) taken.add(entry.alias.toLowerCase());
     }
   }
   return taken;
+}
+
+export function workflowStepAliasRoot(
+  mgr: ManagerState,
+  parentAgentId: string | undefined,
+): string | undefined {
+  let currentId = parentAgentId;
+  const seen = new Set<string>();
+  while (currentId !== undefined && !seen.has(currentId)) {
+    seen.add(currentId);
+    const ancestor = mgr.agents.get(currentId);
+    if (!ancestor) return undefined;
+    if (ancestor.workflowStepId !== undefined) {
+      return ancestor.alias ?? ancestor.workflowStepId;
+    }
+    currentId = ancestor.parentAgentId;
+  }
+  return undefined;
 }
 
 export function resolveMention(mgr: ManagerState, name: string): MentionResolution | undefined {

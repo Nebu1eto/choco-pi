@@ -412,7 +412,10 @@ agent/package default. Omitting `timeout_ms` preserves the package's no
 wall-clock-timeout behavior; setting it aborts that step at the given duration.
 
 Workflow steps are ordinary top-level agent records tagged with `workflowId`
-and `workflowStepId`. FleetView prefixes them `[wf:<step>]`; Enter and fullscreen
+and `workflowStepId`, using the step id as their alias (`@<step>`, with nested
+children under a step automatically scoped to `@<step>-<words>` when named or
+`@<step>-<1-based-index>` when unnamed). FleetView prefixes aliased steps `[wf]`
+without repeating the step id (falling back to `[wf:<step>]` if unaliased); Enter and fullscreen
 focus continue to operate on the underlying session. Static workflows suppress
 individual result nudges and send one aggregate completion notification.
 Dynamic workflows relay step completion notifications while open, allowing the

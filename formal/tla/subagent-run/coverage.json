@@ -148,7 +148,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
       "symbol": "spawnWith",
-      "hash": "sha256:685f8952134ca8658d0bc1016145c156e3b91a9f45853d82d75d33ab24445dc4"
+      "hash": "sha256:bf534b004813f9816d4f87937103ac223bad420a9dbbbc3345b8b6c00b8c20ff"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/spawn-execution.ts",
@@ -168,7 +168,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
       "symbol": "resume",
-      "hash": "sha256:b66144d1246077c58e15d04011b3fb41ebb7f7aca5bfff46fb1ad5e21a4d6773"
+      "hash": "sha256:cabc40225a1a628edb5e896cd7b3a360c7310b5184d9b718324a506bb3b181aa"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/resume-execution.ts",
@@ -208,7 +208,7 @@
     {
       "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
       "symbol": "awaitReply",
-      "hash": "sha256:4802a4880b3213927c692973c5deee4429901614b7b5552297c73fb1583e807a"
+      "hash": "sha256:b6d2586a3f821ac55d0dbd54c8879aa4651d191b24a02496cbb2a656ff5f9893"
     },
     {
       "file": "packages/choco-pi-subagents/src/manager/reply-wait.ts",
@@ -297,6 +297,6 @@
     }
   ],
   "checkedAt": {
-    "commit": "ea7e6186eeadf871b356ff3116663eb7ad21d011"
+    "commit": "a2758a40ed42af4516b626495f5be554584dcc41"
   }
 }

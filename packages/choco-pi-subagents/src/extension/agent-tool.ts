@@ -125,7 +125,8 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
           }),
           name: opt(
             str({
-              description: "Short kebab-case alias; with resume, renames the existing alias.",
+              description:
+                "Callers SHOULD name every spawn with a distinct short kebab-case goal label: `role-goal`, one to three dash-joined words (e.g. `implementer-limits-core` or `reviewer-e2e-validation`). It becomes the alias, `@` mention, agent_message address, and fleet label. With `resume`, supplying `name` explicitly renames that existing alias; omitting `name` preserves it. Collisions are globally auto-numbered, and allowed characters are letters, digits, `_`, and `-`.",
             }),
           ),
           subagent_type: str({

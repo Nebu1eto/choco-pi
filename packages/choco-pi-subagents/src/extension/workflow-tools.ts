@@ -69,7 +69,12 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
   const createWorkflowRunner = (
     ctx: ExtensionContext,
     workTask: string | undefined,
+    workflowName: string,
   ): WorkflowStepRunner => {
+    const trimmedWorkflowName = workflowName.trim();
+    const stepDescription = trimmedWorkflowName
+      ? `Workflow: ${trimmedWorkflowName}`
+      : "Workflow step";
     let owner: string | undefined;
     try {
       owner = ctx.sessionManager.getSessionId();
@@ -164,7 +169,8 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
         try {
           id = rt.core.manager.spawn(pi, ctx, step.subagent_type, prompt, {
             reviewTicket,
-            description: `Workflow step: ${step.id}`,
+            description: stepDescription,
+            name: step.id,
             model,
             maxTurns: effectiveMaxTurns,
             isolated: resolvedConfig.isolated,
@@ -263,7 +269,7 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
           const result = rt.workflowRuntime.workflowManager.start(
             params,
             resolveWorkflowType,
-            createWorkflowRunner(ctx, params.work_task),
+            createWorkflowRunner(ctx, params.work_task, params.name),
             rt.core.manager.getSchedulingMaxConcurrent(),
           );
           rt.workflowRuntime.workflowAdmissions.set(result.workflowId, {

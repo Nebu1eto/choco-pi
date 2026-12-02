@@ -30,6 +30,7 @@ import {
   resolveAgentInvocationConfig,
 } from "./invocation-config.ts";
 import { SUBAGENT_DEPTH_CEILING } from "./limits.ts";
+import { handleBase } from "./mention.ts";
 import { resolveModel } from "./model-resolver.ts";
 import { ensureEnabledModels } from "./enabled-models.ts";
 import { checkModelScope, isWithinModelScope } from "./model-scope.ts";
@@ -346,6 +347,25 @@ export async function createNestedSubagentTools(
     return { ok: true, ticket: result.ticket, notice: `${result.notice}\n` };
   };
   const initialRegistry = await loadRegistry(context.configCwd);
+  const workflowStepAlias = (() => {
+    let currentId: string | undefined = context.parentAgentId;
+    const seen = new Set<string>();
+    while (currentId !== undefined && !seen.has(currentId)) {
+      seen.add(currentId);
+      const ancestor = context.manager.getRecord(currentId);
+      if (!ancestor) return undefined;
+      if (ancestor.workflowStepId !== undefined) {
+        return ancestor.alias ?? ancestor.workflowStepId;
+      }
+      currentId = ancestor.parentAgentId;
+    }
+    return undefined;
+  })();
+  const stepBase = workflowStepAlias === undefined ? undefined : handleBase(workflowStepAlias);
+  const nameDescription =
+    stepBase === undefined
+      ? "Callers SHOULD name every spawn with a distinct short kebab-case goal label: `role-goal`, one to three dash-joined words (e.g. `implementer-limits-core` or `reviewer-e2e-validation`). It becomes the alias, agent_message address, and fleet label. With `resume`, supplying `name` explicitly renames that existing alias; omitting `name` preserves it. Collisions are globally auto-numbered, and allowed characters are letters, digits, `_`, and `-`."
+      : `Short English kebab-case label (e.g. \`api-docs\` or \`${stepBase}-api-docs\`). Inside workflow step \`${stepBase}\`, aliases are automatically scoped as \`@${stepBase}-<words>\` when named or \`@${stepBase}-<1-based-index>\` when omitted. With \`resume\`, supplying \`name\` explicitly renames that existing alias; omitting \`name\` preserves it. Collisions are globally auto-numbered, and allowed characters are letters, digits, \`_\`, and \`-\`.`;
 
   const agentTool = defineTool({
     name: NESTED_TOOL_NAMES[0],
@@ -363,8 +383,7 @@ export async function createNestedSubagentTools(
           description: str({ description: "Short 3-5 word task description." }),
           name: opt(
             str({
-              description:
-                "Callers SHOULD name every spawn with a distinct short kebab-case goal label: `role-goal`, one to three dash-joined words (e.g. `implementer-limits-core` or `reviewer-e2e-validation`). It becomes the alias, agent_message address, and fleet label. With `resume`, supplying `name` explicitly renames that existing alias; omitting `name` preserves it. Collisions are globally auto-numbered, and allowed characters are letters, digits, `_`, and `-`.",
+              description: nameDescription,
             }),
           ),
           subagent_type: str({

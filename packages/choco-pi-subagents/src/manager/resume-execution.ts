@@ -1,7 +1,7 @@
 import type { ReviewTicket } from "../review-rounds.ts";
 import { resolveAgentMaxTurns } from "../agent-runner.ts";
 import { setSessionFastMode } from "../fast-mode-bridge.ts";
-import { assignHandle, handleBase } from "../mention.ts";
+import { assignHandle, handleBase, resolveWorkflowChildAlias } from "../mention.ts";
 import { beginResultGeneration } from "../result-read.ts";
 import {
   buildInterruptionPrompt,
@@ -66,7 +66,7 @@ import {
   prepareRevival,
   startPreparedRevival,
 } from "./suspend-revival.ts";
-import { takenHandles, setDaybreak } from "./tree-status.ts";
+import { takenHandles, setDaybreak, workflowStepAliasRoot } from "./tree-status.ts";
 
 export async function resume(
   mgr: ManagerState,
@@ -125,10 +125,12 @@ export async function resume(
 
   if (options?.name !== undefined) {
     const previousAlias = record.alias;
-    const nextAlias = assignHandle(
-      handleBase(options.name),
-      takenHandles(mgr, record.parentAgentId, record),
-    );
+    const workflowStepRoot = workflowStepAliasRoot(mgr, record.parentAgentId);
+    const taken = takenHandles(mgr, record.parentAgentId, record);
+    const nextAlias =
+      workflowStepRoot !== undefined
+        ? resolveWorkflowChildAlias(workflowStepRoot, options.name, taken)
+        : assignHandle(handleBase(options.name), taken);
     const ownTombstone = record.handle ? mgr.tombstones.get(record.handle) : undefined;
     if (
       ownTombstone?.id === record.id &&

@@ -277,6 +277,7 @@ export class SubagentScheduler {
       if (!dispatch.ok) throw new Error(dispatch.message);
       agentId = manager.spawn(pi, ctx, dispatch.type, job.prompt, {
         description: job.description,
+        ...(job.name.trim() !== "" && { name: job.name }),
         isBackground: true,
         bypassQueue: true,
         model: resolvedModel,

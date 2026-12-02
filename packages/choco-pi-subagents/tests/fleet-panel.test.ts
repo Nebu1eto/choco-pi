@@ -824,3 +824,62 @@ test("a double click opens a shell's output; a click with text in the editor lea
     view.panel.dispose();
   }
 });
+
+test("workflow rows omit repeated step ids and focus footer falls back to handle", () => {
+  const view = mount({
+    records: [
+      agent("wf-1", "Workflow: novaid-docs", {
+        type: "general",
+        handle: "general",
+        alias: "write-sfh",
+        workflowId: "wf",
+        workflowStepId: "write-sfh",
+      }),
+      agent("wf-2", "Workflow step: facts-code", {
+        type: "general",
+        handle: "general-2",
+        alias: "facts-code",
+        workflowId: "wf",
+        workflowStepId: "facts-code",
+      }),
+      agent("wf-legacy", "Workflow step: legacy-step", {
+        type: "general",
+        handle: "general-3",
+        workflowId: "wf",
+        workflowStepId: "legacy-step",
+      }),
+      agent("unaliased", "plain task", {
+        type: "general",
+        handle: "general-4",
+      }),
+    ],
+  });
+  try {
+    const rendered = view.lines().map((line) => stripTerminalSequences(line));
+    const sfhRow = rendered.find((line) => line.includes("@write-sfh"));
+    assert.ok(sfhRow, rendered.join("\n"));
+    assert.match(sfhRow, /\[wf\] @write-sfh\s+novaid-docs/);
+    assert.equal(sfhRow.split("write-sfh").length - 1, 1, sfhRow);
+    assert.doesNotMatch(sfhRow, /Workflow:/);
+
+    const factsRow = rendered.find((line) => line.includes("@facts-code"));
+    assert.ok(factsRow, rendered.join("\n"));
+    assert.match(factsRow, /\[wf\] @facts-code/);
+    assert.equal(factsRow.split("facts-code").length - 1, 1, factsRow);
+    assert.doesNotMatch(factsRow, /Workflow step:/);
+
+    const legacyRow = rendered.find((line) => line.includes("[wf:legacy-step]"));
+    assert.ok(legacyRow, rendered.join("\n"));
+    assert.equal(legacyRow.split("legacy-step").length - 1, 1, legacyRow);
+    assert.doesNotMatch(legacyRow, /Workflow step:/);
+
+    view.click("plain task");
+    view.press(ESC);
+    assert.match(view.text(), /prompt targets @general-4/);
+    view.click("@write-sfh");
+    view.press(ESC);
+    assert.match(view.text(), /prompt targets @write-sfh/);
+  } finally {
+    view.panel.dispose();
+  }
+});

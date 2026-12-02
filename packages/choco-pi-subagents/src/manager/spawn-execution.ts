@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { snapshotFastMode } from "../fast-mode-bridge.ts";
 import { snapshotDaybreak } from "../daybreak-bridge.ts";
-import { assignHandle, handleBase } from "../mention.ts";
+import { assignHandle, handleBase, resolveWorkflowChildAlias } from "../mention.ts";
 import {
   classifyTerminalFailure,
   recordFailure,
@@ -82,7 +82,7 @@ import {
 import { getSchedulingMaxConcurrent, drainQueue } from "./admission-queue.ts";
 import { abortOwnedChildren, removeRecord } from "./stop-cancellation.ts";
 import { finishSuspendedRun, armRevivedWait } from "./suspend-revival.ts";
-import { takenHandles } from "./tree-status.ts";
+import { takenHandles, workflowStepAliasRoot } from "./tree-status.ts";
 import type { AgentIdentityAnchor } from "../prompts.ts";
 
 export function identityAnchorFor(mgr: ManagerState, record: AgentRecord): AgentIdentityAnchor {
@@ -249,8 +249,20 @@ export function spawnWith(
     previousTombstoneId = reclaimedTombstone.id;
     reclaimedTombstone.id = id;
   }
-  if (record.handle !== undefined && record.alias === undefined && options.name !== undefined) {
-    record.alias = assignHandle(handleBase(options.name), takenHandles(mgr, options.parentAgentId));
+  if (record.handle !== undefined && record.alias === undefined) {
+    const workflowStepRoot = workflowStepAliasRoot(mgr, options.parentAgentId);
+    if (workflowStepRoot !== undefined) {
+      record.alias = resolveWorkflowChildAlias(
+        workflowStepRoot,
+        options.name,
+        takenHandles(mgr, options.parentAgentId),
+      );
+    } else if (options.name !== undefined) {
+      record.alias = assignHandle(
+        handleBase(options.name),
+        takenHandles(mgr, options.parentAgentId),
+      );
+    }
   }
 
   const args: SpawnArgs = { pi, ctx, type, prompt, options };

@@ -12,6 +12,7 @@ import { hasAgentBadge } from "../agent-color.ts";
 import type { AgentManager } from "../agent-manager.ts";
 import { isSessionCompacting } from "../compaction-activity.ts";
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
+import { handleBase } from "../mention.ts";
 import { countFailedDescendants } from "../subagent-tree.ts";
 import type { AgentRecord, WidgetMode } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
@@ -875,7 +876,7 @@ export class FleetPanel {
         )
       : undefined;
     if (focused)
-      return `prompt targets @${focused.record.alias ?? focused.record.type} · ↓ to switch agents · esc stays`;
+      return `prompt targets @${focused.record.alias ?? focused.record.handle ?? focused.record.type} · ↓ to switch agents · esc stays`;
     return this.hasAgentRows()
       ? "esc to interrupt · ← for agents · ↓ to manage"
       : "↓ to manage shells";
@@ -903,9 +904,19 @@ export class FleetPanel {
     });
     const treePrefix = entry.depth > 0 ? `${"  ".repeat(entry.depth - 1)}└ ` : "";
     const sideTag = record.sideConversation ? theme.fg("accent", "[btw] ") : "";
-    const workflowTag = record.workflowStepId
-      ? theme.fg("accent", `[wf:${record.workflowStepId}] `)
-      : "";
+    const stepId = record.workflowStepId;
+    const stepBase = stepId === undefined ? undefined : handleBase(stepId);
+    const aliasLower = record.alias?.toLowerCase();
+    const aliasMatchesStep =
+      stepBase !== undefined &&
+      aliasLower !== undefined &&
+      (aliasLower === stepBase || aliasLower.startsWith(`${stepBase}-`));
+    const workflowTag =
+      stepId === undefined
+        ? ""
+        : theme.fg("accent", aliasMatchesStep ? "[wf] " : `[wf:${stepId}] `);
+    const rowDescription = formatFleetRowDescription(record, stepId, stepBase);
+    const descriptionSuffix = rowDescription === "" ? "" : `  ${rowDescription}`;
     const errorText =
       record.status === "error" && record.error
         ? theme.fg("error", ` error: ${sanitizeStopError(record.error)}`)
@@ -917,7 +928,7 @@ export class FleetPanel {
     const status = isRunningStatus(record.status)
       ? theme.fg("accent", SPINNER[this.frame % SPINNER.length])
       : theme.fg("dim", `[${record.status}]`);
-    const left = `  ${this.bullet(rosterIndex, selectedIndex, theme)} ${treePrefix}${status} ${sideTag}${workflowTag}${name}  ${record.description}${errorText}`;
+    const left = `  ${this.bullet(rosterIndex, selectedIndex, theme)} ${treePrefix}${status} ${sideTag}${workflowTag}${name}${descriptionSuffix}${errorText}`;
     const usage = this.agentActivity.get(record.id)?.lifetimeUsage ?? record.lifetimeUsage;
     const elapsed = (record.completedAt ?? Date.now()) - record.startedAt;
     const stats = theme.fg(
@@ -990,4 +1001,32 @@ export class FleetPanel {
     clearInterval(this.timer);
     this.timer = undefined;
   }
+}
+
+function formatFleetRowDescription(
+  record: AgentRecord,
+  stepId: string | undefined,
+  stepBase: string | undefined,
+): string {
+  if (stepId === undefined) return record.description;
+  const description = record.description.trim();
+  if (
+    description === "" ||
+    description === "Workflow step" ||
+    description.toLowerCase() === `workflow step: ${stepId}`.toLowerCase()
+  ) {
+    return "";
+  }
+  const withoutPrefix = description.startsWith("Workflow: ")
+    ? description.slice("Workflow: ".length).trim()
+    : description;
+  const lowered = withoutPrefix.toLowerCase();
+  if (
+    withoutPrefix === "" ||
+    lowered === stepId.toLowerCase() ||
+    (stepBase !== undefined && lowered === stepBase)
+  ) {
+    return "";
+  }
+  return withoutPrefix;
 }
