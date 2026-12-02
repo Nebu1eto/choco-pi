@@ -31,18 +31,57 @@ import {
   shouldLogLoopBlock,
   shouldLogWorstBlock,
 } from "../clients/event-loop-monitor.ts";
+import type {
+  AgentEndEvent,
+  ExtensionContext,
+  TurnEndEvent,
+  TurnStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
-import { dbg, getStableSessionId, notifyUi } from "./shared.ts";
+import { dbg, notifyUi } from "./shared.ts";
 
 const LOOP_BLOCK_IDENTITY = "<choco-pi-lsp>";
 
-export function registerTurnHooks(activation: ExtensionActivation): void {
+export interface AgentEndHookContext {
+  readonly cwd?: string;
+  readonly ui?: ExtensionContext["ui"];
+  readonly signal?: AbortSignal;
+}
+
+export interface TurnHooksPi {
+  on(
+    event: "turn_start",
+    handler: (event: TurnStartEvent, ctx: ExtensionContext) => void,
+  ): () => void;
+  on(
+    event: "agent_end",
+    handler: (event: AgentEndEvent, ctx: AgentEndHookContext) => void | Promise<void>,
+  ): () => void;
+  on(
+    event: "turn_end",
+    handler: (event: TurnEndEvent, ctx: ExtensionContext) => void | Promise<void>,
+  ): () => void;
+}
+
+export interface TurnHooksActivation {
+  readonly pi: TurnHooksPi;
+  readonly hostPorts: ExtensionActivation["hostPorts"];
+  readonly runtime: ExtensionActivation["runtime"];
+  readonly cacheManager: ExtensionActivation["cacheManager"];
+  readonly activationState: ExtensionActivation["activationState"];
+  readonly getLensFlag: ExtensionActivation["getLensFlag"];
+  readonly rememberOwnEventCtx: ExtensionActivation["rememberOwnEventCtx"];
+  readonly updateLspStatus: ExtensionActivation["updateLspStatus"];
+  readonly captureLspStatusRepaint: ExtensionActivation["captureLspStatusRepaint"];
+  readonly mountLensWidget: ExtensionActivation["mountLensWidget"];
+}
+
+export function registerTurnHooks(activation: TurnHooksActivation): void {
   const {
     pi,
     hostPorts,
     runtime,
-    contextInjectionHistory,
     cacheManager,
     activationState,
     getLensFlag,
@@ -79,7 +118,6 @@ export function registerTurnHooks(activation: ExtensionActivation): void {
   });
 
   pi.on("agent_end", async (_event, ctx) => {
-    contextInjectionHistory.clear(getStableSessionId(ctx));
     if (!activationState.lensEnabled) return;
     // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
     setAmbientAbortSignal((ctx as { signal?: AbortSignal })?.signal);

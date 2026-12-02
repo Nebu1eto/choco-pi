@@ -1335,7 +1335,10 @@ test("a multi-tool child adopts at the next tool-cycle boundary and the next pro
   );
 
   for (const request of requests.slice(0, 3)) {
-    assert.equal(request[0], "user:CYCLE-PROMPT");
+    assert.ok(
+      request[0]?.startsWith("user:<subagent_runtime_context>") &&
+        request[0].endsWith("\n\nCYCLE-PROMPT"),
+    );
   }
   for (const request of requests.slice(3)) {
     const [summary, firstKept] = request;

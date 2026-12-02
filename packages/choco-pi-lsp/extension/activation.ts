@@ -6,6 +6,7 @@ import { type HostPorts } from "../clients/host-ports.ts";
 import { AstGrepClient } from "../clients/ast-grep-client.ts";
 import { CacheManager } from "../clients/cache-manager.ts";
 import { ContextInjectionHistory } from "../clients/context-injection-history.ts";
+import { CodeExplorationGate } from "../clients/code-exploration-gate.ts";
 import { type PersistedWidgetState, setRenderCallback } from "../clients/widget-state.ts";
 import type { PersistedReadGuardState } from "../clients/read-guard.ts";
 import { registerReadBridge } from "../clients/read-bridge.ts";
@@ -56,6 +57,7 @@ export interface ExtensionActivation {
   readonly contextInjectionHistory: ContextInjectionHistory<{ role: string; content: unknown }>;
   readonly astGrepClient: AstGrepClient;
   readonly cacheManager: CacheManager;
+  readonly codeExplorationGate: CodeExplorationGate;
   readonly activationState: ActivationState;
   readonly getLensFlag: (name: string, editedFilePath?: string) => boolean | string | undefined;
   readonly getLensFlagSource: (
@@ -122,6 +124,12 @@ export function createActivation(
   });
   const astGrepClient = new AstGrepClient();
   const cacheManager = new CacheManager();
+  const codeExplorationGate = new CodeExplorationGate({
+    isEnabled: () => activationState.lensEnabled,
+    getTurn: () => runtime.turnIndex,
+    getActiveTools: () => pi.getActiveTools(),
+    getRegisteredTools: () => pi.getAllTools().map((tool) => tool.name),
+  });
 
   const { updateLspStatus, captureLspStatusRepaint } = createLspStatusUpdaters(getLensFlag);
 
@@ -195,6 +203,7 @@ export function createActivation(
     contextInjectionHistory,
     astGrepClient,
     cacheManager,
+    codeExplorationGate,
     activationState,
     getLensFlag,
     getLensFlagSource,

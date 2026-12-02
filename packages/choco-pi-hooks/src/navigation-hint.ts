@@ -1,5 +1,10 @@
 import path from "node:path";
-import { isString, type JsonRecord } from "@choco-pi/shared/runtime-values";
+import {
+  isObject,
+  isString,
+  type JsonRecord,
+  type RuntimeValue,
+} from "@choco-pi/shared/runtime-values";
 
 export interface NavigationHintCall {
   readonly toolName: string;
@@ -19,6 +24,17 @@ const COMMAND_FIELDS = new Map([
 const READ_TOOLS = ["ast_grep_outline", "read_symbol", "read_enclosing"];
 const SEARCH_TOOLS = ["symbol_search", "ast_grep_search"];
 const REPEATED_READS = 2;
+const CODE_EXPLORATION_GATE_MARKER = Symbol.for("choco-pi.code-exploration-gate");
+
+function codeExplorationGateActive(): boolean {
+  const marker: RuntimeValue = Object.getOwnPropertyDescriptor(
+    globalThis,
+    CODE_EXPLORATION_GATE_MARKER,
+  )?.value;
+  if (!isObject(marker) || marker === null) return false;
+  const isActive: RuntimeValue = Object.getOwnPropertyDescriptor(marker, "isActive")?.value;
+  return isActive instanceof Function && isActive() === true;
+}
 
 function readTarget(input: JsonRecord, cwd: string): string | undefined {
   const target = [input["path"], input["file_path"]].find(isString);
@@ -56,6 +72,7 @@ export class NavigationHint {
   }
 
   check(call: NavigationHintCall): string[] {
+    if (codeExplorationGateActive()) return [];
     const target = call.toolName === "read" ? readTarget(call.input, call.cwd) : undefined;
     if (target && !this.#readHinted) {
       const count = (this.#reads.get(target) ?? 0) + 1;

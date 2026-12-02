@@ -35,6 +35,7 @@ type SegmentSnapshot = {
   capped: boolean;
   truncatedHashes: number;
   toolNames: string[];
+  breakpointTtls: string[];
 };
 
 type SegmentDiff = {
@@ -133,6 +134,7 @@ type ProbeRecord = {
   promptCacheRetentionPresent?: boolean;
   promptCacheRetention?: "in-memory" | "24h";
   promptCacheRetentionValid?: boolean;
+  breakpointTtls?: string[];
   segmentCount?: number;
   firstDivergence?: number | null;
   divergedKind?: SegmentKind | null;
@@ -163,8 +165,77 @@ export function canonicalJson(value: JsonValue): string {
   return "null";
 }
 
+function stripTopLevelCacheControl(value: JsonValue): JsonValue {
+  if (!isJsonRecord(value) || !("cache_control" in value)) return value;
+  const result: JsonRecord = {};
+  for (const key of Object.keys(value)) {
+    if (key === "cache_control") continue;
+    const child = value[key];
+    if (child !== undefined) result[key] = child;
+  }
+  return result;
+}
+
+function stripMessageContentBlock(block: JsonValue): JsonValue {
+  if (!isJsonRecord(block)) return block;
+  const hasTopLevel = "cache_control" in block;
+  const nestedToolResultContent = block.type === "tool_result" && Array.isArray(block.content);
+  if (!hasTopLevel && !nestedToolResultContent) return block;
+  const result: JsonRecord = {};
+  for (const key of Object.keys(block)) {
+    if (key === "cache_control") continue;
+    const child = block[key];
+    if (child === undefined) continue;
+    if (key === "content" && nestedToolResultContent && Array.isArray(child)) {
+      result[key] = child.map(stripTopLevelCacheControl);
+    } else {
+      result[key] = child;
+    }
+  }
+  return result;
+}
+
+function stripCacheControl(kind: SegmentKind, value: JsonValue): JsonValue {
+  if (kind !== "message") return stripTopLevelCacheControl(value);
+  if (!isJsonRecord(value)) return value;
+  const hasTopLevel = "cache_control" in value;
+  const hasContentArray = Array.isArray(value.content);
+  if (!hasTopLevel && !hasContentArray) return value;
+  const result: JsonRecord = {};
+  for (const key of Object.keys(value)) {
+    if (key === "cache_control") continue;
+    const child = value[key];
+    if (child === undefined) continue;
+    if (key === "content" && Array.isArray(child)) {
+      result[key] = child.map(stripMessageContentBlock);
+    } else {
+      result[key] = child;
+    }
+  }
+  return result;
+}
+
+function collectBreakpointTtls(value: JsonValue, out: string[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectBreakpointTtls(item, out);
+    return;
+  }
+  if (!isJsonRecord(value)) return;
+  const control = value.cache_control;
+  if (isJsonRecord(control)) {
+    if (isString(control.ttl)) out.push(control.ttl);
+    else if (isString(control.type)) out.push(control.type);
+    else out.push("default");
+  }
+  for (const key of Object.keys(value)) {
+    if (key === "cache_control") continue;
+    const child = value[key];
+    if (child !== undefined) collectBreakpointTtls(child, out);
+  }
+}
+
 function hashSegment(kind: SegmentKind, value: JsonValue): CacheSegment {
-  const serialized = canonicalJson(value);
+  const serialized = canonicalJson(stripCacheControl(kind, value));
   const hashInput = serialized.slice(0, MAX_HASH_CHARS);
   return {
     kind,
@@ -197,8 +268,57 @@ function normalizedTool(tool: JsonValue): JsonValue {
   };
 }
 
-function namesForTools(tools: JsonValue[]): string[] {
+function isAnthropicEffortMarker(value: JsonValue): boolean {
+  if (!isJsonRecord(value)) return false;
+  if (value.role !== "system" || !isJsonRecord(value.output_config)) return false;
+  if (value.content === undefined) return true;
+  if (Array.isArray(value.content)) return value.content.length === 0;
+  return isString(value.content) && value.content.length === 0;
+}
+
+function payloadBody(payload: JsonValue): JsonRecord {
+  const request: JsonRecord = isJsonRecord(payload) ? payload : {};
+  if (
+    !("messages" in request) &&
+    !("input" in request) &&
+    !("contents" in request) &&
+    !("system" in request) &&
+    !("instructions" in request) &&
+    !("systemInstruction" in request) &&
+    isJsonRecord(request.request)
+  ) {
+    return request.request;
+  }
+  return request;
+}
+
+function payloadSystem(body: JsonRecord): JsonValue | undefined {
+  if (body.system !== undefined) return body.system;
+  if (body.instructions !== undefined) return body.instructions;
+  if (body.systemInstruction !== undefined) return body.systemInstruction;
+  if (isJsonRecord(body.config) && body.config.systemInstruction !== undefined) {
+    return body.config.systemInstruction;
+  }
+  return undefined;
+}
+
+function payloadTools(body: JsonRecord): JsonValue[] | undefined {
+  if (Array.isArray(body.tools)) return body.tools;
+  if (isJsonRecord(body.config) && Array.isArray(body.config.tools)) return body.config.tools;
+  return undefined;
+}
+
+function flattenedTools(tools: JsonValue[]): JsonValue[] {
   return tools.flatMap((tool) => {
+    if (isJsonRecord(tool) && Array.isArray(tool.functionDeclarations)) {
+      return tool.functionDeclarations;
+    }
+    return [tool];
+  });
+}
+
+function namesForTools(tools: JsonValue[]): string[] {
+  return flattenedTools(tools).flatMap((tool) => {
     const normalized = normalizedTool(tool);
     return isJsonRecord(normalized) && isString(normalized.name) ? [normalized.name] : [];
   });
@@ -210,6 +330,13 @@ export function toolNamesHash(toolNames: readonly string[]): string {
 
 function isOpenAiPayload(request: JsonRecord, provider: string | undefined): boolean {
   const normalized = provider?.toLowerCase() ?? "";
+  if (
+    normalized.includes("anthropic") ||
+    normalized.includes("google") ||
+    normalized.includes("gemini")
+  ) {
+    return false;
+  }
   return (
     normalized.includes("openai") ||
     normalized.includes("codex") ||
@@ -218,13 +345,27 @@ function isOpenAiPayload(request: JsonRecord, provider: string | undefined): boo
     (Array.isArray(request.messages) &&
       request.messages.some(
         (message) =>
-          isJsonRecord(message) && (message.role === "system" || message.role === "developer"),
+          isJsonRecord(message) &&
+          !isAnthropicEffortMarker(message) &&
+          (message.role === "system" || message.role === "developer"),
       ))
+  );
+}
+
+function isGooglePayload(request: JsonRecord, provider: string | undefined): boolean {
+  const normalized = provider?.toLowerCase() ?? "";
+  return (
+    normalized.includes("google") ||
+    normalized.includes("gemini") ||
+    "contents" in request ||
+    "systemInstruction" in request ||
+    (isJsonRecord(request.config) && "systemInstruction" in request.config)
   );
 }
 
 function textContent(value: JsonValue | undefined): string {
   if (isString(value)) return value;
+  if (isJsonRecord(value) && Array.isArray(value.parts)) return textContent(value.parts);
   if (!Array.isArray(value)) return "";
   return value
     .map((block) => {
@@ -236,9 +377,12 @@ function textContent(value: JsonValue | undefined): string {
 }
 
 export function systemText(payload: JsonValue): string {
-  const request = isJsonRecord(payload) ? payload : {};
-  const system = request.system ?? request.instructions;
-  if (isString(system) || Array.isArray(system)) return textContent(system);
+  const request = payloadBody(payload);
+  const system = payloadSystem(request);
+  if (system !== undefined) {
+    const text = textContent(system);
+    if (text.length > 0 || isString(system) || Array.isArray(system)) return text;
+  }
 
   const messages = Array.isArray(request.messages) ? request.messages : [];
   return messages
@@ -253,8 +397,8 @@ export function systemText(payload: JsonValue): string {
 }
 
 export function providerPrefixMetricsFromPayload(payload: JsonValue): ProviderPrefixMetrics {
-  const request: JsonRecord = isJsonRecord(payload) ? payload : {};
-  const tools = Array.isArray(request.tools) ? request.tools : [];
+  const request = payloadBody(payload);
+  const tools = flattenedTools(payloadTools(request) ?? []);
   const normalizedTools = tools.map(normalizedTool);
   return {
     systemTokens: Math.ceil(systemText(payload).length / 4),
@@ -292,17 +436,18 @@ export function changedSystemRegions(
 }
 
 export function cacheableSegments(payload: JsonValue, provider?: string): SegmentSnapshot {
-  const request: JsonRecord = isJsonRecord(payload) ? payload : {};
+  const request = payloadBody(payload);
   const collected: Array<{ kind: SegmentKind; value: JsonValue }> = [];
   const openAi = isOpenAiPayload(request, provider);
-  const system = request.system ?? request.instructions;
+  const google = isGooglePayload(request, provider);
+  const system = payloadSystem(request);
   if (Array.isArray(system)) {
     for (const block of system) collected.push({ kind: "system", value: block });
   } else if (system !== undefined) {
     collected.push({ kind: "system", value: system });
   }
 
-  const tools = Array.isArray(request.tools) ? request.tools : undefined;
+  const tools = payloadTools(request);
   if (tools) {
     for (const tool of tools) collected.push({ kind: "tools", value: tool });
   }
@@ -311,7 +456,9 @@ export function cacheableSegments(payload: JsonValue, provider?: string): Segmen
   if (Array.isArray(request.messages)) messages = request.messages;
   else if (Array.isArray(request.input)) messages = request.input;
   else if (request.input !== undefined) messages = [request.input];
+  else if (Array.isArray(request.contents)) messages = request.contents;
   for (const message of messages) {
+    if (isAnthropicEffortMarker(message)) continue;
     const kind =
       openAi && isJsonRecord(message) && (message.role === "system" || message.role === "developer")
         ? "system"
@@ -320,18 +467,16 @@ export function cacheableSegments(payload: JsonValue, provider?: string): Segmen
   }
 
   let cacheable = collected;
-  if (!openAi) {
+  if (!openAi && !google) {
     let lastBreakpoint = -1;
-    const rawSegments: JsonValue[] = [];
-    if (Array.isArray(system)) rawSegments.push(...system);
-    else if (system !== undefined) rawSegments.push(system);
-    if (tools) rawSegments.push(...tools);
-    rawSegments.push(...messages);
-    for (let index = 0; index < rawSegments.length; index += 1) {
-      if (hasCacheBreakpoint(rawSegments[index])) lastBreakpoint = index;
+    for (let index = 0; index < collected.length; index += 1) {
+      if (hasCacheBreakpoint(collected[index].value)) lastBreakpoint = index;
     }
     cacheable = collected.slice(0, lastBreakpoint + 1);
   }
+
+  const breakpointTtls: string[] = [];
+  for (const item of cacheable) collectBreakpointTtls(item.value, breakpointTtls);
 
   const capped = cacheable.length > MAX_SEGMENTS;
   const segments = cacheable
@@ -342,6 +487,7 @@ export function cacheableSegments(payload: JsonValue, provider?: string): Segmen
     capped,
     truncatedHashes: segments.filter((segment) => segment.hashTruncated).length,
     toolNames: tools ? namesForTools(tools) : [],
+    breakpointTtls,
   };
 }
 
@@ -608,7 +754,7 @@ export default function cacheProbe(pi: ExtensionAPI): void {
       const linkage = requestLinker.begin(stream);
       if (linkage.overlap) notes.push("overlapping-request");
       const cacheMetadata = cachePayloadMetadata(payload);
-      appendRecord({
+      const record: ProbeRecord = {
         ts: new Date().toISOString(),
         type: "prefix",
         probeInstance,
@@ -631,7 +777,9 @@ export default function cacheProbe(pi: ExtensionAPI): void {
         segmentsRemoved: attribution.segmentsRemoved,
         approxPrefixChars: snapshot.segments.reduce((total, segment) => total + segment.chars, 0),
         note: notes.join("; ") || null,
-      });
+      };
+      if (snapshot.breakpointTtls.length > 0) record.breakpointTtls = snapshot.breakpointTtls;
+      appendRecord(record);
       previousByLane.set(laneKey, snapshot.segments);
       modelByStream.set(stream, model);
     });

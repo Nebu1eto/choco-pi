@@ -60,6 +60,7 @@ import {
 import {
   buildAgentPrompt,
   buildReadOnlySideConversationPrompt,
+  buildSubagentRuntimeContext,
   type AgentIdentityAnchor,
   type PromptExtras,
   type ToolSurface,
@@ -67,6 +68,7 @@ import {
 import { preloadSkills } from "../skill-loader.ts";
 import type { AgentConfig, SubagentType, ThinkingLevel } from "../types.ts";
 import { isString } from "../value-guards.ts";
+import { createSubagentCacheTtlExtension } from "./cache-ttl-bridge.ts";
 import {
   extensionCanonicalNames,
   parseExtensionsSpec,
@@ -247,6 +249,7 @@ export interface PreparedChildSession {
   session: AgentSession;
   childCompaction: ReturnType<typeof createChildCompactionBridge>;
   scratchNotice: string | undefined;
+  runtimeContext?: string;
 }
 
 interface LoadedChildContext {
@@ -269,6 +272,7 @@ interface LoadedChildContext {
   composePrompt: (surface: ToolSurface) => string;
   getSystemPrompt: () => string;
   setSystemPrompt: (value: string) => void;
+  runtimeContext: string | undefined;
 }
 
 export async function prepareAgentResourceLoader(
@@ -336,7 +340,8 @@ export async function prepareAgentResourceLoader(
   const extras: PromptExtras = {};
   const parentSessionId = ctx.sessionManager?.getSessionId?.();
   const scratchDir = parentSessionId ? scratchDirForSession(parentSessionId) : undefined;
-  if (parentSessionId) extras.scratchLine = scratchPromptLine(parentSessionId);
+  const scratchLine = parentSessionId ? scratchPromptLine(parentSessionId) : undefined;
+  if (scratchLine) extras.scratchLine = scratchLine;
   if (options.worktreeBase) extras.worktreeBase = options.worktreeBase;
   if (options.readOnly) extras.readOnly = true;
   if (options.identity !== undefined) {
@@ -348,6 +353,16 @@ export async function prepareAgentResourceLoader(
   const mainSessionFork = options.mainSessionFork;
   if (mainSessionFork && !options.readOnly)
     throw new Error("Main-session forks are restricted to read-only side conversations.");
+  const runtimeContext =
+    mainSessionFork || options.resumeSessionFile
+      ? undefined
+      : buildSubagentRuntimeContext({
+          cwd: effectiveCwd,
+          env,
+          scratchLine,
+          worktreeBase: options.worktreeBase,
+          identity: extras.identity,
+        });
   const promptConfig = mainSessionFork ? undefined : (agentConfig ?? fallbackAgentConfig(type));
   const composePrompt = (surface: ToolSurface): string =>
     promptConfig === undefined
@@ -466,6 +481,15 @@ export async function prepareAgentResourceLoader(
             },
           ]),
       ...(childCompaction ? [childCompaction.extension] : []),
+      ...(!options.resumeSessionFile && !options.mainSessionFork
+        ? [
+            {
+              name: "subagent-cache-ttl",
+              hidden: true,
+              factory: createSubagentCacheTtlExtension(),
+            },
+          ]
+        : []),
     ],
     noSkills,
     noPromptTemplates: true,
@@ -524,6 +548,7 @@ export async function prepareAgentResourceLoader(
     setSystemPrompt: (value: string) => {
       systemPrompt = value;
     },
+    runtimeContext,
   };
 }
 
@@ -631,6 +656,7 @@ export async function createAndBindChildSession(
     composePrompt,
     getSystemPrompt,
     setSystemPrompt,
+    runtimeContext,
   } = loaded;
 
   const locked = agentConfig?.modelLocked === true;
@@ -828,5 +854,5 @@ export async function createAndBindChildSession(
 
   options.onSessionCreated?.(session);
 
-  return { session, childCompaction, scratchNotice };
+  return { session, childCompaction, scratchNotice, runtimeContext };
 }

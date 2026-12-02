@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { memoizedImport } from "../../memoized-import.ts";
-import type { BoundaryValue } from "../boundary.ts";
+import { isFunctionValue, isObjectValue, isStringValue, type BoundaryValue } from "../boundary.ts";
 import type { CodeModeHostClient } from "./host-client.ts";
 import type {
   CodeModeToolDefinition,
@@ -62,11 +62,17 @@ export interface CodeModeToolProvider {
 
 export class CodeModeProviderId {}
 
+interface PromptToolsLock {
+  owner: string | undefined;
+  tools: CodeModeToolDefinition[];
+}
+
 export class SharedCodeModeRuntime {
   readonly providers = new Map<CodeModeProviderId, CodeModeToolProvider>();
   private clientPromise: Promise<CodeModeHostClient> | undefined;
   private clientStartupAbort: AbortController | undefined;
   private customPromptToolsSnapshot: CodeModeToolDefinition[] | undefined;
+  private promptToolsLock: PromptToolsLock | undefined;
   private promptSectionSnapshot: string | undefined;
   private registeredToolsSnapshot: readonly AgentTool[] | undefined;
 
@@ -96,21 +102,29 @@ export class SharedCodeModeRuntime {
   refreshPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
     const tools = this.collectProviderTools(ctx);
     this.customPromptToolsSnapshot = tools.filter(isCustomTool);
-    return tools;
+    this.promptToolsLock = { owner: readPromptOwner(ctx), tools };
+    return [...tools];
   }
 
   resetPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
     this.promptSectionSnapshot = undefined;
-    this.registeredToolsSnapshot = undefined;
-    return this.refreshPromptTools(ctx);
+    this.promptToolsLock = undefined;
+    const tools = this.collectProviderTools(ctx);
+    this.customPromptToolsSnapshot = tools.filter(isCustomTool);
+    return tools;
   }
 
   collectPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
+    const owner = readPromptOwner(ctx);
+    const lock = this.promptToolsLock;
+    if (lock && lock.owner === owner) return [...lock.tools];
     if (!this.customPromptToolsSnapshot) return this.refreshPromptTools(ctx);
     const liveProgrammaticTools = this.collectProviderTools(ctx).filter(
       (tool) => !isCustomTool(tool),
     );
-    return [...liveProgrammaticTools, ...this.customPromptToolsSnapshot];
+    const tools = [...liveProgrammaticTools, ...this.customPromptToolsSnapshot];
+    this.promptToolsLock = { owner, tools };
+    return [...tools];
   }
 
   setPromptSection(section: string): void {
@@ -224,6 +238,16 @@ export class SharedCodeModeRuntime {
 
 function isCustomTool(tool: CodeModeToolDefinition): boolean {
   return "command" in tool;
+}
+
+function readPromptOwner(ctx?: BoundaryValue): string | undefined {
+  if (!ctx || !isObjectValue(ctx) || !("sessionManager" in ctx)) return undefined;
+  const manager = ctx.sessionManager;
+  if (!manager || !isObjectValue(manager) || !("getSessionId" in manager)) return undefined;
+  const getSessionId = manager.getSessionId;
+  if (!isFunctionValue(getSessionId)) return undefined;
+  const value: unknown = getSessionId.call(manager);
+  return isStringValue(value) ? value : undefined;
 }
 
 function applyCustomPromptState(

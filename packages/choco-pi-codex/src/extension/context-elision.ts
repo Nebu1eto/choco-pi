@@ -76,12 +76,9 @@ export function eligibleToolResultChars(message: AgentMessage): number {
 }
 
 export function elideToolResults(messages: readonly AgentMessage[], cut: number): AgentMessage[] {
-  const ordinals = assignTurnOrdinals(messages);
-  const oldestKeptTurn = (ordinals.at(-1) ?? 0) - ELISION_KEEP_TURNS + 1;
   return messages.map((message, index) => {
     const copy = { ...message };
-    if (index >= cut || (ordinals[index] ?? 0) >= oldestKeptTurn || message.role !== "toolResult")
-      return copy;
+    if (index >= cut || message.role !== "toolResult") return copy;
     const text = toolResultText(message);
     if (!text) return copy;
     const replacement = tombstone(message.toolName, text);

@@ -27,8 +27,15 @@ export interface LazyToolRegistration {
 }
 
 export function registerTools(activation: ExtensionActivation): LazyToolRegistration {
-  const { pi, runtime, astGrepClient, cacheManager, getLensFlag, captureLspStatusRepaint } =
-    activation;
+  const {
+    pi,
+    runtime,
+    astGrepClient,
+    cacheManager,
+    codeExplorationGate: gate,
+    getLensFlag,
+    captureLspStatusRepaint,
+  } = activation;
   const alwaysActiveTools = [
     createLensDiagnosticsTool(
       cacheManager,
@@ -159,6 +166,7 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
   );
 
   const compactToolLineEnabled = getLensFlag("lens-compact-tool-line") === true;
+  for (const tool of [...alwaysActiveTools, ...lazyTools]) gate.instrument(tool);
   const toolsToRegister = [...alwaysActiveTools, activateToolsTool, ...lazyTools];
   for (const tool of compactToolLineEnabled
     ? // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.

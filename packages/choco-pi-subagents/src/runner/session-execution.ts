@@ -33,7 +33,7 @@ export async function executeChildSession(
   options: RunOptions,
   prepared: PreparedChildSession,
 ): Promise<RunResult> {
-  const { session, childCompaction, scratchNotice } = prepared;
+  const { session, childCompaction, scratchNotice, runtimeContext } = prepared;
   const maxTurns = resolveAgentMaxTurns(type, options.maxTurns);
 
   let currentMessageText = "";
@@ -70,9 +70,11 @@ export async function executeChildSession(
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
   const effectivePrompt = buildEffectivePrompt(ctx, prompt, options);
-  const promptWithNotice = scratchNotice
-    ? `${scratchNotice}\n\n${effectivePrompt}`
-    : effectivePrompt;
+  const promptParts: string[] = [];
+  if (!options.resumeSessionFile && runtimeContext) promptParts.push(runtimeContext);
+  if (scratchNotice) promptParts.push(scratchNotice);
+  promptParts.push(effectivePrompt);
+  const promptWithNotice = promptParts.join("\n\n");
 
   const startLen = session.messages.length;
   const stopChildAdoptions = childCompaction?.onAdoption((info) => options.onCompaction?.(info));

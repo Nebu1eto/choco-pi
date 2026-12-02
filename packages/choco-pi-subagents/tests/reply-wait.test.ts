@@ -5,7 +5,7 @@ import { arr, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import { type AgentMessageToolContext, deliverAgentMessage } from "../src/agent-message.ts";
 import { formatAgentMessage, parseAgentMessage } from "../src/messaging.ts";
-import { buildAgentPrompt } from "../src/prompts.ts";
+import { buildAgentPrompt, buildSubagentRuntimeContext } from "../src/prompts.ts";
 import type { SubagentJournalData } from "../src/revival-journal.ts";
 import { createScopedSubagentTreeTool } from "../src/subagent-tree.ts";
 import type { AgentRecord } from "../src/types.ts";
@@ -679,7 +679,15 @@ test("spawned children receive a static identity anchor naming themselves, their
       "PARENT",
       { identity: { ...nested, maxDepth: 3 } },
     );
-    const context = /<sub_agent_context>([\s\S]*?)<\/sub_agent_context>/.exec(prompt)?.[1] ?? "";
+    assert.equal(prompt.includes(nested.agentId), false);
+    assert.equal(prompt.includes(nested.alias), false);
+    const runtime = buildSubagentRuntimeContext({
+      cwd: "/work",
+      env: { isGitRepo: false, branch: "", platform: "darwin" },
+      identity: { ...nested, maxDepth: 3 },
+    });
+    const context =
+      /<subagent_runtime_context>([\s\S]*?)<\/subagent_runtime_context>/.exec(runtime)?.[1] ?? "";
     assert.match(
       context,
       new RegExp(

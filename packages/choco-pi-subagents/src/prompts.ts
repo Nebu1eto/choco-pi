@@ -119,9 +119,48 @@ export interface PromptExtras {
   identity?: AgentIdentityAnchor;
 }
 
+export interface SubagentRuntimeContextInput {
+  cwd: string;
+  env: EnvInfo;
+  scratchLine?: string;
+  worktreeBase?: string;
+  identity?: AgentIdentityAnchor;
+}
+
+export function buildSubagentRuntimeContext(input: SubagentRuntimeContextInput): string {
+  const sections: string[] = [];
+  if (input.identity !== undefined) {
+    sections.push(buildIdentityAnchor(input.identity));
+  }
+  const envLines = [`Working directory: ${input.cwd}`];
+  if (input.env.isGitRepo && input.env.branch) {
+    envLines.push(`Branch: ${input.env.branch}`);
+  }
+  if (input.worktreeBase) {
+    envLines.push(`Worktree base: ${input.worktreeBase}`);
+    envLines.push(
+      `Work only inside ${input.cwd} — never in ${input.worktreeBase}, even if other instructions name that path as your working directory.`,
+    );
+  }
+  if (input.scratchLine) {
+    envLines.push(input.scratchLine);
+  }
+  sections.push(envLines.join("\n"));
+  return `<subagent_runtime_context>\n${sections.join("\n\n")}\n</subagent_runtime_context>`;
+}
+
+const CODE_MODE_TOOLS_BLOCK_RE = /\n*(?:^<code_mode_tools>[\s\S]*?<\/code_mode_tools>[ \t]*\n*)+/gm;
+
+function stripCodeModeToolsBlock(prompt: string): string {
+  if (!prompt.includes("<code_mode_tools>")) return prompt;
+  return prompt.replace(CODE_MODE_TOOLS_BLOCK_RE, (match, offset: number, source: string) =>
+    offset === 0 || offset + match.length === source.length ? "" : "\n\n",
+  );
+}
+
 export function buildAgentPrompt(
   config: AgentConfig,
-  cwd: string,
+  _cwd: string,
   env: EnvInfo,
   parentSystemPrompt?: string,
   extras?: PromptExtras,
@@ -129,14 +168,13 @@ export function buildAgentPrompt(
   const activeAgentTag = `<active_agent name="${config.name}"/>\n\n`;
 
   const envBlock = `# Environment
-Working directory: ${cwd}
-${env.isGitRepo ? `Git repository: yes\nBranch: ${env.branch}` : "Not a git repository"}
-Platform: ${env.platform}${extras?.scratchLine ? `\n${extras.scratchLine}` : ""}`;
+${env.isGitRepo ? "Git repository: yes" : "Not a git repository"}
+Platform: ${env.platform}`;
 
   const worktreeBlock = extras?.worktreeBase
     ? `\n\n<worktree_isolation>
-Your working directory is an isolated git worktree copy of ${extras.worktreeBase}.
-Work only inside it — never in ${extras.worktreeBase}, even if other instructions name that path as your working directory.
+Your working directory is an isolated git worktree.
+Work only inside your assigned working directory — never in the base repository, even if other instructions name that path as your working directory.
 </worktree_isolation>`
     : "";
 
@@ -153,16 +191,16 @@ Work only inside it — never in ${extras.worktreeBase}, even if other instructi
     extraSections.push(READ_ONLY_SIDE_CONVERSATION_BLOCK);
   }
   const extrasSuffix = extraSections.length > 0 ? "\n\n" + extraSections.join("\n") : "";
-  const anchor = extras?.identity === undefined ? undefined : buildIdentityAnchor(extras.identity);
 
   if (config.promptMode === "append") {
-    const identity = parentSystemPrompt || genericBase;
+    const identity =
+      (parentSystemPrompt ? stripCodeModeToolsBlock(parentSystemPrompt) : "") || genericBase;
     const toolLines = buildToolGuidance(extras?.toolSurface ?? DEFAULT_TOOL_SURFACE)
       .map((line) => `- ${line}\n`)
       .join("");
 
     const bridge = `<sub_agent_context>
-You are operating as a sub-agent invoked to handle a specific task.${anchor === undefined ? "" : `\n${anchor}`}
+You are operating as a sub-agent invoked to handle a specific task.
 ${toolLines}- Make independent tool calls in parallel
 - Use absolute file paths
 - Do not use emojis
@@ -189,7 +227,7 @@ ${toolLines}- Make independent tool calls in parallel
   const replaceHeader = `You are a pi coding agent sub-agent.
 You have been invoked to handle a specific task autonomously.
 
-${envBlock}${anchor === undefined ? "" : `\n\n<sub_agent_context>\n${anchor}\n</sub_agent_context>`}`;
+${envBlock}`;
 
   return (
     activeAgentTag + replaceHeader + worktreeBlock + "\n\n" + config.systemPrompt + extrasSuffix

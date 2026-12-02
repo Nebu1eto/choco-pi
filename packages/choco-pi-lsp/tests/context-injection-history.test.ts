@@ -1,18 +1,43 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
-import { runInNewContext } from "node:vm";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   normalizeContext,
   type Message,
   type Model,
   type UserMessage,
 } from "@earendil-works/pi-ai";
+import type {
+  AgentEndEvent,
+  BeforeAgentStartEventResult,
+  ContextEventResult,
+  ExtensionContext,
+  SessionEntry,
+  TurnEndEvent,
+  TurnStartEvent,
+} from "@earendil-works/pi-coding-agent";
+import { CacheManager } from "../clients/cache-manager.ts";
 import {
   ContextInjectionHistory,
   type ContextInjectionMessage,
 } from "../clients/context-injection-history.ts";
+import { createDefaultHostPorts } from "../clients/host-ports.ts";
+import { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
+import {
+  INJECTED_ADVISORIES_CUSTOM_TYPE,
+  registerContextHook,
+  SESSION_GUIDANCE_CUSTOM_TYPE,
+  type ContextHookContext,
+  type ContextHookPi,
+} from "../extension/context-hook.ts";
+import {
+  registerTurnHooks,
+  type AgentEndHookContext,
+  type TurnHooksPi,
+} from "../extension/turn-hooks.ts";
 import { buildRequestBody } from "../../choco-pi-codex/src/providers/openai-codex/request-body.ts";
 import { buildCachedWebSocketRequestBody } from "../../choco-pi-codex/src/providers/openai-codex/websocket-continuation.ts";
 import { createInitialAssistantMessage } from "../../choco-pi-codex/src/providers/openai-codex/types.ts";
@@ -23,46 +48,376 @@ const user = (content: string, timestamp = 1): UserMessage => ({
   timestamp,
 });
 
-test("the actual context handler retains delivered guidance when a findings collector fails", async () => {
-  const source = readFileSync(new URL("../extension/context-hook.ts", import.meta.url), "utf8");
-  const start = source.indexOf("    async (\n      event: { messages?");
-  assert.ok(start >= 0);
-  const end = source.indexOf("\n  );", start);
-  assert.ok(end > start);
-  const callback = source.slice(start, end).trim().replace(/,$/, "");
-  let fail = false;
-  let guidancePending = true;
-  const errors: string[] = [];
-  const history = new ContextInjectionHistory<ContextInjectionMessage>();
-  const handler = runInNewContext(stripTypeScriptTypes(`(${callback})`), {
+class ThrowingCacheManager extends CacheManager {
+  failReads = false;
+
+  override readCache<T>(name: string, cwd: string) {
+    if (this.failReads && name === "turn-end-findings") {
+      throw new Error("collector failed");
+    }
+    return super.readCache<T>(name, cwd);
+  }
+}
+
+function createContextHarness(options: {
+  cwd: string;
+  sessionId?: string;
+  branch?: SessionEntry[];
+  cacheManager?: CacheManager;
+}) {
+  const history = new ContextInjectionHistory<{ role: string; content: unknown }>();
+  const cacheManager = options.cacheManager ?? new CacheManager();
+  const runtime = new RuntimeCoordinator();
+  let sendMessageCalls = 0;
+
+  interface ContextEventMap {
+    session_compact: (event: { type: "session_compact" }, ctx: ContextHookContext) => void;
+    session_tree: (event: { type: "session_tree" }, ctx: ContextHookContext) => void;
+    before_agent_start: (
+      event: { type: "before_agent_start" },
+      ctx: ContextHookContext,
+    ) => BeforeAgentStartEventResult | undefined | Promise<BeforeAgentStartEventResult | undefined>;
+    context: (
+      event: { type: "context"; messages?: AgentMessage[] },
+      ctx: ContextHookContext,
+    ) => ContextEventResult | undefined | Promise<ContextEventResult | undefined>;
+  }
+  const contextHandlers: Partial<ContextEventMap> = {};
+  function onContextEvent<K extends keyof ContextEventMap>(
+    event: K,
+    handler: ContextEventMap[K],
+  ): () => void {
+    contextHandlers[event] = handler;
+    return () => {};
+  }
+
+  interface TurnEventMap {
+    turn_start: (event: TurnStartEvent, ctx: ExtensionContext) => void;
+    agent_end: (event: AgentEndEvent, ctx: AgentEndHookContext) => void | Promise<void>;
+    turn_end: (event: TurnEndEvent, ctx: ExtensionContext) => void | Promise<void>;
+  }
+  const turnHandlers: Partial<TurnEventMap> = {};
+  function onTurnEvent<K extends keyof TurnEventMap>(
+    event: K,
+    handler: TurnEventMap[K],
+  ): () => void {
+    turnHandlers[event] = handler;
+    return () => {};
+  }
+
+  const activationState = {
+    ownEventCtx: undefined,
+    renderInvalidator: undefined,
+    lensEnabled: true,
+    contextInjectionEnabled: true,
+    lensWidgetVisible: false,
+    mountedLensWidgetUi: undefined,
+    widgetMountFailureLogged: false,
+    pendingForkSnapshot: undefined,
+    pendingForkReadGuard: undefined,
+  };
+
+  let branch: SessionEntry[] = options.branch ?? [];
+  const contextPi: ContextHookPi = {
+    on: onContextEvent,
+    appendEntry: (customType, data) => {
+      branch = [
+        ...branch,
+        {
+          type: "custom",
+          id: `e-custom-${branch.length}`,
+          parentId: branch.at(-1)?.id ?? null,
+          timestamp: "2026-01-01T00:03:00.000Z",
+          customType,
+          data,
+        },
+      ];
+    },
+  };
+  registerContextHook({
+    pi: contextPi,
+    runtime,
     contextInjectionHistory: history,
-    activationState: { lensEnabled: true, contextInjectionEnabled: true },
-    getStableSessionId: () => "owner",
-    classifyCurrentSessionEmission: () => "primary",
-    observeCachePrefix: () => "unchanged",
-    observeCacheContext: () => {},
-    runtime: { turnIndex: 1 },
-    cacheManager: {},
-    dbg: (message: string) => errors.push(message),
-    isPlainUserPrompt: (message: ContextInjectionMessage) => message.role === "user",
-    consumeTurnEndFindings: () => {
-      if (fail) throw new Error("collector failed");
-    },
-    consumeSessionStartGuidance: () => {
-      if (!guidancePending) return;
-      guidancePending = false;
-      return { messages: [user("startup guidance")] };
-    },
-    consumeTestFindings: () => undefined,
-    consumeAgentNudge: () => undefined,
+    cacheManager,
+    activationState,
   });
-  const initial: ContextInjectionMessage[] = [user("task"), { role: "custom", content: "persona" }];
-  const first = await handler({ messages: initial }, { cwd: "/fixture" });
-  fail = true;
-  const next = [...initial, { role: "assistant", content: [] }, user("steer")];
-  const recovered = await handler({ messages: next }, { cwd: "/fixture" });
-  assert.deepEqual(recovered.messages, [...first.messages, ...next.slice(initial.length)]);
-  assert.ok(errors.some((message) => message.includes("collector failed")));
+
+  const turnPi: TurnHooksPi & { sendMessage: () => void } = {
+    on: onTurnEvent,
+    sendMessage: () => {
+      sendMessageCalls += 1;
+    },
+  };
+  registerTurnHooks({
+    pi: turnPi,
+    hostPorts: createDefaultHostPorts(),
+    runtime,
+    cacheManager,
+    activationState,
+    getLensFlag: () => false,
+    rememberOwnEventCtx: () => {},
+    updateLspStatus: () => {},
+    captureLspStatusRepaint: () => undefined,
+    mountLensWidget: () => false,
+  });
+
+  const sessionId = options.sessionId ?? "owner";
+  const makeCtx = (): ContextHookContext => ({
+    cwd: options.cwd,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getBranch: () => branch,
+    },
+  });
+
+  return {
+    history,
+    cacheManager,
+    setBranch(next: SessionEntry[]) {
+      branch = next;
+    },
+    getBranch: () => branch,
+    getSendMessageCalls: () => sendMessageCalls,
+    runBeforeAgentStart: async () => {
+      const handler = contextHandlers.before_agent_start;
+      assert.ok(handler);
+      return await handler({ type: "before_agent_start" }, makeCtx());
+    },
+    runContext: async (messages: AgentMessage[]) => {
+      const handler = contextHandlers.context;
+      assert.ok(handler);
+      return await handler({ type: "context", messages }, makeCtx());
+    },
+    runAgentEnd: async (messages: AgentMessage[]) => {
+      const handler = turnHandlers.agent_end;
+      assert.ok(handler);
+      await handler({ type: "agent_end", messages }, { cwd: options.cwd });
+    },
+    runSessionCompact: () => {
+      const handler = contextHandlers.session_compact;
+      assert.ok(handler);
+      handler({ type: "session_compact" }, makeCtx());
+    },
+    runSessionTree: () => {
+      const handler = contextHandlers.session_tree;
+      assert.ok(handler);
+      handler({ type: "session_tree" }, makeCtx());
+    },
+  };
+}
+
+test("the actual context handler retains delivered guidance when a findings collector fails", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "choco-pi-lsp-ctx-"));
+  try {
+    const cacheManager = new ThrowingCacheManager();
+    const harness = createContextHarness({ cwd, cacheManager });
+    cacheManager.writeCache("session-start-guidance", { content: "startup guidance" }, cwd);
+    const initial: AgentMessage[] = [
+      user("task"),
+      { role: "custom", customType: "persona", content: "persona", display: false, timestamp: 2 },
+    ];
+    const first = await harness.runContext(initial);
+    assert.ok(first?.messages);
+    assert.equal(first.messages.length, initial.length + 1);
+    cacheManager.failReads = true;
+    const next: AgentMessage[] = [
+      ...initial,
+      {
+        role: "assistant",
+        content: [],
+        api: "openai-codex-responses",
+        provider: "openai-codex",
+        model: "gpt-6-astra",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 3,
+      },
+      user("steer", 4),
+    ];
+    const recovered = await harness.runContext(next);
+    assert.ok(recovered?.messages);
+    assert.deepEqual(recovered.messages, [...first.messages, ...next.slice(initial.length)]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("agent_end on completion and retry preserves append-only prefix without waking idle agent", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "choco-pi-lsp-ctx-"));
+  try {
+    const harness = createContextHarness({ cwd });
+    harness.cacheManager.writeCache("session-start-guidance", { content: "startup guidance" }, cwd);
+
+    const beforeTurn1 = await harness.runBeforeAgentStart();
+    assert.equal(beforeTurn1?.message?.customType, SESSION_GUIDANCE_CUSTOM_TYPE);
+    assert.equal(beforeTurn1?.message?.display, false);
+
+    const guidanceMsg: AgentMessage = {
+      role: "custom",
+      customType: SESSION_GUIDANCE_CUSTOM_TYPE,
+      content: beforeTurn1!.message!.content,
+      display: false,
+      timestamp: 2,
+    };
+    harness.setBranch([
+      {
+        type: "custom_message",
+        id: "e-guidance",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        customType: SESSION_GUIDANCE_CUSTOM_TYPE,
+        content: beforeTurn1!.message!.content,
+        display: false,
+      },
+    ]);
+
+    const turn1Base: AgentMessage[] = [user("turn 1", 1), guidanceMsg];
+    harness.cacheManager.writeCache(
+      "turn-end-findings",
+      { content: "mid-turn finding", hasBlockers: false },
+      cwd,
+    );
+    const turn1Attempt1 = await harness.runContext(turn1Base);
+    assert.ok(turn1Attempt1?.messages);
+    assert.equal(turn1Attempt1.messages.length, 3);
+    assert.deepEqual(turn1Attempt1.messages.slice(0, 2), turn1Base);
+
+    await harness.runAgentEnd(turn1Attempt1.messages);
+    assert.equal(harness.getSendMessageCalls(), 0);
+
+    const turn1Retry = await harness.runContext(turn1Base);
+    assert.deepEqual(turn1Retry?.messages, turn1Attempt1.messages);
+
+    await harness.runAgentEnd(turn1Retry!.messages!);
+    assert.equal(harness.getSendMessageCalls(), 0);
+
+    const turn2Base: AgentMessage[] = [
+      ...turn1Base,
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "done" }],
+        api: "openai-codex-responses",
+        provider: "openai-codex",
+        model: "gpt-6-astra",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 3,
+      },
+      user("turn 2", 4),
+    ];
+    const turn2 = await harness.runContext(turn2Base);
+    assert.ok(turn2?.messages);
+    assert.deepEqual(
+      turn2.messages.slice(0, turn1Attempt1.messages.length),
+      turn1Attempt1.messages,
+    );
+    assert.deepEqual(turn2.messages.slice(turn1Attempt1.messages.length), turn2Base.slice(2));
+
+    const persisted = harness.getBranch().filter((entry) => entry.type === "custom");
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.customType, INJECTED_ADVISORIES_CUSTOM_TYPE);
+    const malformed: SessionEntry = {
+      type: "custom",
+      id: "e-malformed",
+      parentId: "e-custom-1",
+      timestamp: "2026-01-01T00:04:00.000Z",
+      customType: INJECTED_ADVISORIES_CUSTOM_TYPE,
+      data: { index: "2", messages: [null] },
+    };
+    const resumed = createContextHarness({ cwd, branch: [...harness.getBranch(), malformed] });
+    const resumedTurn2 = await resumed.runContext(turn2Base);
+    assert.deepEqual(resumedTurn2?.messages, turn2.messages);
+    assert.deepEqual(await resumed.runContext(turn2Base), resumedTurn2);
+
+    const diverged = createContextHarness({ cwd, branch: harness.getBranch() });
+    assert.equal(await diverged.runContext([user("rewritten"), ...turn2Base.slice(1)]), undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("session reload does not duplicate guidance and compaction resets cleanly", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "choco-pi-lsp-ctx-"));
+  try {
+    const harness = createContextHarness({ cwd });
+    harness.setBranch([
+      {
+        type: "custom_message",
+        id: "e-guidance",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        customType: SESSION_GUIDANCE_CUSTOM_TYPE,
+        content: "existing guidance",
+        display: false,
+      },
+    ]);
+    harness.cacheManager.writeCache(
+      "session-start-guidance",
+      { content: "reloaded guidance" },
+      cwd,
+    );
+
+    assert.equal(await harness.runBeforeAgentStart(), undefined);
+    assert.equal(await harness.runContext([user("after reload")]), undefined);
+
+    harness.cacheManager.writeCache(
+      "turn-end-findings",
+      { content: "ephemeral finding", hasBlockers: false },
+      cwd,
+    );
+    const withFinding = await harness.runContext([user("before compact")]);
+    assert.equal(withFinding?.messages?.length, 2);
+
+    harness.runSessionCompact();
+    assert.equal(await harness.runContext([user("after compact")]), undefined);
+
+    harness.setBranch([
+      {
+        type: "custom_message",
+        id: "e-guidance",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        customType: SESSION_GUIDANCE_CUSTOM_TYPE,
+        content: "old guidance",
+        display: false,
+      },
+      {
+        type: "message",
+        id: "e-kept",
+        parentId: "e-guidance",
+        timestamp: "2026-01-01T00:01:00.000Z",
+        message: user("kept"),
+      },
+      {
+        type: "compaction",
+        id: "e-compact",
+        parentId: "e-kept",
+        timestamp: "2026-01-01T00:02:00.000Z",
+        summary: "summary",
+        firstKeptEntryId: "e-kept",
+        tokensBefore: 1000,
+      },
+    ]);
+    const afterCompaction = await harness.runBeforeAgentStart();
+    assert.equal(afterCompaction?.message?.customType, SESSION_GUIDANCE_CUSTOM_TYPE);
+    assert.equal(afterCompaction?.message?.display, false);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test("consumed startup guidance remains in the exact serialized native continuation prefix", () => {

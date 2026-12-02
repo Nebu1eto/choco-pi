@@ -12,6 +12,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE } from "../src/adapter/compaction/request-shrink.ts";
 import {
+  isAdapterRuntime,
+  resolveCodexRuntimePlan,
+} from "../src/adapter/activation/runtime-plan.ts";
+import {
   assignTurnOrdinals,
   computeCut,
   eligibleToolResultChars,
@@ -119,7 +123,7 @@ test("request copies preserve pairing, non-text blocks, last two turns and input
   const original = structuredClone(messages);
   for (const message of messages) Object.freeze(message);
   Object.freeze(messages);
-  const rewritten = elideToolResults(messages, 999);
+  const rewritten = elideToolResults(messages, cutFor(messages));
   assert.deepEqual(messages, original);
   rewritten.forEach((message, index) => assert.notEqual(message, messages[index]));
   assert.deepEqual(rewritten.slice(2), messages.slice(2));
@@ -139,10 +143,14 @@ test("request copies preserve pairing, non-text blocks, last two turns and input
   assert.ok(content.text.length < 6_000);
   assert.deepEqual(elideToolResults(messages, 0), messages);
   assert.equal(cutFor([user("only"), result(text)]), 0);
-  assert.deepEqual(elideToolResults([user("only"), result(text)], 999), [
-    user("only"),
-    result(text),
-  ]);
+});
+
+test("an unchanged cut keeps earlier request messages identical as turns append", () => {
+  const messages = history();
+  const before = elideToolResults(messages, 4);
+  const after = elideToolResults([...messages, user("next")], 4);
+  assert.deepEqual(after.slice(0, messages.length), before);
+  assert.notDeepEqual(before[3], messages[3]);
 });
 
 test("giant single lines retain their beginning and ending without defeating elision", () => {
@@ -389,6 +397,26 @@ test("inactive runtimes bypass context elision and cut advancement", () => {
   const leaf = host.manager.getLeafEntry();
   host.invoke("turn_start");
   assert.equal(host.manager.getLeafEntry(), leaf);
+});
+
+test("non-Codex prompt-cached adapter providers never elide or advance the cut", () => {
+  for (const model of [
+    { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-4-5" },
+    { provider: "google", api: "google-generative-ai", id: "gemini-2.5-pro" },
+    { provider: "xai", api: "openai-responses", id: "grok-4" },
+  ]) {
+    const host = harness();
+    for (const message of history()) host.manager.appendMessage(fixture(message));
+    host.activate();
+    host.invoke("turn_start");
+    host.ctx.model = fixture({ ...model, input: ["text"] });
+    assert.ok(isAdapterRuntime(resolveCodexRuntimePlan(host.ctx, host.runtime.state.config)));
+    assert.deepEqual(host.context(), host.manager.buildSessionContext().messages);
+    host.manager.appendMessage(fixture(user("next")));
+    const leaf = host.manager.getLeafEntry();
+    host.invoke("turn_start");
+    assert.equal(host.manager.getLeafEntry(), leaf);
+  }
 });
 
 test("message_end persists an observedAt-only usage-limit entry for openai sign-in", () => {

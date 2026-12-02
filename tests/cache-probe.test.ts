@@ -775,3 +775,255 @@ test("a dropped region is reported rather than silently ignored", () => {
   );
   assert.deepEqual(changedSystemRegions(before, withoutPolicy), ["writing-policy"]);
 });
+
+test("Anthropic moving cache_control and trailing effort marker report append, while mid-message mutation reports restart", () => {
+  const system = [
+    { type: "text", text: "system", cache_control: { type: "ephemeral", ttl: "1h" } },
+  ];
+  const tools = [{ name: "read", description: "Read", input_schema: { type: "object" } }];
+  const effortMarker = { role: "system", content: [], output_config: { effort: "high" } };
+
+  const turn1 = cacheableSegments(
+    {
+      system,
+      tools,
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: "first", cache_control: { type: "ephemeral" } }],
+        },
+        effortMarker,
+      ],
+    },
+    "anthropic",
+  );
+  const turn2 = cacheableSegments(
+    {
+      system,
+      tools,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "first" }] },
+        { role: "assistant", content: [{ type: "text", text: "reply" }] },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "second", cache_control: { type: "ephemeral", ttl: "5m" } },
+          ],
+        },
+        effortMarker,
+      ],
+    },
+    "anthropic",
+  );
+  const mutated = cacheableSegments(
+    {
+      system,
+      tools,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "edited" }] },
+        { role: "assistant", content: [{ type: "text", text: "reply" }] },
+        {
+          role: "user",
+          content: [{ type: "text", text: "second", cache_control: { type: "ephemeral" } }],
+        },
+        effortMarker,
+      ],
+    },
+    "anthropic",
+  );
+
+  assert.deepEqual(turn1.breakpointTtls, ["1h", "ephemeral"]);
+  assert.deepEqual(turn2.breakpointTtls, ["1h", "5m"]);
+  assert.deepEqual(
+    prefixAttribution({
+      previous: turn1.segments,
+      current: turn2.segments,
+      previousRegions: undefined,
+      currentRegions: {},
+      previousModel: "claude-opus-5",
+      currentModel: "claude-opus-5",
+    }),
+    {
+      firstDivergence: 3,
+      divergedKind: "message",
+      segmentsAdded: 2,
+      segmentsRemoved: 0,
+      state: "append",
+      systemRegions: [],
+      modelChanged: false,
+    },
+  );
+  assert.deepEqual(
+    prefixAttribution({
+      previous: turn1.segments,
+      current: mutated.segments,
+      previousRegions: undefined,
+      currentRegions: {},
+      previousModel: "claude-opus-5",
+      currentModel: "claude-opus-5",
+    }),
+    {
+      firstDivergence: 2,
+      divergedKind: "message",
+      segmentsAdded: 2,
+      segmentsRemoved: 0,
+      state: "restart",
+      systemRegions: [],
+      modelChanged: false,
+    },
+  );
+});
+
+test("Google Gemini payloads track segments across append and mutation", () => {
+  const tools = [
+    {
+      functionDeclarations: [{ name: "read", description: "Read", parameters: { type: "OBJECT" } }],
+    },
+  ];
+  const turn1 = cacheableSegments(
+    {
+      config: {
+        systemInstruction: { role: "user", parts: [{ text: "system prompt" }] },
+        tools,
+      },
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+    },
+    "google",
+  );
+  const turn2 = cacheableSegments(
+    {
+      config: {
+        systemInstruction: { role: "user", parts: [{ text: "system prompt" }] },
+        tools,
+      },
+      contents: [
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "model", parts: [{ text: "hi" }] },
+        { role: "user", parts: [{ text: "next" }] },
+      ],
+    },
+    "google",
+  );
+  const mutated = cacheableSegments(
+    {
+      systemInstruction: { role: "user", parts: [{ text: "changed system" }] },
+      tools,
+      contents: [
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "model", parts: [{ text: "hi" }] },
+        { role: "user", parts: [{ text: "next" }] },
+      ],
+    },
+    "google",
+  );
+
+  assert.equal(turn1.segments.length, 3);
+  assert.deepEqual(turn1.toolNames, ["read"]);
+  assert.equal(
+    systemText({
+      config: { systemInstruction: { role: "user", parts: [{ text: "system prompt" }] } },
+    }),
+    "system prompt",
+  );
+  assert.equal(
+    prefixAttribution({
+      previous: turn1.segments,
+      current: turn2.segments,
+      previousRegions: undefined,
+      currentRegions: {},
+      previousModel: "gemini-2.5-pro",
+      currentModel: "gemini-2.5-pro",
+    }).state,
+    "append",
+  );
+  const restart = prefixAttribution({
+    previous: turn1.segments,
+    current: mutated.segments,
+    previousRegions: undefined,
+    currentRegions: {},
+    previousModel: "gemini-2.5-pro",
+    currentModel: "gemini-2.5-pro",
+  });
+  assert.equal(restart.state, "restart");
+  assert.equal(restart.firstDivergence, 0);
+  assert.equal(restart.divergedKind, "system");
+});
+
+test("cache_control stripping ignores tool schema fields while preserving append across moved breakpoints", () => {
+  const system = [{ type: "text", text: "system", cache_control: { type: "ephemeral" } }];
+  const makeTools = (schemaType: string, withBreakpoint: boolean) => {
+    const base = {
+      name: "configure",
+      description: "Configure cache",
+      input_schema: {
+        type: "object",
+        properties: { cache_control: { type: schemaType } },
+      },
+    };
+    return withBreakpoint ? [{ ...base, cache_control: { type: "ephemeral" } }] : [base];
+  };
+
+  const turn1 = cacheableSegments(
+    {
+      system,
+      tools: makeTools("string", true),
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: "first", cache_control: { type: "ephemeral" } }],
+        },
+      ],
+    },
+    "anthropic",
+  );
+  const movedBreakpoint = cacheableSegments(
+    {
+      system,
+      tools: makeTools("string", false),
+      messages: [
+        { role: "user", content: [{ type: "text", text: "first" }] },
+        {
+          role: "user",
+          content: [{ type: "text", text: "second", cache_control: { type: "ephemeral" } }],
+        },
+      ],
+    },
+    "anthropic",
+  );
+  const mutatedSchema = cacheableSegments(
+    {
+      system,
+      tools: makeTools("number", false),
+      messages: [
+        { role: "user", content: [{ type: "text", text: "first" }] },
+        {
+          role: "user",
+          content: [{ type: "text", text: "second", cache_control: { type: "ephemeral" } }],
+        },
+      ],
+    },
+    "anthropic",
+  );
+
+  assert.equal(
+    prefixAttribution({
+      previous: turn1.segments,
+      current: movedBreakpoint.segments,
+      previousRegions: undefined,
+      currentRegions: {},
+      previousModel: "claude-opus-5",
+      currentModel: "claude-opus-5",
+    }).state,
+    "append",
+  );
+  const restart = prefixAttribution({
+    previous: turn1.segments,
+    current: mutatedSchema.segments,
+    previousRegions: undefined,
+    currentRegions: {},
+    previousModel: "claude-opus-5",
+    currentModel: "claude-opus-5",
+  });
+  assert.equal(restart.state, "restart");
+  assert.equal(restart.divergedKind, "tools");
+});

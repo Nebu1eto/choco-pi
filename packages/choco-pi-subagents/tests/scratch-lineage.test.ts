@@ -7,7 +7,7 @@ import test, { after, before } from "node:test";
 import { scratchDirFor, scratchEnv, scratchRootFor } from "@choco-pi/shared/scratch-path";
 import { registerAgents } from "../src/agent-types.ts";
 import { SUBAGENT_SCRATCH_ENTRY, runAgent } from "../src/agent-runner.ts";
-import { buildAgentPrompt } from "../src/prompts.ts";
+import { buildAgentPrompt, buildSubagentRuntimeContext } from "../src/prompts.ts";
 import { unregisterChildSessionId } from "../src/child-context.ts";
 import type { AgentConfig } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
@@ -40,7 +40,7 @@ function config(sessionDir: string): AgentConfig {
   };
 }
 
-test("the prompt builder places the scratch line in the environment block", () => {
+test("the runtime context builder places the scratch line outside the static system prompt", () => {
   const env = { isGitRepo: false, branch: "", platform: "darwin" };
   const base: AgentConfig = {
     name: "x",
@@ -50,11 +50,17 @@ test("the prompt builder places the scratch line in the environment block", () =
     systemPrompt: "body",
     promptMode: "replace",
   };
-  const withLine = buildAgentPrompt(base, "/w", env, undefined, {
+  const systemPrompt = buildAgentPrompt(base, "/w", env, undefined, {
     scratchLine: "Scratch directory: /tmp/choco-pi/r/",
   });
-  assert.match(withLine, /Platform: darwin\nScratch directory: \/tmp\/choco-pi\/r\/\n/);
-  assert.doesNotMatch(buildAgentPrompt(base, "/w", env), /Scratch directory/);
+  assert.doesNotMatch(systemPrompt, /Scratch directory/);
+  const runtimeWithLine = buildSubagentRuntimeContext({
+    cwd: "/w",
+    env,
+    scratchLine: "Scratch directory: /tmp/choco-pi/r/",
+  });
+  assert.match(runtimeWithLine, /Scratch directory: \/tmp\/choco-pi\/r\//);
+  assert.doesNotMatch(buildSubagentRuntimeContext({ cwd: "/w", env }), /Scratch directory/);
 });
 
 test("children and nested children share the root's scratch directory and learn of a change", async () => {
@@ -84,7 +90,7 @@ test("children and nested children share the root's scratch directory and learn 
         PI_ROOT_SESSION_ID: rootId,
         PI_SCRATCH_DIR: scratchDirFor(rootId),
       });
-      assert.ok(child.systemPrompt.includes(`Scratch directory: ${scratchDirFor(rootId)}\n`));
+      assert.equal(child.systemPrompt.includes("Scratch directory:"), false);
 
       const nestedCtx = { ...fixture.ctx, sessionManager: child.sessionManager };
       const nested = (
@@ -98,7 +104,7 @@ test("children and nested children share the root's scratch directory and learn 
       childIds.push(nestedId);
       try {
         assert.equal(scratchRootFor(nestedId, {}), rootId);
-        assert.ok(nested.systemPrompt.includes(`Scratch directory: ${scratchDirFor(rootId)}\n`));
+        assert.equal(nested.systemPrompt.includes("Scratch directory:"), false);
       } finally {
         nested.dispose();
       }

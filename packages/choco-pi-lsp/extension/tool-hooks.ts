@@ -5,6 +5,10 @@ import { handleToolCall } from "../clients/runtime-tool-call.ts";
 import { handleToolResult } from "../clients/runtime-tool-result.ts";
 import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import { logLatency } from "../clients/latency-logger.ts";
+import {
+  publishCodeExplorationGateMarker,
+  registerCodeExplorationPreflight,
+} from "../clients/code-exploration-gate.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { ensureLSPConfigInitialized } from "./process-state.ts";
 import { dbg, getStableSessionId } from "./shared.ts";
@@ -14,6 +18,7 @@ export function registerToolHooks(activation: ExtensionActivation): void {
     pi,
     runtime,
     cacheManager,
+    codeExplorationGate,
     activationState,
     getLensFlag,
     getLensFlagSource,
@@ -21,8 +26,30 @@ export function registerToolHooks(activation: ExtensionActivation): void {
     updateLspStatus,
     updateRuntimeIdentityFromCtx,
   } = activation;
+  const gateWarnings = new Map<string, string>();
+  const disposePreflight = registerCodeExplorationPreflight(pi.events, codeExplorationGate);
+  publishCodeExplorationGateMarker(codeExplorationGate);
+  pi.on("session_start", () => {
+    codeExplorationGate.reset();
+    gateWarnings.clear();
+  });
+  pi.on("session_shutdown", () => {
+    codeExplorationGate.reset();
+    gateWarnings.clear();
+    disposePreflight();
+  });
   pi.on("tool_call", async (event, ctx) => {
-    return handleToolCall({
+    const verdict = await codeExplorationGate.check({
+      toolName: event.toolName,
+      input: event.input,
+      cwd: ctx.cwd,
+    });
+    if (verdict.action === "block") return { block: true, reason: verdict.reason };
+    if (verdict.action === "warn") {
+      if (gateWarnings.size >= 256) gateWarnings.clear();
+      gateWarnings.set(event.toolCallId, verdict.reason);
+    }
+    const result = await handleToolCall({
       // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
       event: event as Parameters<typeof handleToolCall>[0]["event"],
       // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
@@ -36,6 +63,8 @@ export function registerToolHooks(activation: ExtensionActivation): void {
       updateLspStatus,
       resetLSPService,
     });
+    if (result) codeExplorationGate.recordEditBlocked(event.toolName, event.input, ctx.cwd);
+    return result;
   });
 
   // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
@@ -102,5 +131,11 @@ export function registerToolHooks(activation: ExtensionActivation): void {
     } finally {
       setAmbientAbortSignal(undefined);
     }
+  });
+  pi.on("tool_result", (event) => {
+    const warning = gateWarnings.get(event.toolCallId);
+    if (warning === undefined) return;
+    gateWarnings.delete(event.toolCallId);
+    return { content: [...event.content, { type: "text", text: warning }] };
   });
 }

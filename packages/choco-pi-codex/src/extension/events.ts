@@ -195,6 +195,10 @@ export function registerCodexEvents(
     }
     return elision;
   };
+  const elisionApplies = (ctx: ExtensionContext): boolean => {
+    const plan = resolveCodexRuntimePlan(ctx, state.config, state.executionMode);
+    return isAdapterRuntime(plan) && plan.effectiveOpenAICodex;
+  };
   const background = createCodexBackgroundIntegration({
     state,
     onInstalled: (sessionId, epoch) =>
@@ -411,7 +415,7 @@ export function registerCodexEvents(
     await guardOpaqueCheckpoint(ctx, fence.generation);
   });
   pi.on("turn_start", (_event, ctx) => {
-    if (!isAdapterRuntime(resolveCodexRuntimePlan(ctx, state.config, state.executionMode))) return;
+    if (!elisionApplies(ctx)) return;
     if (isNativeSteerPending(ctx.sessionManager.getSessionId())) return;
     const messages = buildSessionContext(ctx.sessionManager.getBranch()).messages.filter(
       (message) => !isProviderContextExcludedMessage(message),
@@ -543,10 +547,7 @@ export function registerCodexEvents(
   pi.on("context", (event, ctx) => {
     const messages = event.messages.filter((message) => !isProviderContextExcludedMessage(message));
     const elision = elisionFor(ctx.sessionManager.getSessionId());
-    if (
-      elision.cut > 0 &&
-      isAdapterRuntime(resolveCodexRuntimePlan(ctx, state.config, state.executionMode))
-    )
+    if (elision.cut > 0 && elisionApplies(ctx))
       return { messages: elideToolResults(messages, elision.cut) };
     return { messages };
   });
