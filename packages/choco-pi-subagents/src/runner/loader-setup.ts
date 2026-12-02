@@ -816,6 +816,13 @@ export async function createAndBindChildSession(
     }
   }
 
+  const activeBeforeBind = new Set(session.getActiveToolNames());
+  const inactiveBeforeBind = new Set(
+    session
+      .getAllTools()
+      .map((tool) => tool.name)
+      .filter((name) => !activeBeforeBind.has(name)),
+  );
   try {
     await session.bindExtensions({
       onError: (err) => {
@@ -852,6 +859,7 @@ export async function createAndBindChildSession(
       nestedToolNames,
       alwaysToolNames,
       searchLoaded: childToolScope.searchLoaded,
+      inactiveBeforeBind,
     });
     childToolScope.isReachable = isReachable;
     restrictSessionToolScope(session.sessionManager, isReachable);

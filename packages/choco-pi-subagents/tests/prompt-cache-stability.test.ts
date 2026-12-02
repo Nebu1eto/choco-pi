@@ -3,8 +3,16 @@ import test from "node:test";
 import {
   DefaultResourceLoader,
   SessionManager,
+  SettingsManager,
   type BeforeAgentStartEventResult,
+  type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import toolSearch from "../../../profile/extensions/tool-search.ts";
+import {
+  inChildSessionContext,
+  isChildSessionId,
+  runInChildSessionContext,
+} from "../src/child-context.ts";
 import { buildAgentPrompt, buildSubagentRuntimeContext } from "../src/prompts.ts";
 import {
   registerSubagentCacheTtlExtension,
@@ -15,6 +23,7 @@ import {
 } from "../src/runner/cache-ttl-bridge.ts";
 import {
   captureMainSessionFork,
+  createAndBindChildSession,
   prepareAgentResourceLoader,
   registerSubagentRuntimeContextReanchorExtension,
   type RuntimeContextReanchorContext,
@@ -304,4 +313,90 @@ test("subagent-runtime-context-reanchor injects once per compaction epoch withou
       display: false,
     },
   });
+});
+
+const MANAGER_SLOT = Symbol.for("pi-subagents:manager");
+
+async function withChildProbe(run: () => Promise<void>): Promise<void> {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, MANAGER_SLOT);
+  Object.defineProperty(globalThis, MANAGER_SLOT, {
+    configurable: true,
+    writable: true,
+    value: { isChildSessionContext: inChildSessionContext, isChildSessionId },
+  });
+  try {
+    await run();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, MANAGER_SLOT, previous);
+    else Reflect.deleteProperty(globalThis, MANAGER_SLOT);
+  }
+}
+
+test("tool-search registers no tools or handlers while loading a child session", async () => {
+  await withChildProbe(async () => {
+    const cwd = process.cwd();
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir: cwd,
+      settingsManager: SettingsManager.inMemory({}),
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      extensionFactories: [toolSearch],
+    });
+    await runInChildSessionContext(() => loader.reload());
+    const [extension] = loader.getExtensions().extensions;
+    assert.ok(extension);
+    assert.deepEqual([...extension.handlers.keys()], []);
+    assert.deepEqual([...extension.tools.keys()], []);
+  });
+});
+
+test("child tool scope keeps tools a session_start hook deactivated and admits pi-inactive built-ins", async () => {
+  const fixture = await createSdkFixture();
+  let childSession: Awaited<ReturnType<typeof createAndBindChildSession>>["session"] | undefined;
+  const codeMode: ExtensionFactory = (childPi) => {
+    childPi.on("session_start", () => {
+      childPi.setActiveTools(
+        childPi.getActiveTools().filter((name) => name !== "read" && name !== "bash"),
+      );
+    });
+  };
+  try {
+    await withChildProbe(async () => {
+      const options = {
+        pi: fixture.pi,
+        createResourceLoader: (opts: ConstructorParameters<typeof DefaultResourceLoader>[0]) =>
+          new DefaultResourceLoader({
+            ...opts,
+            noExtensions: true,
+            noSkills: true,
+            noPromptTemplates: true,
+            noThemes: true,
+            noContextFiles: true,
+            extensionFactories: [toolSearch, codeMode],
+          }),
+      };
+      const loaded = await prepareAgentResourceLoader(fixture.ctx, "general-purpose", options);
+      const prepared = await createAndBindChildSession(
+        fixture.ctx,
+        "general-purpose",
+        options,
+        loaded,
+      );
+      childSession = prepared.session;
+      await new Promise<void>((done) => {
+        setImmediate(done);
+      });
+      const active = prepared.session.getActiveToolNames();
+      assert.equal(active.includes("read"), false);
+      assert.equal(active.includes("bash"), false);
+      assert.equal(active.includes("grep"), true);
+    });
+  } finally {
+    childSession?.dispose();
+    fixture.session.dispose();
+  }
 });

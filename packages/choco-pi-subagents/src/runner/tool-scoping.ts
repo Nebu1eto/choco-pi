@@ -420,6 +420,7 @@ export function installExtensionToolScope(
     nestedToolNames: Set<string>;
     alwaysToolNames: Set<string>;
     searchLoaded?: ReadonlySet<string>;
+    inactiveBeforeBind?: ReadonlySet<string>;
   },
 ): (name: string) => boolean {
   const lean = leanSurfaceNames();
@@ -430,7 +431,17 @@ export function installExtensionToolScope(
   const inScope = (): Set<string> => toolScopeNames(scope, { applyLean: true });
   const reachable = (): Set<string> => toolScopeNames(scope, { applyLean: false });
 
-  const offered = new Set<string>();
+  const offered = new Set<string>(
+    session
+      .getAllTools()
+      .filter(
+        (tool) =>
+          (tool.exposure === "direct" || tool.exposure === "model-only") &&
+          session.getToolDefinition(tool.name)?.defaultActive !== false &&
+          ctx.inactiveBeforeBind?.has(tool.name) !== true,
+      )
+      .map((tool) => tool.name),
+  );
   const renarrow = () => {
     const allowed = inScope();
     const reach = reachable();

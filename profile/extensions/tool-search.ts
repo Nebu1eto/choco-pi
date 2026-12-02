@@ -40,6 +40,7 @@ function loadingForChildSession(): boolean {
 export default function toolSearch(pi: ExtensionAPI): void {
   publishLeanSurface();
   publishPrefixLock();
+  if (loadingForChildSession()) return;
   let scheduledImmediate: ReturnType<typeof setImmediate> | undefined;
   let leanSurfaceInitialized = false;
 
@@ -51,14 +52,12 @@ export default function toolSearch(pi: ExtensionAPI): void {
     );
   };
 
-  if (!loadingForChildSession()) {
-    pi.registerTool(
-      createToolSearchToolDefinition({
-        host: pi,
-        isAvailable: (name) => withoutUnavailableTools([name]).length === 1,
-      }),
-    );
-  }
+  pi.registerTool(
+    createToolSearchToolDefinition({
+      host: pi,
+      isAvailable: (name) => withoutUnavailableTools([name]).length === 1,
+    }),
+  );
 
   const computeLeanSurface = (): string[] => {
     const exposures = new Map<string, ToolExposure | undefined>(
