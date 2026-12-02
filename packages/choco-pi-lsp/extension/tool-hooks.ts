@@ -6,7 +6,7 @@ import { handleToolResult } from "../clients/runtime-tool-result.ts";
 import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import { logLatency } from "../clients/latency-logger.ts";
 import {
-  publishCodeExplorationGateMarker,
+  publishCodeExplorationGateActive,
   registerCodeExplorationPreflight,
 } from "../clients/code-exploration-gate.ts";
 import type { ExtensionActivation } from "./activation.ts";
@@ -28,7 +28,7 @@ export function registerToolHooks(activation: ExtensionActivation): void {
   } = activation;
   const gateWarnings = new Map<string, string>();
   const disposePreflight = registerCodeExplorationPreflight(pi.events, codeExplorationGate);
-  publishCodeExplorationGateMarker(codeExplorationGate);
+  const unpublishGate = publishCodeExplorationGateActive(codeExplorationGate);
   pi.on("session_start", () => {
     codeExplorationGate.reset();
     gateWarnings.clear();
@@ -37,12 +37,17 @@ export function registerToolHooks(activation: ExtensionActivation): void {
     codeExplorationGate.reset();
     gateWarnings.clear();
     disposePreflight();
+    unpublishGate();
   });
   pi.on("tool_call", async (event, ctx) => {
+    const generation = codeExplorationGate.generation;
+    const toolName = event.toolName;
+    const toolInput = event.input;
+    const callCwd = ctx.cwd;
     const verdict = await codeExplorationGate.check({
-      toolName: event.toolName,
-      input: event.input,
-      cwd: ctx.cwd,
+      toolName,
+      input: toolInput,
+      cwd: callCwd,
     });
     if (verdict.action === "block") return { block: true, reason: verdict.reason };
     if (verdict.action === "warn") {
@@ -63,7 +68,8 @@ export function registerToolHooks(activation: ExtensionActivation): void {
       updateLspStatus,
       resetLSPService,
     });
-    if (result) codeExplorationGate.recordEditBlocked(event.toolName, event.input, ctx.cwd);
+    if (result && codeExplorationGate.generation === generation)
+      codeExplorationGate.recordEditBlocked(toolName, toolInput, callCwd, generation);
     return result;
   });
 

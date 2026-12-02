@@ -832,7 +832,7 @@ test("Anthropic moving cache_control and trailing effort marker report append, w
     "anthropic",
   );
 
-  assert.deepEqual(turn1.breakpointTtls, ["1h", "ephemeral"]);
+  assert.deepEqual(turn1.breakpointTtls, ["1h", "5m"]);
   assert.deepEqual(turn2.breakpointTtls, ["1h", "5m"]);
   assert.deepEqual(
     prefixAttribution({
@@ -1026,4 +1026,84 @@ test("cache_control stripping ignores tool schema fields while preserving append
   });
   assert.equal(restart.state, "restart");
   assert.equal(restart.divergedKind, "tools");
+});
+
+test("breakpoint TTL collection ignores tool_use.input, tool schemas, and unrecognized TTLs", () => {
+  const noRealBreakpoints = cacheableSegments(
+    {
+      system: [{ type: "text", text: "system" }],
+      tools: [
+        {
+          name: "configure",
+          input_schema: {
+            type: "object",
+            properties: { cache_control: { type: "ephemeral", ttl: "1h" } },
+          },
+        },
+      ],
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tool_1",
+              name: "configure",
+              input: { cache_control: { type: "ephemeral", ttl: "application-value" } },
+            },
+          ],
+        },
+      ],
+    },
+    "anthropic",
+  );
+  assert.equal(noRealBreakpoints.segments.length, 0);
+  assert.deepEqual(noRealBreakpoints.breakpointTtls, []);
+
+  const withRealAndIgnored = cacheableSegments(
+    {
+      system: [{ type: "text", text: "system", cache_control: { type: "ephemeral" } }],
+      tools: [
+        {
+          name: "configure",
+          cache_control: { type: "ephemeral", ttl: "application-value" },
+          input_schema: {
+            type: "object",
+            properties: { cache_control: { type: "ephemeral", ttl: "1h" } },
+          },
+        },
+      ],
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tool_1",
+              content: [
+                { type: "text", text: "ok", cache_control: { type: "ephemeral", ttl: "1h" } },
+              ],
+            },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tool_2",
+              name: "configure",
+              input: { cache_control: { type: "ephemeral", ttl: "application-value" } },
+            },
+          ],
+        },
+      ],
+    },
+    "anthropic",
+  );
+  assert.deepEqual(
+    withRealAndIgnored.segments.map((segment) => segment.kind),
+    ["system", "tools", "message"],
+  );
+  assert.deepEqual(withRealAndIgnored.breakpointTtls, ["5m", "1h"]);
 });

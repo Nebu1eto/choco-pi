@@ -26,14 +26,25 @@ const SEARCH_TOOLS = ["symbol_search", "ast_grep_search"];
 const REPEATED_READS = 2;
 const CODE_EXPLORATION_GATE_MARKER = Symbol.for("choco-pi.code-exploration-gate");
 
+function gateEntryActive(entry: RuntimeValue): boolean {
+  if (entry instanceof Function) return entry() === true;
+  if (!isObject(entry) || entry === null) return false;
+  const isActive: RuntimeValue = Object.getOwnPropertyDescriptor(entry, "isActive")?.value;
+  return isActive instanceof Function && isActive() === true;
+}
+
+function isGateRegistry(value: RuntimeValue): value is Set<RuntimeValue> {
+  return value instanceof Set;
+}
+
 function codeExplorationGateActive(): boolean {
   const marker: RuntimeValue = Object.getOwnPropertyDescriptor(
     globalThis,
     CODE_EXPLORATION_GATE_MARKER,
   )?.value;
-  if (!isObject(marker) || marker === null) return false;
-  const isActive: RuntimeValue = Object.getOwnPropertyDescriptor(marker, "isActive")?.value;
-  return isActive instanceof Function && isActive() === true;
+  if (!isGateRegistry(marker)) return gateEntryActive(marker);
+  for (const entry of marker) if (gateEntryActive(entry)) return true;
+  return false;
 }
 
 function readTarget(input: JsonRecord, cwd: string): string | undefined {

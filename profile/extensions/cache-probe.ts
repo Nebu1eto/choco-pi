@@ -22,6 +22,7 @@ const MAX_CACHE_KEY_CHARS = 1_024;
 const MAX_TRANSPORT_RECORDS = 64;
 
 type SegmentKind = "system" | "tools" | "message";
+type BreakpointTtl = "5m" | "1h";
 
 type CacheSegment = {
   kind: SegmentKind;
@@ -215,22 +216,29 @@ function stripCacheControl(kind: SegmentKind, value: JsonValue): JsonValue {
   return result;
 }
 
-function collectBreakpointTtls(value: JsonValue, out: string[]): void {
-  if (Array.isArray(value)) {
-    for (const item of value) collectBreakpointTtls(item, out);
-    return;
-  }
+function parseBreakpointTtl(control: JsonValue | undefined): BreakpointTtl | undefined {
+  if (!isJsonRecord(control) || control.type !== "ephemeral") return undefined;
+  if (control.ttl === "5m" || control.ttl === "1h") return control.ttl;
+  if (control.ttl === undefined) return "5m";
+  return undefined;
+}
+
+function pushBreakpointTtl(value: JsonValue, out: BreakpointTtl[]): void {
   if (!isJsonRecord(value)) return;
-  const control = value.cache_control;
-  if (isJsonRecord(control)) {
-    if (isString(control.ttl)) out.push(control.ttl);
-    else if (isString(control.type)) out.push(control.type);
-    else out.push("default");
-  }
-  for (const key of Object.keys(value)) {
-    if (key === "cache_control") continue;
-    const child = value[key];
-    if (child !== undefined) collectBreakpointTtls(child, out);
+  const ttl = parseBreakpointTtl(value.cache_control);
+  if (ttl !== undefined) out.push(ttl);
+}
+
+function collectBreakpointTtls(kind: SegmentKind, value: JsonValue, out: BreakpointTtl[]): void {
+  if (!isJsonRecord(value)) return;
+  pushBreakpointTtl(value, out);
+  if (kind !== "message" || !Array.isArray(value.content)) return;
+  for (const block of value.content) {
+    if (!isJsonRecord(block)) continue;
+    pushBreakpointTtl(block, out);
+    if (block.type === "tool_result" && Array.isArray(block.content)) {
+      for (const nested of block.content) pushBreakpointTtl(nested, out);
+    }
   }
 }
 
@@ -245,13 +253,29 @@ function hashSegment(kind: SegmentKind, value: JsonValue): CacheSegment {
   };
 }
 
-function hasCacheBreakpoint(value: JsonValue): boolean {
+function hasTopLevelCacheBreakpoint(value: JsonValue): boolean {
+  return (
+    isJsonRecord(value) &&
+    isJsonRecord(value.cache_control) &&
+    value.cache_control.type === "ephemeral"
+  );
+}
+
+function hasCacheBreakpoint(kind: SegmentKind, value: JsonValue): boolean {
   if (!isJsonRecord(value)) return false;
-  if ("cache_control" in value) return true;
+  if (hasTopLevelCacheBreakpoint(value)) return true;
+  if (kind !== "message") return false;
   const content = value.content;
   return (
     Array.isArray(content) &&
-    content.some((block) => isJsonRecord(block) && "cache_control" in block)
+    content.some(
+      (block) =>
+        hasTopLevelCacheBreakpoint(block) ||
+        (isJsonRecord(block) &&
+          block.type === "tool_result" &&
+          Array.isArray(block.content) &&
+          block.content.some(hasTopLevelCacheBreakpoint)),
+    )
   );
 }
 
@@ -470,13 +494,13 @@ export function cacheableSegments(payload: JsonValue, provider?: string): Segmen
   if (!openAi && !google) {
     let lastBreakpoint = -1;
     for (let index = 0; index < collected.length; index += 1) {
-      if (hasCacheBreakpoint(collected[index].value)) lastBreakpoint = index;
+      if (hasCacheBreakpoint(collected[index].kind, collected[index].value)) lastBreakpoint = index;
     }
     cacheable = collected.slice(0, lastBreakpoint + 1);
   }
 
-  const breakpointTtls: string[] = [];
-  for (const item of cacheable) collectBreakpointTtls(item.value, breakpointTtls);
+  const breakpointTtls: BreakpointTtl[] = [];
+  for (const item of cacheable) collectBreakpointTtls(item.kind, item.value, breakpointTtls);
 
   const capped = cacheable.length > MAX_SEGMENTS;
   const segments = cacheable

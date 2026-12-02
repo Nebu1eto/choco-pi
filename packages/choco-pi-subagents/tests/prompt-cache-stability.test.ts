@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import {
+  DefaultResourceLoader,
+  SessionManager,
+  type BeforeAgentStartEventResult,
+} from "@earendil-works/pi-coding-agent";
 import { buildAgentPrompt, buildSubagentRuntimeContext } from "../src/prompts.ts";
 import {
   registerSubagentCacheTtlExtension,
@@ -9,7 +13,14 @@ import {
   type CacheTtlRequestContext,
   type CacheTtlRequestEvent,
 } from "../src/runner/cache-ttl-bridge.ts";
-import { captureMainSessionFork, prepareAgentResourceLoader } from "../src/runner/loader-setup.ts";
+import {
+  captureMainSessionFork,
+  prepareAgentResourceLoader,
+  registerSubagentRuntimeContextReanchorExtension,
+  type RuntimeContextReanchorContext,
+  type RuntimeContextReanchorEvent,
+  type RuntimeContextReanchorExtensionRegistrar,
+} from "../src/runner/loader-setup.ts";
 import { executeChildSession, resumeAgent } from "../src/runner/session-execution.ts";
 import type { AgentConfig } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
@@ -230,7 +241,67 @@ test("prepareAgentResourceLoader registers subagent-cache-ttl only on fresh un-f
     assert.equal(capturedNames[0]?.includes("subagent-cache-ttl"), true);
     assert.equal(capturedNames[1]?.includes("subagent-cache-ttl"), false);
     assert.equal(capturedNames[2]?.includes("subagent-cache-ttl"), false);
+    assert.equal(capturedNames[0]?.includes("subagent-runtime-context-reanchor"), true);
+    assert.equal(capturedNames[1]?.includes("subagent-runtime-context-reanchor"), true);
+    assert.equal(capturedNames[2]?.includes("subagent-runtime-context-reanchor"), false);
   } finally {
     fixture.session.dispose();
   }
+});
+
+test("subagent-runtime-context-reanchor injects once per compaction epoch without pre-compaction overhead", () => {
+  type BeforeStartHandler = (
+    event: RuntimeContextReanchorEvent,
+    ctx: RuntimeContextReanchorContext,
+  ) => BeforeAgentStartEventResult | undefined;
+  let handler: BeforeStartHandler | undefined;
+  const registrar: RuntimeContextReanchorExtensionRegistrar = {
+    on: (event, fn) => {
+      if (event === "before_agent_start") handler = fn;
+    },
+  };
+  const runtimeContext = buildSubagentRuntimeContext({
+    cwd: "/tmp/wt-reanchor",
+    env: { isGitRepo: true, branch: "feat/reanchor", platform: "darwin" },
+    worktreeBase: "/repo",
+    scratchLine: "Scratch directory: /tmp/choco-pi/root-reanchor/",
+    identity: { agentId: "ag-r", alias: "worker-r", type: "implementer", depth: 1, maxDepth: 2 },
+  });
+  registerSubagentRuntimeContextReanchorExtension(registrar, runtimeContext);
+  assert.ok(handler);
+
+  const sessionManager = SessionManager.inMemory("/tmp/wt-reanchor");
+  const firstUserId = sessionManager.appendMessage({
+    role: "user",
+    content: `${runtimeContext}\n\nDo the task`,
+    timestamp: 1,
+  });
+  assert.equal(handler({}, { sessionManager }), undefined);
+
+  sessionManager.appendCompaction("summary", firstUserId, 1000);
+  const reinjected = handler({}, { sessionManager });
+  assert.deepEqual(reinjected, {
+    message: {
+      customType: "subagent-runtime-context",
+      content: runtimeContext,
+      display: false,
+    },
+  });
+
+  sessionManager.appendCustomMessageEntry("subagent-runtime-context", runtimeContext, false);
+  assert.equal(handler({}, { sessionManager }), undefined);
+
+  const secondUserId = sessionManager.appendMessage({
+    role: "user",
+    content: "Continue working",
+    timestamp: 2,
+  });
+  sessionManager.appendCompaction("second summary", secondUserId, 2000);
+  assert.deepEqual(handler({}, { sessionManager }), {
+    message: {
+      customType: "subagent-runtime-context",
+      content: runtimeContext,
+      display: false,
+    },
+  });
 });

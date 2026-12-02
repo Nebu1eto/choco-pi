@@ -258,11 +258,13 @@ test("agent_end on completion and retry preserves append-only prefix without wak
     const beforeTurn1 = await harness.runBeforeAgentStart();
     assert.equal(beforeTurn1?.message?.customType, SESSION_GUIDANCE_CUSTOM_TYPE);
     assert.equal(beforeTurn1?.message?.display, false);
+    assert.ok(beforeTurn1?.message);
+    const guidanceContent = beforeTurn1.message.content;
 
     const guidanceMsg: AgentMessage = {
       role: "custom",
       customType: SESSION_GUIDANCE_CUSTOM_TYPE,
-      content: beforeTurn1!.message!.content,
+      content: guidanceContent,
       display: false,
       timestamp: 2,
     };
@@ -273,7 +275,7 @@ test("agent_end on completion and retry preserves append-only prefix without wak
         parentId: null,
         timestamp: "2026-01-01T00:00:00.000Z",
         customType: SESSION_GUIDANCE_CUSTOM_TYPE,
-        content: beforeTurn1!.message!.content,
+        content: guidanceContent,
         display: false,
       },
     ]);
@@ -294,8 +296,9 @@ test("agent_end on completion and retry preserves append-only prefix without wak
 
     const turn1Retry = await harness.runContext(turn1Base);
     assert.deepEqual(turn1Retry?.messages, turn1Attempt1.messages);
+    assert.ok(turn1Retry?.messages);
 
-    await harness.runAgentEnd(turn1Retry!.messages!);
+    await harness.runAgentEnd(turn1Retry.messages);
     assert.equal(harness.getSendMessageCalls(), 0);
 
     const turn2Base: AgentMessage[] = [
@@ -542,7 +545,9 @@ test("retained guidance owns its data without mutating the host transcript", () 
   const guidance = user("original guidance");
   const rendered = history.apply("a", original, [guidance]);
   guidance.content = "mutated producer";
-  rendered[1]!.content = "mutated consumer";
+  const consumer = rendered[1];
+  assert.ok(consumer);
+  consumer.content = "mutated consumer";
   assert.deepEqual(original, [user("task")]);
   assert.deepEqual(history.apply("a", original), [...original, user("original guidance")]);
   history.clear("a");

@@ -135,11 +135,16 @@ export class ContextInjectionHistory<Message extends ContextInjectionMessage> {
     const result: Message[] = [];
     let batchIndex = 0;
     for (let i = 0; i <= messages.length; i++) {
-      while (batches[batchIndex]?.index === i) {
-        result.push(...structuredClone(batches[batchIndex]!.messages));
+      for (
+        let batch = batches[batchIndex];
+        batch && batch.index === i;
+        batch = batches[batchIndex]
+      ) {
+        result.push(...structuredClone(batch.messages));
         batchIndex++;
       }
-      if (i < messages.length) result.push(messages[i]!);
+      const message = messages[i];
+      if (message !== undefined) result.push(message);
     }
     return result;
   }
@@ -156,14 +161,19 @@ export class ContextInjectionHistory<Message extends ContextInjectionMessage> {
     const result: Input[] = [];
     let batchIndex = 0;
     for (let i = 0; i <= messages.length; i++) {
-      while (batches[batchIndex]?.index === i) {
-        for (const candidate of structuredClone(batches[batchIndex]!.messages)) {
+      for (
+        let batch = batches[batchIndex];
+        batch && batch.index === i;
+        batch = batches[batchIndex]
+      ) {
+        for (const candidate of structuredClone(batch.messages)) {
           const projected = project(candidate);
           if (projected !== undefined) result.push(projected);
         }
         batchIndex++;
       }
-      if (i < messages.length) result.push(messages[i]!);
+      const message = messages[i];
+      if (message !== undefined) result.push(message);
     }
     return result;
   }

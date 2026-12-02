@@ -201,6 +201,50 @@ test("grep allows small explicit files and text-only globs", async (t) => {
   assert.equal((await grep({ pattern: "handleToolCall", path: "src/big.ts" })).action, "block");
 });
 
+test("closes unbounded sed/tail, declaration grep, @ paths, and stale edit unlocks", async (t) => {
+  const cwd = await workspace(t);
+  const { gate } = createGate();
+  const read = (input: GateInput) => gate.check({ toolName: "read", input, cwd });
+  const grep = (input: GateInput) => gate.check({ toolName: "grep", input, cwd });
+  const shell = (command: string) => gate.check({ toolName: "bash", input: { command }, cwd });
+  const slice = { path: "src/big.ts", offset: 1, limit: 40 };
+  assert.equal((await read({ path: "@src/big.ts" })).action, "block");
+  assert.equal(
+    (await grep({ path: "src/big.ts", pattern: "export function handleToolCall" })).action,
+    "block",
+  );
+  assert.equal(
+    (await grep({ path: "src/big.ts", pattern: "connection refused by peer" })).action,
+    "allow",
+  );
+  assert.equal((await shell("sed -i '' 's/a/b/' src/big.ts")).action, "allow");
+
+  const diagnostics = semanticTool("lsp_diagnostics", { content: [{ type: "text", text: "ok" }] });
+  gate.instrument(diagnostics);
+  await diagnostics.execute("1", { path: "src/big.ts" }, undefined, undefined, { cwd });
+  assert.equal((await read(slice)).action, "block");
+
+  const generation = gate.generation;
+  gate.reset();
+  gate.recordEditBlocked("edit", { path: "src/big.ts" }, cwd, generation);
+  assert.equal((await read(slice)).action, "block");
+
+  const outline = semanticTool("ast_grep_outline", {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ outline: [{ path: path.join(cwd, "src/big.ts"), items: [{}] }] }),
+      },
+    ],
+  });
+  gate.instrument(outline);
+  await outline.execute("2", { paths: ["src"] }, undefined, undefined, { cwd });
+  assert.equal((await read(slice)).action, "allow");
+  assert.equal((await shell("tail -n 20 src/big.ts")).action, "allow");
+  for (const command of ["sed '' src/big.ts", "tail -n+1 src/big.ts", "tail --lines=+1 src/big.ts"])
+    assert.equal((await shell(command)).action, "block", command);
+});
+
 test("ignores semantic outcomes that settle after a reset", async (t) => {
   const cwd = await workspace(t);
   const { gate } = createGate();

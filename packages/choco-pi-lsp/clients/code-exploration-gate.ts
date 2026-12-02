@@ -61,8 +61,7 @@ const MAX_GLOB_MATCHES = 500;
 const SEARCH_UNLOCK_TURNS = 1;
 const READ_TOOLS = ["ast_grep_outline", "module_report", "read_symbol", "read_enclosing"];
 const SEARCH_TOOLS = ["symbol_search", "ast_grep_search"];
-const FILE_TOOLS = new Set([...READ_TOOLS, "lsp_navigation", "lsp_diagnostics"]);
-const FALLBACK_FILE_TOOLS = new Set([...READ_TOOLS, "lsp_navigation"]);
+const FILE_TOOLS = new Set([...READ_TOOLS, "lsp_navigation"]);
 const VENDOR_SEGMENTS = new Set([
   "node_modules",
   "vendor",
@@ -71,6 +70,21 @@ const VENDOR_SEGMENTS = new Set([
   "third-party",
 ]);
 const NON_CODE_DIRS = new Set(["docs", "doc", "logs", "log", ".git"]);
+const FUNCTION_KEYWORDS = "function\\*?|def|fn|func";
+const TYPE_DECLARATION_KEYWORDS =
+  "class|interface|type|const|let|var|struct|enum|impl|trait|namespace|module";
+const DECLARATION_PATTERN = new RegExp(
+  [
+    "^\\s*(?:(?:export|default|pub(?:\\([^)]*\\))?|async|static|public|private|protected|abstract|unsafe|extern|declare|readonly)\\s+)*",
+    `(?:(?:${FUNCTION_KEYWORDS})\\s+[A-Za-z_$]`,
+    `|(?:${TYPE_DECLARATION_KEYWORDS})\\s+[A-Za-z_$][\\w$]*(?:\\s*(?:$|[=:<({;,])|\\s+(?:extends|implements|for|where)\\b)`,
+    "|import\\s+(?:[*{\"'(]|type\\b|[\\w$.]+\\s*(?:$|,|from\\b|as\\b))",
+    "|from\\s+(?:[\"']|[\\w.]+\\s+import\\b))",
+  ].join(""),
+);
+const DECLARATION_NAME = new RegExp(
+  `(?:${FUNCTION_KEYWORDS}|${TYPE_DECLARATION_KEYWORDS})\\s+([A-Za-z_$][\\w$]*)`,
+);
 const DUMP_COMMANDS = new Set(["cat", "head", "tail", "less", "more", "nl", "bat", "sed"]);
 const SEARCH_COMMANDS = new Set(["rg", "grep", "egrep", "fgrep", "ag", "ack"]);
 const CODE_TYPES = new Set([
@@ -277,6 +291,19 @@ function isCodePattern(pattern: string): boolean {
   return /\w/.test(pattern) && /^[\w$.:#<>()[\]{}|\\^*+?!&,=-]+$/.test(pattern);
 }
 
+function codeSearchToken(pattern: string, fixed: boolean): string | undefined {
+  if (/\s/.test(pattern))
+    return DECLARATION_PATTERN.test(pattern)
+      ? (DECLARATION_NAME.exec(pattern)?.[1] ?? pattern.trim())
+      : undefined;
+  if (!isCodePattern(pattern) || (fixed && !/^[\w$]+$/.test(pattern))) return undefined;
+  return pattern;
+}
+
+function stripAtPrefix(filePath: string): string {
+  return filePath.startsWith("@") ? filePath.slice(1) : filePath;
+}
+
 async function countLines(filePath: string): Promise<LineCount | undefined> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -397,14 +424,18 @@ function headTailCount(args: readonly string[]): HeadTailSlice {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
     const inline =
-      /^-[nc](\+?\d+)$/.exec(arg) ??
+      /^-[nc]([+-]?\d+)$/.exec(arg) ??
       /^-(\d+)$/.exec(arg) ??
-      /^--(?:lines|bytes)=(\+?\d+)$/.exec(arg);
-    if (inline)
-      count = arg.startsWith("-c") || arg.startsWith("--bytes") ? Infinity : Number(inline[1]);
-    else if (arg === "-n" || arg === "-c" || arg === "--lines" || arg === "--bytes") {
+      /^--(?:lines|bytes)=([+-]?\d+)$/.exec(arg);
+    if (inline) {
+      const value = inline[1] ?? "";
+      count =
+        arg.startsWith("-c") || arg.startsWith("--bytes") || /^[+-]/.test(value)
+          ? Infinity
+          : Number(value);
+    } else if (arg === "-n" || arg === "-c" || arg === "--lines" || arg === "--bytes") {
       const value = args[index + 1] ?? "";
-      count = arg === "-c" || arg === "--bytes" || value.startsWith("+") ? Infinity : Number(value);
+      count = arg === "-c" || arg === "--bytes" || /^[+-]/.test(value) ? Infinity : Number(value);
       index += 1;
     } else if (!arg.startsWith("-")) files.push(arg);
   }
@@ -430,10 +461,17 @@ function dumpRequests(
     }));
   }
   if (name === "sed") {
-    if (!args.includes("-n") || args.some((arg) => arg.startsWith("-i"))) return [];
+    const inPlace = args.some(
+      (arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(arg),
+    );
+    if (inPlace) return [];
+    const quiet = args.some(
+      (arg) => arg === "--quiet" || arg === "--silent" || /^-[A-Za-z]*n[A-Za-z]*$/.test(arg),
+    );
     const operands = args.filter((arg) => !arg.startsWith("-"));
     const range = /^(\d+)(?:,(\d+))?p$/.exec(operands[0] ?? "");
-    const sliceLines = range ? Number(range[2] ?? range[1]) - Number(range[1]) + 1 : undefined;
+    const sliceLines =
+      quiet && range ? Number(range[2] ?? range[1]) - Number(range[1]) + 1 : undefined;
     return files(operands.slice(1)).map((file) => ({ filePath: file, root, cwd, sliceLines }));
   }
   return files(args.filter((arg) => !arg.startsWith("-"))).map((file) => ({
@@ -553,11 +591,16 @@ export function classifySemanticResult(result: LspBoundaryValue): SemanticOutcom
     : "success";
 }
 
-function outlineFileOutcomes(result: LspBoundaryValue): Map<string, boolean> | undefined {
+function outlineFileOutcomes(
+  result: LspBoundaryValue,
+  cwd: string,
+): Map<string, boolean> | undefined {
   try {
     const parsed: LspBoundaryValue = JSON.parse(resultText(result));
     if (!isOutlineResult(parsed)) return undefined;
-    return new Map(parsed.outline.map((file) => [path.resolve(file.path), file.items.length > 0]));
+    return new Map(
+      parsed.outline.map((file) => [path.resolve(cwd, file.path), file.items.length > 0]),
+    );
   } catch {
     return undefined;
   }
@@ -586,6 +629,10 @@ export class CodeExplorationGate {
 
   get mode(): CodeExplorationGateMode {
     return this.#host.getMode?.() ?? resolveCodeExplorationGateMode();
+  }
+
+  get generation(): number {
+    return this.#generation;
   }
 
   isActive(): boolean {
@@ -618,17 +665,23 @@ export class CodeExplorationGate {
     const files = [...(parsed.paths ?? []), ...(single ? [single] : [])]
       .filter((file) => file.trim() !== "")
       .map((file) => path.resolve(cwd, file));
-    const perFile = toolName === "ast_grep_outline" ? outlineFileOutcomes(result) : undefined;
+    const perFile = toolName === "ast_grep_outline" ? outlineFileOutcomes(result, cwd) : undefined;
     for (const file of files) {
       const explored = perFile?.get(file) ?? outcome === "success";
       if (explored) this.#explored.add(file);
-      else if (FALLBACK_FILE_TOOLS.has(toolName))
-        this.#fallbackFiles.set(file, `${toolName} ${outcome}`);
+      else this.#fallbackFiles.set(file, `${toolName} ${outcome}`);
     }
+    for (const [outlinedFile, explored] of perFile ?? [])
+      if (explored) this.#explored.add(outlinedFile);
   }
 
-  recordEditBlocked(toolName: string, input: LspBoundaryValue, cwd: string): void {
-    if (toolName !== "edit" && toolName !== "write") return;
+  recordEditBlocked(
+    toolName: string,
+    input: LspBoundaryValue,
+    cwd: string,
+    generation = this.#generation,
+  ): void {
+    if (generation !== this.#generation || (toolName !== "edit" && toolName !== "write")) return;
     const parsed = parseToolInput(input);
     const filePath = present(parsed.path) ?? present(parsed.file_path);
     if (filePath) this.#editUnlocked.add(path.resolve(cwd, filePath));
@@ -696,16 +749,17 @@ export class CodeExplorationGate {
       if (!filePath) return undefined;
       const sliceLines =
         input.offset !== undefined && input.limit !== undefined ? input.limit : undefined;
-      return this.#fileReadBlock({ filePath, root: cwd, cwd, sliceLines });
+      return this.#fileReadBlock({ filePath: stripAtPrefix(filePath), root: cwd, cwd, sliceLines });
     }
     if (toolName === "grep") {
       const pattern = present(input.pattern);
       if (!pattern) return undefined;
+      const target = present(input.path);
       return this.#searchBlock({
         pattern,
         root: cwd,
         cwd,
-        targets: [present(input.path) ?? "."],
+        targets: [target ? stripAtPrefix(target) : "."],
         globs: present(input.glob) ? [input.glob ?? ""] : [],
         types: [],
         fixed: input.literal === true,
@@ -798,7 +852,11 @@ export class CodeExplorationGate {
       return undefined;
     const count = await countLines(filePath);
     if (!count || (count.exact && count.lines <= MAX_UNGATED_LINES)) return undefined;
-    const size = count.exact ? `${count.lines}-line` : `${MAX_UNGATED_LINES}+-line`;
+    const size = count.exact
+      ? `a ${count.lines}-line`
+      : count.lines > MAX_UNGATED_LINES
+        ? `a ${MAX_UNGATED_LINES}+-line`
+        : `an oversized (>${MAX_COUNT_BYTES / 1024 / 1024} MiB)`;
     const calls: string[] = [];
     if (tools.includes("ast_grep_outline"))
       calls.push(`ast_grep_outline({ paths: [${quoted(filePath)}] })`);
@@ -806,7 +864,7 @@ export class CodeExplorationGate {
       calls.push(`module_report({ path: ${quoted(filePath)}, view: "compact" })`);
     const readers = tools.filter((name) => name === "read_symbol" || name === "read_enclosing");
     return [
-      `Code exploration gate: ${relative || filePath} is a ${size} source file that has not been explored with semantic tools in this session.`,
+      `Code exploration gate: ${relative || filePath} is ${size} source file that has not been explored with semantic tools in this session.`,
       calls.length
         ? `Call ${calls.join(" or ")}${readers.length ? `, then ${readers.join(" / ")} for the code you need` : ""}.`
         : `Use ${readers.join(" / ")} for the code you need.`,
@@ -815,20 +873,19 @@ export class CodeExplorationGate {
   }
 
   async #searchBlock(request: SearchRequest): Promise<string | undefined> {
-    if (/\s/.test(request.pattern) || !isCodePattern(request.pattern)) return undefined;
-    if (request.fixed && !/^[\w$]+$/.test(request.pattern)) return undefined;
+    if (!(await this.#targetsCode(request))) return undefined;
+    const token = codeSearchToken(request.pattern, request.fixed);
+    if (token === undefined) return undefined;
     const turn = this.#host.getTurn();
     if (this.#searchUnlockedUntilTurn !== undefined && turn <= this.#searchUnlockedUntilTurn)
       return undefined;
     const tools = this.#availableTools(SEARCH_TOOLS);
     if (tools.length === 0) return undefined;
-    if (!(await this.#targetsCode(request))) return undefined;
     const calls: string[] = [];
-    if (tools.includes("symbol_search"))
-      calls.push(`symbol_search({ query: ${quoted(request.pattern)} })`);
+    if (tools.includes("symbol_search")) calls.push(`symbol_search({ query: ${quoted(token)} })`);
     if (tools.includes("ast_grep_search"))
       calls.push(
-        `ast_grep_search({ lang: ${quoted(languageHint(request))}, pattern: ${quoted(request.pattern)} })`,
+        `ast_grep_search({ lang: ${quoted(languageHint(request))}, pattern: ${quoted(token)} })`,
       );
     return [
       `Code exploration gate: searching workspace source for the code token ${quoted(request.pattern)} with grep/rg before any semantic search.`,
@@ -889,9 +946,29 @@ export function registerCodeExplorationPreflight(
   };
 }
 
-export function publishCodeExplorationGateMarker(gate: CodeExplorationGate): void {
+function isGateRegistry(value: LspBoundaryValue): value is Set<LspBoundaryValue> {
+  return value instanceof Set;
+}
+
+function codeExplorationGateRegistry(): Set<LspBoundaryValue> {
+  const existing: LspBoundaryValue = Object.getOwnPropertyDescriptor(
+    globalThis,
+    CODE_EXPLORATION_GATE_MARKER,
+  )?.value;
+  if (isGateRegistry(existing)) return existing;
+  const registry = new Set<LspBoundaryValue>(existing === undefined ? [] : [existing]);
   Object.defineProperty(globalThis, CODE_EXPLORATION_GATE_MARKER, {
     configurable: true,
-    value: { isActive: () => gate.isActive() },
+    value: registry,
   });
+  return registry;
+}
+
+export function publishCodeExplorationGateActive(gate: CodeExplorationGate): () => void {
+  const registry = codeExplorationGateRegistry();
+  const isActive = (): boolean => gate.isActive();
+  registry.add(isActive);
+  return () => {
+    registry.delete(isActive);
+  };
 }
