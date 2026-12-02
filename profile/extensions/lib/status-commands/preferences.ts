@@ -19,7 +19,7 @@ export type PreferencesFocus = {
 };
 
 export const PREFERENCES_USAGE =
-  "Usage: /preferences [editor|messages|statusline|viewport-indicators] [enable|disable|toggle], /preferences [messages|user-messages|working-line|statusline|agent], /preferences [language <name>|style <name>|daybreak on|off|auto|diff on|off|auto], or /preferences format <template>";
+  "Usage: /preferences [editor|messages|statusline|viewport-indicators] [enable|disable|toggle], /preferences [messages|user-messages|working-line|statusline|agent], /preferences [language <name>|style <name>|daybreak on|off|auto|diff on|off|auto|diff-wrap ellipsis|soft-wrap], or /preferences format <template>";
 
 export function buildPreferencesExtraSections(
   ctx: ExtensionCommandContext,
@@ -45,6 +45,7 @@ export function preferencesSummary(ctx: ExtensionCommandContext): void {
         `On usage limit: ${preferences.onUsageLimit}`,
         `Daybreak default: ${preferences.daybreak ? "on" : "off"}`,
         `Diff panel default: ${preferences.diffPaneDefault}`,
+        `Diff panel wrap: ${preferences.diffPaneWrap}`,
         "Run /preferences in the interactive TUI to change preferences.",
       ].join("\n"),
       "info",

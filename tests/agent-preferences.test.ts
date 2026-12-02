@@ -11,11 +11,14 @@ import {
   DEFAULT_AUTO_COMPACTION_POINT,
   DEFAULT_CONTEXT_SOFT_CAP,
   DEFAULT_DIFF_PANE_DEFAULT,
+  DEFAULT_DIFF_PANE_WRAP,
   DEFAULT_ON_USAGE_LIMIT,
   DEFAULT_PERSONA,
   DEFAULT_STYLE,
   DIFF_PANE_DEFAULT_KEY,
   DIFF_PANE_DEFAULT_VALUES,
+  DIFF_PANE_WRAP_KEY,
+  DIFF_PANE_WRAP_VALUES,
   AGENT_PREFERENCES_MARKER,
   AGENT_PREFERENCES_MARKER_END,
   ON_USAGE_LIMIT_VALUES,
@@ -30,6 +33,7 @@ import {
   parseAutoCompactionPoint,
   parseContextSoftCap,
   parseDiffPaneDefault,
+  parseDiffPaneWrap,
   parsePersona,
   personaDirectiveFromPrompt,
   readAgentPreferences,
@@ -142,6 +146,7 @@ test(
       onUsageLimit: DEFAULT_ON_USAGE_LIMIT,
       daybreak: false,
       diffPaneDefault: DEFAULT_DIFF_PANE_DEFAULT,
+      diffPaneWrap: DEFAULT_DIFF_PANE_WRAP,
       contextSoftCap: "permissive",
       autoCompactionPoint: "standard",
     };
@@ -219,6 +224,32 @@ test(
     }
     writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ diffPaneDefault: "always" }));
     assert.equal((await readAgentPreferencesAsync(agent)).diffPaneDefault, "auto");
+  }),
+);
+
+test(
+  "diffPaneWrap defaults to ellipsis, round-trips every value, and rejects invalid values",
+  withTempDirs(async ({ agent }) => {
+    assert.equal(DEFAULT_DIFF_PANE_WRAP, "ellipsis");
+    assert.deepEqual(DIFF_PANE_WRAP_VALUES, ["ellipsis", "soft-wrap"]);
+    assert.equal((await readAgentPreferencesAsync(agent)).diffPaneWrap, "ellipsis");
+
+    for (const value of DIFF_PANE_WRAP_VALUES) {
+      await writeAgentPreference(DIFF_PANE_WRAP_KEY, value, agent);
+      assert.equal(readAgentPreferences(agent).diffPaneWrap, value);
+      assert.equal((await readAgentPreferencesAsync(agent)).diffPaneWrap, value);
+    }
+
+    assert.equal(parseDiffPaneWrap(" Ellipsis "), "ellipsis");
+    assert.equal(parseDiffPaneWrap("SOFT-WRAP"), "soft-wrap");
+    for (const invalid of ["", "wrap", true, false, 1, null, undefined]) {
+      assert.equal(parseDiffPaneWrap(invalid), undefined);
+    }
+    await writeFile(
+      path.join(agent, "settings.json"),
+      JSON.stringify({ diffPaneWrap: "hard-wrap" }),
+    );
+    assert.equal((await readAgentPreferencesAsync(agent)).diffPaneWrap, "ellipsis");
   }),
 );
 

@@ -10,7 +10,7 @@ import type { DiffSource, DiffStore } from "../../lib/changes/git/model.ts";
 import type { SessionBaselineChoice, TurnTreeProvider } from "../../lib/changes/types.ts";
 import type { TurnCheckpointInfo } from "../core/checkpoints.ts";
 import type { RecordsReader, FindingsSummary } from "../../lib/changes/findings.ts";
-import type { DiffPaneDefault } from "../../lib/agent-preferences.ts";
+import type { DiffPaneDefault, DiffPaneWrap } from "../../lib/agent-preferences.ts";
 import { markdownFailure, markdownText } from "../../lib/changes/markdown.ts";
 import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import type { PaneHost, PaneTui } from "../host/types.ts";
@@ -74,6 +74,9 @@ export type DiffPaneDependencies = {
   readDefaultStatus?(): Promise<DiffPaneDefault>;
   writeDefaultStatus?(status: DiffPaneDefault): Promise<void>;
   onDefaultStatusChange?(listener: (status: DiffPaneDefault) => void): () => void;
+  readWrapMode?(): Promise<DiffPaneWrap>;
+  writeWrapMode?(mode: DiffPaneWrap): Promise<void>;
+  onWrapModeChange?(listener: (mode: DiffPaneWrap) => void): () => void;
   env?: Readonly<Partial<Record<string, string>>>;
 };
 
@@ -101,8 +104,11 @@ export type Session = {
   sourceGeneration: number;
   defaultStatus: DiffPaneDefault;
   defaultStatusChosen: boolean;
+  wrapMode: DiffPaneWrap;
+  wrapModeChosen: boolean;
   prefsPending?: Promise<void>;
   unsubscribeDefaultStatus?: () => void;
+  unsubscribeWrapMode?: () => void;
   autoArmed: boolean;
   autoHinted: boolean;
   autoFailed: boolean;

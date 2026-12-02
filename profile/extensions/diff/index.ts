@@ -19,9 +19,12 @@ import { notesFilePath } from "../lib/changes/notes.ts";
 import { fileSystemPrefsIo } from "./ui/prefs.ts";
 import {
   DEFAULT_DIFF_PANE_DEFAULT,
+  DEFAULT_DIFF_PANE_WRAP,
   DIFF_PANE_DEFAULT_KEY,
+  DIFF_PANE_WRAP_KEY,
   onAgentPreferenceChange,
   parseDiffPaneDefault,
+  parseDiffPaneWrap,
   readAgentPreferencesAsync,
   writeAgentPreferenceIfChanged,
 } from "../lib/agent-preferences.ts";
@@ -54,6 +57,22 @@ export default function diffPaneExtension(pi: ExtensionAPI): void {
       onAgentPreferenceChange((change) => {
         if (change.key !== DIFF_PANE_DEFAULT_KEY) return;
         const parsed = parseDiffPaneDefault(change.value);
+        if (parsed !== undefined) listener(parsed);
+      }),
+    readWrapMode: async () => {
+      try {
+        return (await readAgentPreferencesAsync(getAgentDir())).diffPaneWrap;
+      } catch {
+        return DEFAULT_DIFF_PANE_WRAP;
+      }
+    },
+    writeWrapMode: async (mode) => {
+      await writeAgentPreferenceIfChanged(DIFF_PANE_WRAP_KEY, mode, getAgentDir());
+    },
+    onWrapModeChange: (listener) =>
+      onAgentPreferenceChange((change) => {
+        if (change.key !== DIFF_PANE_WRAP_KEY) return;
+        const parsed = parseDiffPaneWrap(change.value);
         if (parsed !== undefined) listener(parsed);
       }),
     probe: probeTui,

@@ -30,11 +30,12 @@ export type ChangesAction =
   | "review"
   | "reveal"
   | "toggleItems"
+  | "toggleWrap"
   | "back";
 
 export type KeyBinding = string | { key: KeyId };
 
-type OptionalAction = "toggleItems";
+type OptionalAction = "toggleItems" | "toggleWrap";
 
 export type ChangesKeyTable = Readonly<
   Record<Exclude<ChangesAction, OptionalAction>, readonly KeyBinding[]>
@@ -78,6 +79,7 @@ export const PANE_KEYS = {
   review: ["R"],
   reveal: ["v"],
   toggleItems: ["e"],
+  toggleWrap: ["w"],
   back: [{ key: "escape" }, "q", { key: "tab" }, { key: "shift+left" }],
 } as const satisfies ChangesKeyTable;
 
@@ -110,6 +112,7 @@ export const CHANGES_ACTIONS: readonly ChangesAction[] = [
   "review",
   "reveal",
   "toggleItems",
+  "toggleWrap",
   "back",
 ];
 

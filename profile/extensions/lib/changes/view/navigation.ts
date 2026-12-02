@@ -158,10 +158,18 @@ export abstract class ChangesViewNavigation extends ChangesViewBlocks {
     if (height <= 0) return;
     const top = scroller.top();
     const line = this.selectedLine;
+    const end = Math.max(line + 1, this.selectedLineEnd);
     const covered = this.pinning ? this.pinnedRowCount(top, height) : 0;
     if (line < top + covered) {
       scroller.scrollTo(this.pinning ? this.topShowing(line, height) : line);
-    } else if (this.selectedLine >= top + height) scroller.scrollTo(this.selectedLine - height + 1);
+    } else if (end > top + height) {
+      const topLimit = this.pinning ? this.topShowing(line, height) : line;
+      scroller.scrollTo(Math.min(topLimit, end - height));
+    }
+  }
+
+  revealSelection(): void {
+    this.keepSelectionVisible();
   }
 
   protected page(): number {

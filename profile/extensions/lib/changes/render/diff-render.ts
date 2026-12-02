@@ -1,5 +1,10 @@
-import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { DiffFile, DiffLine, DiffRenderOptions } from "../types.ts";
+import {
+  sliceByColumn,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
+import type { DiffFile, DiffLine, DiffRenderOptions, DiffWrapMode } from "../types.ts";
 import { splitRowPairs } from "./split-rows.ts";
 
 export const MIN_SPLIT_WIDTH = 96;
@@ -7,6 +12,13 @@ export const MIN_SPLIT_WIDTH = 96;
 export type DiffFileRenderOptions = DiffRenderOptions & {
   foldReason?: (hunkId: string) => string | undefined;
   intraline?: IntralineBudget;
+};
+
+export type DiffLineSpan = { start: number; end: number };
+
+export type RenderedDiffHunk = {
+  lines: string[];
+  lineSpans?: readonly DiffLineSpan[];
 };
 
 export const INTRALINE_MAX_TOKENS = 128;
@@ -84,9 +96,20 @@ function normalized(text: string): string {
 
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-function displayed(text: string, columns: number): string {
+function displayed(text: string, columns: number | undefined): string {
   const capped = text.length > DISPLAY_SCAN_UNITS;
   const scanned = capped ? text.slice(0, DISPLAY_SCAN_UNITS) : text;
+  if (columns === undefined) {
+    if (!capped) return normalized(scanned);
+    let shown = "";
+    let lastLength = 0;
+    for (const { segment } of GRAPHEMES.segment(scanned)) {
+      const piece = normalized(segment);
+      shown += piece;
+      lastLength = piece.length;
+    }
+    return `${shown.slice(0, shown.length - lastLength)}…`;
+  }
   let shown = "";
   let width = 0;
   let lastLength = 0;
@@ -100,7 +123,7 @@ function displayed(text: string, columns: number): string {
   return capped ? `${shown.slice(0, shown.length - lastLength)}…` : shown;
 }
 
-function displayedLines(lines: readonly DiffLine[], columns: number): string[] {
+function displayedLines(lines: readonly DiffLine[], columns: number | undefined): string[] {
   return lines.map((line) => displayed(line.text, columns));
 }
 
@@ -340,6 +363,14 @@ function emphasize(
 
 const ANSI_STYLE_SEQUENCE = new RegExp(String.raw`\u001b\[([\d;:]*)m`, "g");
 const ANSI_BACKGROUND_START = new RegExp(String.raw`\u001b\[48[;:]`, "y");
+const ANSI_CHUNK_CLOSE = "\u001b[27m\u001b[22;23;24;39;49m";
+
+function wrapCode(code: string, width: number, wrap: DiffWrapMode): string[] {
+  if (wrap !== "soft-wrap" || width < 2 || visibleWidth(code) <= width) return [code];
+  const wrapped = wrapTextWithAnsi(code, width);
+  if (wrapped.length === 0) return [code];
+  return wrapped.map((chunk) => (chunk.includes("\u001b") ? `${chunk}${ANSI_CHUNK_CLOSE}` : chunk));
+}
 
 function injectBackgroundAfterResets(text: string, backgroundAnsi: string): string {
   return text.replace(
@@ -417,25 +448,44 @@ export function lineTextColumn(
   return leftWidth + 3 + numberWidth(file, "new") + 3 + indentation;
 }
 
+type RenderedHunkBody = {
+  lines: string[];
+  lineSpans: DiffLineSpan[];
+};
+
 function renderUnifiedHunk(
   file: DiffFile,
   lines: readonly DiffLine[],
   options: DiffRenderOptions,
   budget: IntralineBudget,
   styler: DiffStyler,
-): string[] {
+): RenderedHunkBody {
+  const width = Math.max(1, options.width);
+  const wrap = options.wrap ?? "ellipsis";
   const oldWidth = numberWidth(file, "old");
   const newWidth = numberWidth(file, "new");
-  const plainLines = displayedLines(lines, Math.max(1, options.width));
+  const plainLines = displayedLines(lines, wrap === "soft-wrap" ? undefined : width);
   const highlighted = highlightedLines(lines, plainLines, options, budget);
   const changes = pairedChanges(plainLines, lines, budget);
-  return lines.map((line, index) => {
+  const renderedLines: string[] = [];
+  const lineSpans: DiffLineSpan[] = [];
+  const continuationBlank = `${" ".repeat(oldWidth)} ${" ".repeat(newWidth)} │   `;
+  lines.forEach((line, index) => {
+    const start = renderedLines.length;
     const plain = plainLines[index];
     const code = emphasize(highlighted[index], plain, changes.get(index), line.kind, styler);
     const prefix = `${gutter(line.oldLine, oldWidth)} ${gutter(line.newLine, newWidth)} │ ${marker(line.kind)} `;
-    const rendered = `${styler.fg(lineColor(line.kind), prefix)}${code}`;
-    return renderCodeLine(rendered, line.kind, Math.max(1, options.width), styler);
+    const color = lineColor(line.kind);
+    const chunks = wrapCode(code, width - visibleWidth(prefix), wrap);
+    const styledPrefix = styler.fg(color, prefix);
+    const styledContinuation = chunks.length > 1 ? styler.fg(color, continuationBlank) : "";
+    chunks.forEach((chunk, chunkIndex) => {
+      const lead = chunkIndex === 0 ? styledPrefix : styledContinuation;
+      renderedLines.push(renderCodeLine(`${lead}${chunk}`, line.kind, width, styler));
+    });
+    lineSpans.push({ start, end: renderedLines.length });
   });
+  return { lines: renderedLines, lineSpans };
 }
 
 function splitSide(
@@ -448,14 +498,23 @@ function splitSide(
   highlighted: readonly string[],
   changes: ReadonlyMap<number, Span[]>,
   styler: DiffStyler,
-): string {
-  if (!line || lineIndex === undefined) return " ".repeat(width);
+  wrap: DiffWrapMode,
+): string[] {
+  if (!line || lineIndex === undefined) return [" ".repeat(width)];
   const prefix = `${gutter(number, numberColumns)} ${marker(line.kind)} `;
   const contentWidth = Math.max(0, width - visibleWidth(prefix));
   const plain = plainLines[lineIndex];
   const code = emphasize(highlighted[lineIndex], plain, changes.get(lineIndex), line.kind, styler);
-  const rendered = `${styler.fg(lineColor(line.kind), prefix)}${truncateToWidth(code, contentWidth, "…", true)}`;
-  return renderCodeLine(rendered, line.kind, width, styler);
+  const color = lineColor(line.kind);
+  const chunks = wrapCode(code, contentWidth, wrap);
+  const styledPrefix = styler.fg(color, prefix);
+  const styledContinuation =
+    chunks.length > 1 ? styler.fg(color, `${" ".repeat(numberColumns)}   `) : "";
+  return chunks.map((chunk, chunkIndex) => {
+    const lead = chunkIndex === 0 ? styledPrefix : styledContinuation;
+    const rendered = `${lead}${truncateToWidth(chunk, contentWidth, "…", true)}`;
+    return renderCodeLine(rendered, line.kind, width, styler);
+  });
 }
 
 function renderSplitHunk(
@@ -464,44 +523,64 @@ function renderSplitHunk(
   options: DiffRenderOptions,
   budget: IntralineBudget,
   styler: DiffStyler,
-): string[] {
+): RenderedHunkBody {
   const dividerWidth = 3;
+  const wrap = options.wrap ?? "ellipsis";
   const leftWidth = Math.floor((options.width - dividerWidth) / 2);
   const rightWidth = options.width - dividerWidth - leftWidth;
   const oldWidth = numberWidth(file, "old");
   const newWidth = numberWidth(file, "new");
-  const plainLines = displayedLines(lines, Math.max(1, options.width));
+  const plainLines = displayedLines(
+    lines,
+    wrap === "soft-wrap" ? undefined : Math.max(1, options.width),
+  );
   const highlighted = highlightedLines(lines, plainLines, options, budget);
   const changes = pairedChanges(plainLines, lines, budget);
-  return splitRowPairs(lines).map(([leftIndex, rightIndex]) => {
+  const renderedLines: string[] = [];
+  const lineSpans: DiffLineSpan[] = Array.from({ length: lines.length }, () => ({
+    start: 0,
+    end: 1,
+  }));
+  const divider = styler.fg("borderMuted", " │ ");
+  const emptyLeft = " ".repeat(leftWidth);
+  const emptyRight = " ".repeat(rightWidth);
+  for (const [leftIndex, rightIndex] of splitRowPairs(lines)) {
+    const start = renderedLines.length;
     const left = leftIndex === undefined ? undefined : lines[leftIndex];
     const right = rightIndex === undefined ? undefined : lines[rightIndex];
-    return [
-      splitSide(
-        left,
-        leftIndex,
-        left?.oldLine,
-        oldWidth,
-        leftWidth,
-        plainLines,
-        highlighted,
-        changes,
-        styler,
-      ),
-      styler.fg("borderMuted", " │ "),
-      splitSide(
-        right,
-        rightIndex,
-        right?.newLine,
-        newWidth,
-        rightWidth,
-        plainLines,
-        highlighted,
-        changes,
-        styler,
-      ),
-    ].join("");
-  });
+    const leftRows = splitSide(
+      left,
+      leftIndex,
+      left?.oldLine,
+      oldWidth,
+      leftWidth,
+      plainLines,
+      highlighted,
+      changes,
+      styler,
+      wrap,
+    );
+    const rightRows = splitSide(
+      right,
+      rightIndex,
+      right?.newLine,
+      newWidth,
+      rightWidth,
+      plainLines,
+      highlighted,
+      changes,
+      styler,
+      wrap,
+    );
+    const count = Math.max(leftRows.length, rightRows.length);
+    for (let row = 0; row < count; row += 1) {
+      renderedLines.push(`${leftRows[row] ?? emptyLeft}${divider}${rightRows[row] ?? emptyRight}`);
+    }
+    const span = { start, end: renderedLines.length };
+    if (leftIndex !== undefined) lineSpans[leftIndex] = span;
+    if (rightIndex !== undefined) lineSpans[rightIndex] = span;
+  }
+  return { lines: renderedLines, lineSpans };
 }
 
 export function effectiveDiffMode(options: DiffRenderOptions): DiffRenderOptions["mode"] {
@@ -518,28 +597,45 @@ export function renderDiffFileHeader(file: DiffFile, styler: DiffStyler = plainS
   ].join("");
 }
 
+export function renderDiffFileHunks(
+  file: DiffFile,
+  options: DiffFileRenderOptions,
+  styler: DiffStyler = plainStyler,
+): RenderedDiffHunk[] {
+  const width = Math.max(1, options.width);
+  const mode = effectiveDiffMode(options);
+  const budget = options.intraline ?? frameBudget ?? createIntralineBudget();
+  const hunks: RenderedDiffHunk[] = [];
+
+  for (const hunk of file.hunks) {
+    if (options.fold(hunk.id)) {
+      const reason = options.foldReason?.(hunk.id) ?? "collapsed by caller";
+      hunks.push({
+        lines: [truncateToWidth(styler.fg("dim", `… ${hunk.header} (${reason})`), width, "…")],
+      });
+      continue;
+    }
+    const header = truncateToWidth(styler.fg("muted", hunk.header), width, "…");
+    const body =
+      mode === "split"
+        ? renderSplitHunk(file, hunk.lines, options, budget, styler)
+        : renderUnifiedHunk(file, hunk.lines, options, budget, styler);
+    hunks.push({
+      lines: [header, ...body.lines],
+      lineSpans: body.lineSpans.map((span) => ({ start: span.start + 1, end: span.end + 1 })),
+    });
+  }
+  return hunks;
+}
+
 export function renderDiffFile(
   file: DiffFile,
   options: DiffFileRenderOptions,
   styler: DiffStyler = plainStyler,
 ): string[] {
   const width = Math.max(1, options.width);
-  const lines = [truncateToWidth(renderDiffFileHeader(file, styler), width, "…")];
-  const mode = effectiveDiffMode(options);
-  const budget = options.intraline ?? frameBudget ?? createIntralineBudget();
-
-  for (const hunk of file.hunks) {
-    if (options.fold(hunk.id)) {
-      const reason = options.foldReason?.(hunk.id) ?? "collapsed by caller";
-      lines.push(truncateToWidth(styler.fg("dim", `… ${hunk.header} (${reason})`), width, "…"));
-      continue;
-    }
-    lines.push(truncateToWidth(styler.fg("muted", hunk.header), width, "…"));
-    lines.push(
-      ...(mode === "split"
-        ? renderSplitHunk(file, hunk.lines, options, budget, styler)
-        : renderUnifiedHunk(file, hunk.lines, options, budget, styler)),
-    );
-  }
-  return lines;
+  return [
+    truncateToWidth(renderDiffFileHeader(file, styler), width, "…"),
+    ...renderDiffFileHunks(file, options, styler).flatMap((hunk) => hunk.lines),
+  ];
 }

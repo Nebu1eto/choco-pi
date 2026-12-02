@@ -1,5 +1,6 @@
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import type { DiffStore } from "../../lib/changes/git/model.ts";
+import type { DiffPaneWrap } from "../../lib/agent-preferences.ts";
 import { sanitizeTerminalText } from "../../lib/changes/terminal-text.ts";
 import { editorRendersMarkdown, markdownText } from "../../lib/changes/markdown.ts";
 import type { RuntimeValue } from "../../lib/runtime-values.ts";
@@ -47,12 +48,48 @@ export function setWidth(pane: DiffPaneController, session: Session, width: numb
   persist(pane, session);
 }
 
+export function wrapModeStatus(mode: DiffPaneWrap): string {
+  return mode === "soft-wrap"
+    ? "Diff line wrap: soft-wrap (/diff wrap ellipsis or w switches back)."
+    : "Diff line wrap: ellipsis (/diff wrap soft-wrap or w enables soft-wrap).";
+}
+
+export async function setWrapMode(
+  pane: DiffPaneController,
+  session: Session,
+  mode: DiffPaneWrap,
+): Promise<void> {
+  session.wrapMode = mode;
+  session.wrapModeChosen = true;
+  if (session.view) {
+    session.view.invalidate();
+    session.view.revealSelection();
+    session.host?.requestRender();
+  }
+  if (pane.deps.writeWrapMode) {
+    try {
+      await pane.deps.writeWrapMode(mode);
+    } catch (error) {
+      reportFailure(
+        pane,
+        session,
+        `Could not save the diff panel wrap mode: ${errorText(error)}`,
+        error,
+      );
+      return;
+    }
+    if (!session.alive) return;
+  }
+  say(pane, session, wrapModeStatus(mode));
+}
+
 export function ensureView(pane: DiffPaneController, session: Session, store: DiffStore): PaneView {
   if (session.view) return session.view;
   const view = new PaneView({
     store,
     styler: pane.deps.styler(session.ctx),
     renderFileBody: pane.deps.renderFileBody,
+    wrap: () => session.wrapMode,
     actions: {
       unfocus: () => {
         session.host?.unfocus();
@@ -82,6 +119,10 @@ export function ensureView(pane: DiffPaneController, session: Session, store: Di
         ),
       stepTurn: (delta) => stepTurn(pane, session, delta),
       startReview: () => startReview(pane, session),
+      toggleWrap: () => {
+        const next: DiffPaneWrap = session.wrapMode === "soft-wrap" ? "ellipsis" : "soft-wrap";
+        void setWrapMode(pane, session, next);
+      },
     },
   });
   view.source = session.source;

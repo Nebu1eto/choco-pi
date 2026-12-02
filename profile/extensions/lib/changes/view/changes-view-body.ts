@@ -71,7 +71,11 @@ export abstract class ChangesViewBody extends ChangesViewHeader {
       const block = this.fileBlock(file, snapshot.revision, blockWidth);
       const start = lines.length;
       const selected = index === this.selectedIndex;
-      if (selected) this.selectedLine = start + (block.anchor ?? 0);
+      if (selected) {
+        const anchor = block.anchor ?? 0;
+        this.selectedLine = start + anchor;
+        this.selectedLineEnd = start + (block.anchorEnd ?? anchor + 1);
+      }
       const row = this.fit(block.lines[0] ?? "", blockWidth);
       const onRow =
         selected &&

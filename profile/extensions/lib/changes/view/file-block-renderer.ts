@@ -5,14 +5,15 @@ import {
   BODY_INDENT,
   bodyBlock,
   bodyNote,
-  hunkRowOfLine,
+  hunkLineRowSpan,
   renderHunkRows,
   splitRowCount,
   type BodyAnnotation,
   type BodyBlockInput,
+  type HunkRows,
 } from "./body-block.ts";
 import { sanitizeTerminalText as safe, terminalSafeFile } from "../terminal-text.ts";
-import type { DiffFile, DiffHunk } from "../types.ts";
+import type { DiffFile, DiffHunk, DiffWrapMode } from "../types.ts";
 import { excerptHeader, excerptLine, type ExcerptGroup, type PlacedItem } from "./items.ts";
 import { bodyNotice, fileRow, type PaneColor, type RowBadge } from "./rows.ts";
 import { noteStatus, type DiffNote } from "../notes.ts";
@@ -28,10 +29,16 @@ import {
   MIN_CACHED_BLOCKS,
   HIDDEN_CONTENTS,
   findingKey,
+  renderUnifiedBody,
+  renderUnifiedHunks,
 } from "./changes-view-state.ts";
 import { ChangesViewBody } from "./changes-view-body.ts";
 
 export abstract class ChangesViewBlocks extends ChangesViewBody {
+  protected wrapMode(): DiffWrapMode {
+    return this.options.wrap?.() ?? "ellipsis";
+  }
+
   protected badges(path: string): RowBadge[] {
     const badges: RowBadge[] = [];
     const findings = this.findings().byPath.get(path);
@@ -64,6 +71,7 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
       this.revealed.has(path) ? 1 : 0,
       this.rowBadges ? JSON.stringify(this.rowBadges(path)) : "",
       this.selectedHunk?.path === path ? `${this.cursorLine ?? ""}/${this.anchorLine ?? ""}` : "",
+      this.wrapMode(),
     ].join(",");
   }
 
@@ -92,6 +100,7 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
       stops.push(...(body.stops ?? []));
       block.lines.push(...body.lines);
       if (body.anchor !== undefined) block.anchor = body.anchor + bodyOffset;
+      if (body.anchorEnd !== undefined) block.anchorEnd = body.anchorEnd + bodyOffset;
       if (body.hunks) {
         block.hunks = body.hunks.map((span) => ({
           ...span,
@@ -128,6 +137,7 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
     const out: string[] = [];
     const stops: Array<CursorRow | undefined> = [];
     let anchor: number | undefined;
+    let anchorEnd: number | undefined;
     const push = (row: string, stop?: CursorRow) => {
       out.push(row);
       stops.push(stop);
@@ -164,6 +174,7 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
     const done = (): Block => {
       const block: Block = { lines: out, stops };
       if (anchor !== undefined) block.anchor = anchor;
+      if (anchorEnd !== undefined) block.anchorEnd = anchorEnd;
       if (hunkSpans.length > 0) block.hunks = hunkSpans;
       return block;
     };
@@ -196,7 +207,12 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
       const plain = terminalSafeFile(
         line && expand ? { ...raw, hunks: raw.hunks.map((hunk) => expand(hunk)) } : raw,
       );
-      return { lines: this.renderFileBody(plain, innerWidth, styler).map(indent) };
+      const wrap = this.wrapMode();
+      const plainLayout =
+        wrap === "soft-wrap"
+          ? { mode: "unified" as const, wrap, fold: () => false, foldReason: () => undefined }
+          : undefined;
+      return { lines: this.renderFileBody(plain, innerWidth, styler, plainLayout).map(indent) };
     }
     const layout = line ? this.layout() : undefined;
     const mode = layout?.mode === "split" && innerWidth >= MIN_SPLIT_WIDTH ? "split" : "unified";
@@ -255,10 +271,7 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
           : undefined;
       const at = diffFile.hunks.findIndex((hunk) => hunk.id === selectedHunkId);
       const hunk = diffFile.hunks[at];
-      if (hunk)
-        input.inverted = new Map([
-          [hunk.id, this.invertedRows(hunk, rows[at]?.lines.length ?? 0, mode)],
-        ]);
+      if (hunk) input.inverted = new Map([[hunk.id, this.invertedRows(hunk, rows[at], mode)]]);
     }
     const block = bodyBlock(input);
     const blockStops = Array.from(
@@ -270,6 +283,13 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
       if (start === undefined) continue;
       blockStops[start] = { path, hunkId: hunk.id };
       hunk.lines.forEach((_line, lineIndex) => {
+        const span = block.rowSpanOfLine(hunk.id, lineIndex);
+        if (span) {
+          for (let row = span.start; row < span.end; row += 1) {
+            if (row !== start) blockStops[row] ??= { path, hunkId: hunk.id, lineIndex };
+          }
+          return;
+        }
         const row = block.rowOfLine(hunk.id, lineIndex);
         if (row !== undefined && row !== start) {
           blockStops[row] ??= { path, hunkId: hunk.id, lineIndex };
@@ -309,10 +329,18 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
     }
     if (anchor === undefined && selectedHunkId !== undefined) {
       const onLine = line && this.cursorLine !== undefined && !this.foldedHunks.has(selectedHunkId);
-      const start = onLine
-        ? block.rowOfLine(selectedHunkId, this.cursorLine ?? 0)
-        : block.hunkStart.get(selectedHunkId);
-      anchor = blockAnchor(start);
+      if (onLine) {
+        const span = block.rowSpanOfLine(selectedHunkId, this.cursorLine ?? 0);
+        if (span) {
+          anchor = blockAnchor(span.start);
+          const endAt = blockAnchor(span.end - 1);
+          if (endAt !== undefined) anchorEnd = endAt + 1;
+        } else {
+          anchor = blockAnchor(block.rowOfLine(selectedHunkId, this.cursorLine ?? 0));
+        }
+      } else {
+        anchor = blockAnchor(block.hunkStart.get(selectedHunkId));
+      }
     }
     for (const row of this.options.fileTrailer?.(path, diffFile.hunks, width) ?? []) push(row);
     return done();
@@ -391,7 +419,13 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
     layout: BodyLayout | undefined,
     mode: "unified" | "split",
   ): RenderedHunks {
-    const key = `${innerWidth}\u0000${layout ? mode : "plain"}`;
+    const wrap = layout?.wrap ?? this.wrapMode();
+    const effectiveLayout =
+      layout ??
+      (wrap === "soft-wrap"
+        ? { mode, wrap, fold: () => false, foldReason: () => undefined }
+        : undefined);
+    const key = `${innerWidth}\u0000${layout ? mode : "plain"}\u0000${wrap}`;
     const kept = this.renderedHunks.get(path);
     if (kept && kept.raw === raw && kept.key === key) return kept;
     const expand = layout ? this.options.expandContext : undefined;
@@ -401,14 +435,17 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
     const budget = this.lastRenderBudget;
     const cutShort = () => (budget?.fallbacks ?? 0) + (budget?.highlightSkipped ?? 0);
     const before = cutShort();
-    const rows = renderHunkRows(
-      file,
-      (part) => this.renderFileBody(part, innerWidth, this.styler, layout),
-      (hunk) =>
-        layout?.fold(hunk.id)
-          ? 1
-          : 1 + (mode === "split" ? splitRowCount(hunk) : hunk.lines.length),
-    );
+    const rows =
+      this.renderFileBody === renderUnifiedBody
+        ? renderUnifiedHunks(file, innerWidth, this.styler, effectiveLayout)
+        : renderHunkRows(
+            file,
+            (part) => this.renderFileBody(part, innerWidth, this.styler, effectiveLayout),
+            (hunk) =>
+              layout?.fold(hunk.id)
+                ? 1
+                : 1 + (mode === "split" ? splitRowCount(hunk) : hunk.lines.length),
+          );
     const rendered: RenderedHunks = { raw, key, file, rows };
     if (cutShort() === before) this.renderedHunks.set(path, rendered);
     else this.renderedHunks.delete(path);
@@ -418,17 +455,27 @@ export abstract class ChangesViewBlocks extends ChangesViewBody {
   protected layout(): BodyLayout {
     return {
       mode: this.options.mode?.() ?? "unified",
+      wrap: this.wrapMode(),
       fold: (hunkId) => this.foldedHunks.has(hunkId),
       foldReason: (hunkId) => this.options.foldReason?.(hunkId) ?? "folded",
     };
   }
 
-  protected invertedRows(hunk: DiffHunk, rowCount: number, mode: "unified" | "split"): Set<number> {
+  protected invertedRows(
+    hunk: DiffHunk,
+    part: HunkRows | undefined,
+    mode: "unified" | "split",
+  ): Set<number> {
     const rows = new Set<number>();
     const cursor = this.lineCursor();
-    if (cursor && !this.foldedHunks.has(hunk.id)) {
+    if (cursor && part && !this.foldedHunks.has(hunk.id)) {
       for (const index of selectedLineIndexes(hunk, cursor)) {
-        rows.add(hunkRowOfLine(hunk, rowCount, index, mode) ?? 0);
+        const span = hunkLineRowSpan(part, hunk, index, mode);
+        if (span) {
+          for (let row = span.start; row < span.end; row += 1) rows.add(row);
+        } else {
+          rows.add(0);
+        }
       }
     }
     if (rows.size === 0) rows.add(0);

@@ -33,6 +33,7 @@ export const HELP_LINES: readonly string[] = [
   `${COPY_KEY.label.toLowerCase().padEnd(10)}copy the selected lines as code, or the whole hunk as a diff on its header`,
   "R         put a /review (agent review) instruction into the editor",
   "v         show a sensitive file's contents (this pane only, not saved)",
+  "w         toggle line wrap (ellipsis / soft-wrap)",
   "[ ]       wider/narrower        r        refresh",
   "tab/esc/q/⇧←  back to the editor (⇧→ or a click comes back)   ?  close this list",
 ];

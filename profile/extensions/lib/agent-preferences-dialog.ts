@@ -17,6 +17,8 @@ import {
   DEFAULT_STYLE,
   DIFF_PANE_DEFAULT_KEY,
   DIFF_PANE_DEFAULT_VALUES,
+  DIFF_PANE_WRAP_KEY,
+  DIFF_PANE_WRAP_VALUES,
   ON_USAGE_LIMIT_VALUES,
   PROMPT_SUGGESTION_KEY,
   SESSION_AUTO_NAME_KEY,
@@ -27,6 +29,7 @@ import {
   parseAutoCompactionPoint,
   parseContextSoftCap,
   parseDiffPaneDefault,
+  parseDiffPaneWrap,
   parseOnUsageLimit,
   parsePersona,
   readAgentPreferences,
@@ -34,6 +37,7 @@ import {
   writeAgentPreference,
   writeAgentPreferenceIfChanged,
   type DiffPaneDefault,
+  type DiffPaneWrap,
   type AutoCompactionPoint,
   type ContextSoftCap,
   type DaybreakPreference,
@@ -233,6 +237,27 @@ async function writeDiffPaneDefault(
   );
 }
 
+function diffPaneWrapMessage(value: DiffPaneWrap): string {
+  switch (value) {
+    case "ellipsis":
+      return "Diff panel wrap: ellipsis (truncate overflowing lines with …)";
+    case "soft-wrap":
+      return "Diff panel wrap: soft-wrap (wrap overflowing lines to the next row)";
+  }
+}
+
+async function writeDiffPaneWrap(ctx: ExtensionCommandContext, value: DiffPaneWrap): Promise<void> {
+  await writeAndNotify(
+    ctx,
+    async () => {
+      await writeAgentPreferenceIfChanged(DIFF_PANE_WRAP_KEY, value);
+    },
+    diffPaneWrapMessage(value),
+    (error) =>
+      `Could not update the diff panel wrap mode: ${error instanceof Error ? error.message : String(error)}`,
+  );
+}
+
 async function writeSessionAutoNameModel(
   ctx: ExtensionCommandContext,
   model: string,
@@ -319,6 +344,11 @@ function handleAgentPreferenceChange(
   if (id === DIFF_PANE_DEFAULT_KEY) {
     const status = parseDiffPaneDefault(newValue);
     if (status !== undefined) void writeDiffPaneDefault(ctx, status);
+    return { kind: "update" };
+  }
+  if (id === DIFF_PANE_WRAP_KEY) {
+    const wrap = parseDiffPaneWrap(newValue);
+    if (wrap !== undefined) void writeDiffPaneWrap(ctx, wrap);
     return { kind: "update" };
   }
   if (id === CONTEXT_SOFT_CAP_KEY) {
@@ -466,6 +496,14 @@ export function buildAgentPreferencesSection(
           currentValue: preferences.diffPaneDefault,
           values: [...DIFF_PANE_DEFAULT_VALUES],
         },
+        {
+          id: DIFF_PANE_WRAP_KEY,
+          label: "Diff panel wrap",
+          description:
+            "How overflowing lines are displayed in the /diff panel: ellipsis (default) truncates long lines with …, soft-wrap continues them onto the next row.",
+          currentValue: preferences.diffPaneWrap,
+          values: [...DIFF_PANE_WRAP_VALUES],
+        },
       );
       return items;
     },
@@ -600,6 +638,22 @@ export function resolveAgentPreferencesArgs(
     void writeDiffPaneDefault(ctx, status);
     return { open: false };
   }
+  if (command === "diff-wrap") {
+    if (rest.length === 0) {
+      return { open: true, section: "appearance", focusId: DIFF_PANE_WRAP_KEY };
+    }
+    const value = rest.join(" ");
+    const wrap = parseDiffPaneWrap(value);
+    if (wrap === undefined) {
+      ctx.ui.notify(
+        `Diff panel wrap "${value}" is not one of ${DIFF_PANE_WRAP_VALUES.join(", ")}.`,
+        "warning",
+      );
+      return { open: false };
+    }
+    void writeDiffPaneWrap(ctx, wrap);
+    return { open: false };
+  }
   return undefined;
 }
 
@@ -639,6 +693,13 @@ export function agentPreferencesCompletions(prefix: string): { value: string; la
       label: `diff ${value}`,
     })).filter((item) => item.value.startsWith(`diff ${valuePrefix}`));
   }
+  if (/^diff-wrap\s/i.test(normalized)) {
+    const valuePrefix = normalized.replace(/^diff-wrap\s+/i, "");
+    return DIFF_PANE_WRAP_VALUES.map((value) => ({
+      value: `diff-wrap ${value}`,
+      label: `diff-wrap ${value}`,
+    })).filter((item) => item.value.startsWith(`diff-wrap ${valuePrefix}`));
+  }
   const candidates = [
     "agent",
     "language ",
@@ -647,6 +708,7 @@ export function agentPreferencesCompletions(prefix: string): { value: string; la
     "usage-limit ",
     "daybreak ",
     "diff ",
+    "diff-wrap ",
   ];
   return candidates.flatMap((candidate) =>
     candidate.startsWith(normalized.toLowerCase())

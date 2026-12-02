@@ -150,6 +150,7 @@ test("the import allowlist covers every Pi 1.7.0 setting and adds only choco-pi 
     "contextSoftCap",
     "daybreakDefault",
     "diffPaneDefault",
+    "diffPaneWrap",
     FUZZY_FILE_MENTIONS_SETTING,
     "promptSuggestion",
     "sessionAutoName",

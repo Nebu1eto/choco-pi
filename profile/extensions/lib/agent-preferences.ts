@@ -39,6 +39,11 @@ export type DiffPaneDefault = "on" | "off" | "auto";
 export const DIFF_PANE_DEFAULT_VALUES: readonly DiffPaneDefault[] = ["on", "off", "auto"];
 export const DEFAULT_DIFF_PANE_DEFAULT: DiffPaneDefault = "auto";
 
+export const DIFF_PANE_WRAP_KEY = "diffPaneWrap";
+export type DiffPaneWrap = "ellipsis" | "soft-wrap";
+export const DIFF_PANE_WRAP_VALUES: readonly DiffPaneWrap[] = ["ellipsis", "soft-wrap"];
+export const DEFAULT_DIFF_PANE_WRAP: DiffPaneWrap = "ellipsis";
+
 export const CONTEXT_SOFT_CAP_KEY = "contextSoftCap";
 export const AUTO_COMPACTION_POINT_KEY = "autoCompactionPoint";
 export type ContextPreset = "strictest" | "strict" | "standard" | "permissive" | "unlimited";
@@ -138,6 +143,7 @@ export interface AgentPreferences {
   onUsageLimit?: OnUsageLimit;
   daybreak?: DaybreakPreference;
   diffPaneDefault?: DiffPaneDefault;
+  diffPaneWrap?: DiffPaneWrap;
   contextSoftCap?: ContextSoftCap;
   autoCompactionPoint?: AutoCompactionPoint;
   language?: string;
@@ -151,6 +157,7 @@ export interface ResolvedAgentPreferences extends AgentPreferences {
   onUsageLimit: OnUsageLimit;
   daybreak: DaybreakPreference;
   diffPaneDefault: DiffPaneDefault;
+  diffPaneWrap: DiffPaneWrap;
   contextSoftCap: ContextSoftCap;
   autoCompactionPoint: AutoCompactionPoint;
 }
@@ -160,6 +167,7 @@ interface AgentPreferenceValues {
   agentOnUsageLimit: OnUsageLimit;
   daybreakDefault: DaybreakPreference;
   diffPaneDefault: DiffPaneDefault;
+  diffPaneWrap: DiffPaneWrap;
   contextSoftCap: ContextSoftCap;
   autoCompactionPoint: AutoCompactionPoint;
   agentLanguage: string;
@@ -283,6 +291,7 @@ function preferencesFromSettings(settings: JsonRecord): ResolvedAgentPreferences
     daybreak: parseDaybreakPreference(settings[DAYBREAK_DEFAULT_KEY]) ?? DEFAULT_DAYBREAK,
     diffPaneDefault:
       parseDiffPaneDefault(settings[DIFF_PANE_DEFAULT_KEY]) ?? DEFAULT_DIFF_PANE_DEFAULT,
+    diffPaneWrap: parseDiffPaneWrap(settings[DIFF_PANE_WRAP_KEY]) ?? DEFAULT_DIFF_PANE_WRAP,
     contextSoftCap: parseContextSoftCap(settings[CONTEXT_SOFT_CAP_KEY]) ?? DEFAULT_CONTEXT_SOFT_CAP,
     autoCompactionPoint:
       parseAutoCompactionPoint(settings[AUTO_COMPACTION_POINT_KEY]) ??
@@ -324,6 +333,18 @@ export function parseDiffPaneDefault(value: RuntimeValue): DiffPaneDefault | und
       return "off";
     case "auto":
       return "auto";
+    default:
+      return undefined;
+  }
+}
+
+export function parseDiffPaneWrap(value: RuntimeValue): DiffPaneWrap | undefined {
+  if (!isString(value)) return undefined;
+  switch (value.trim().toLowerCase()) {
+    case "ellipsis":
+      return "ellipsis";
+    case "soft-wrap":
+      return "soft-wrap";
     default:
       return undefined;
   }

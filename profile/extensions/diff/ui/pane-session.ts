@@ -3,7 +3,12 @@ import type { DiffSource, DiffStore } from "../../lib/changes/git/model.ts";
 import { sanitizeTerminalText } from "../../lib/changes/terminal-text.ts";
 import { createTurnCheckpointProvider } from "../core/checkpoints.ts";
 import { isStaleContextError } from "../../lib/lifecycle.ts";
-import { DEFAULT_DIFF_PANE_DEFAULT, type DiffPaneDefault } from "../../lib/agent-preferences.ts";
+import {
+  DEFAULT_DIFF_PANE_DEFAULT,
+  DEFAULT_DIFF_PANE_WRAP,
+  type DiffPaneDefault,
+  type DiffPaneWrap,
+} from "../../lib/agent-preferences.ts";
 import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import { sourceLabel, type PaneColor } from "./format.ts";
 import { createPrefsStore, DEFAULT_PANE_PREFS, prefsPath, type PrefsStore } from "./prefs.ts";
@@ -34,6 +39,8 @@ export function sessionFor(pane: DiffPaneController, ctx: ExtensionContext): Ses
     sourceGeneration: 0,
     defaultStatus: DEFAULT_DIFF_PANE_DEFAULT,
     defaultStatusChosen: false,
+    wrapMode: DEFAULT_DIFF_PANE_WRAP,
+    wrapModeChosen: false,
     autoArmed: true,
     autoHinted: false,
     autoFailed: false,
@@ -45,6 +52,19 @@ export function sessionFor(pane: DiffPaneController, ctx: ExtensionContext): Ses
       session.defaultStatus = status;
       session.defaultStatusChosen = true;
       if (status === "auto") session.autoArmed = true;
+    });
+  }
+  if (pane.deps.onWrapModeChange) {
+    session.unsubscribeWrapMode = pane.deps.onWrapModeChange((mode) => {
+      if (!session.alive || pane.current !== session) return;
+      const changed = session.wrapMode !== mode;
+      session.wrapMode = mode;
+      session.wrapModeChosen = true;
+      if (changed && session.view) {
+        session.view.invalidate();
+        session.view.revealSelection();
+        session.host?.requestRender();
+      }
     });
   }
   pane.current = session;
@@ -64,6 +84,16 @@ export async function readDefaultStatusSafe(pane: DiffPaneController): Promise<D
     return await read();
   } catch {
     return DEFAULT_DIFF_PANE_DEFAULT;
+  }
+}
+
+export async function readWrapModeSafe(pane: DiffPaneController): Promise<DiffPaneWrap> {
+  const read = pane.deps.readWrapMode;
+  if (!read) return DEFAULT_DIFF_PANE_WRAP;
+  try {
+    return await read();
+  } catch {
+    return DEFAULT_DIFF_PANE_WRAP;
   }
 }
 
@@ -167,6 +197,8 @@ export function shutdown(pane: DiffPaneController, session: Session): void {
   if (pane.current === session) pane.current = undefined;
   session.unsubscribeDefaultStatus?.();
   session.unsubscribeDefaultStatus = undefined;
+  session.unsubscribeWrapMode?.();
+  session.unsubscribeWrapMode = undefined;
   session.escapeArmedUntil = undefined;
   session.removeInputListener?.();
   session.removeInputListener = undefined;

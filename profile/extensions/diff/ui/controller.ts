@@ -19,6 +19,7 @@ import {
   prefs,
   sessionFor,
   readDefaultStatusSafe,
+  readWrapModeSafe,
   sessionHasBaseline,
   say,
   reportFailure,
@@ -36,6 +37,8 @@ import {
 import { sendNotes, clearNotes, startReview } from "./pane-actions.ts";
 import {
   setWidth,
+  setWrapMode,
+  wrapModeStatus,
   openPane,
   showInline,
   userOpen,
@@ -70,13 +73,24 @@ export function registerDiffPane(pi: ExtensionAPI, deps: DiffPaneDependencies): 
     if (previous?.alive) shutdown(pane, previous);
     const session = sessionFor(pane, ctx);
     if (ctx.mode !== "tui") return;
-    const load = Promise.all([prefs(pane).load(), readDefaultStatusSafe(pane)]).then(
-      ([saved, defaultStatus]) => {
-        if (!session.alive || pane.current !== session) return;
-        if (!session.defaultStatusChosen) session.defaultStatus = defaultStatus;
-        if (!session.userActed) session.width = saved.width;
-      },
-    );
+    const load = Promise.all([
+      prefs(pane).load(),
+      readDefaultStatusSafe(pane),
+      readWrapModeSafe(pane),
+    ]).then(([saved, defaultStatus, wrapMode]) => {
+      if (!session.alive || pane.current !== session) return;
+      if (!session.defaultStatusChosen) session.defaultStatus = defaultStatus;
+      if (!session.wrapModeChosen) {
+        const changed = session.wrapMode !== wrapMode;
+        session.wrapMode = wrapMode;
+        if (changed && session.view) {
+          session.view.invalidate();
+          session.view.revealSelection();
+          session.host?.requestRender();
+        }
+      }
+      if (!session.userActed) session.width = saved.width;
+    });
     session.prefsPending = load;
     try {
       await load;
@@ -132,6 +146,8 @@ export function registerDiffPane(pi: ExtensionAPI, deps: DiffPaneDependencies): 
           ctx.ui.notify("Notes and turn sources need the diff pane in the terminal UI.", "info");
         } else if (command.kind === "auto") {
           ctx.ui.notify("The diff pane opens by itself only in the terminal UI.", "info");
+        } else if (command.kind === "wrap") {
+          ctx.ui.notify("Line wrap applies to the diff pane in the terminal UI.", "info");
         } else if (command.kind === "source") {
           applySource(pane, session, command.source);
           await showInline(pane, session, undefined);
@@ -170,6 +186,13 @@ export function registerDiffPane(pi: ExtensionAPI, deps: DiffPaneDependencies): 
         case "width":
           setWidth(pane, session, command.width);
           if (!session.host) ctx.ui.notify(`Diff pane width set to ${session.width}.`, "info");
+          return;
+        case "wrap":
+          if (command.mode !== undefined) {
+            await setWrapMode(pane, session, command.mode);
+          } else {
+            say(pane, session, wrapModeStatus(session.wrapMode));
+          }
           return;
         case "refresh":
           if (session.host) manualRefresh(pane, session);

@@ -323,6 +323,9 @@ export class ChangesView extends ChangesViewNavigation implements PaneSurface {
       case "reveal":
         this.reveal();
         break;
+      case "toggleWrap":
+        actions.toggleWrap?.();
+        break;
       case undefined:
         return;
     }

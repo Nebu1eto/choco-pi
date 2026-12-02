@@ -52,11 +52,14 @@ export type HighlightLimits = {
   maxDiffLines: number;
 };
 
+export type DiffWrapMode = "ellipsis" | "soft-wrap";
+
 export type DiffRenderOptions = {
   mode: "unified" | "split";
   width: number;
   highlight: HighlightFn;
   fold: (hunkId: string) => boolean;
+  wrap?: DiffWrapMode;
 };
 
 export type TurnTreeProvider = {

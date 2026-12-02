@@ -7,11 +7,15 @@ import type {
   FileExcerpt,
   FileSummary,
 } from "../git/model.ts";
-import { renderDiffFile, type IntralineBudget } from "../render/diff-render.ts";
+import {
+  renderDiffFile,
+  renderDiffFileHunks,
+  type IntralineBudget,
+} from "../render/diff-render.ts";
 import type { HunkRows, BodyAnnotation } from "./body-block.ts";
 import { createHighlight, DEFAULT_HIGHLIGHT } from "../render/highlight.ts";
 import { sanitizeTerminalText as safe, terminalSafeFile } from "../terminal-text.ts";
-import type { DiffFile, DiffHunk } from "../types.ts";
+import type { DiffFile, DiffHunk, DiffWrapMode } from "../types.ts";
 import {
   EMPTY_FINDINGS,
   type FindingsSummary,
@@ -49,10 +53,12 @@ export type PaneActions = {
   cycleSource?(): void;
   stepTurn?(delta: -1 | 1): void;
   startReview?(): void;
+  toggleWrap?(): void;
 };
 
 export type BodyLayout = {
   mode: "unified" | "split";
+  wrap?: DiffWrapMode;
   fold(hunkId: string): boolean;
   foldReason(hunkId: string): string | undefined;
 };
@@ -70,6 +76,7 @@ export const renderUnifiedBody: FileBodyRenderer = (file, width, styler, layout)
     {
       mode: layout?.mode ?? "unified",
       width,
+      wrap: layout?.wrap ?? "ellipsis",
       highlight: createHighlight({
         config: DEFAULT_HIGHLIGHT,
         filePath: file.path,
@@ -80,6 +87,34 @@ export const renderUnifiedBody: FileBodyRenderer = (file, width, styler, layout)
     },
     styler,
   ).slice(1);
+
+export function renderUnifiedHunks(
+  file: DiffFile,
+  width: number,
+  styler: PaneStyler,
+  layout?: BodyLayout,
+): HunkRows[] {
+  return renderDiffFileHunks(
+    file,
+    {
+      mode: layout?.mode ?? "unified",
+      width,
+      wrap: layout?.wrap ?? "ellipsis",
+      highlight: createHighlight({
+        config: DEFAULT_HIGHLIGHT,
+        filePath: file.path,
+        diffLines: file.hunks.reduce((total, hunk) => total + hunk.lines.length, 0),
+      }),
+      fold: (hunkId) => layout?.fold(hunkId) ?? false,
+      foldReason: (hunkId) => layout?.foldReason(hunkId),
+    },
+    styler,
+  ).map((hunk) =>
+    hunk.lineSpans !== undefined
+      ? { lines: hunk.lines, mapped: true, lineSpans: hunk.lineSpans }
+      : { lines: hunk.lines, mapped: false },
+  );
+}
 
 export type LoadedBody = { revision: number; body: FileBody };
 
@@ -96,6 +131,7 @@ export const MAX_FITTED_ROWS = 50_000;
 export type Block = {
   lines: string[];
   anchor?: number;
+  anchorEnd?: number;
   stops?: Array<CursorRow | undefined>;
   hunks?: HunkSpan[];
 };
@@ -135,6 +171,7 @@ export type ChangesViewOptions = {
   foldReason?: (hunkId: string) => string | undefined;
   reviewedHunks?: () => ReadonlySet<string>;
   mode?: () => "unified" | "split";
+  wrap?: () => DiffWrapMode;
   search?: (query: string) => readonly LineTarget[];
   expandContext?: (hunk: DiffHunk) => DiffHunk;
   annotations?: (path: string, hunks: readonly DiffHunk[], width: number) => BodyAnnotation[];
@@ -209,6 +246,7 @@ export abstract class ChangesViewState {
   protected scroller: PaneScroller | undefined;
   protected lastWidth = 0;
   protected selectedLine = 0;
+  protected selectedLineEnd = 0;
   protected cachedRevision: number | undefined;
   protected recordedVersion = 0;
   protected commentsVersion = 0;

@@ -1,8 +1,10 @@
 import type { DiffSource } from "../../lib/changes/git/model.ts";
+import type { DiffPaneWrap } from "../../lib/agent-preferences.ts";
 
 export type DiffCommand =
   | { kind: "toggle" | "open" | "close" | "focus" | "refresh" }
   | { kind: "width"; width: number }
+  | { kind: "wrap"; mode: DiffPaneWrap | undefined }
   | { kind: "source"; source: DiffSource }
   | { kind: "source-turn"; turn: number | undefined }
   | { kind: "source-branch"; base: string | undefined }
@@ -12,7 +14,7 @@ export type DiffCommand =
   | { kind: "invalid"; message: string };
 
 export const DIFF_USAGE =
-  "Usage: /diff [open | close | focus | width <columns> | refresh | source session | source uncommitted | source turn [<n>] | source branch [<base>] | auto on | auto off | notes send | notes clear | review]";
+  "Usage: /diff [open | close | focus | width <columns> | wrap ellipsis | wrap soft-wrap | refresh | source session | source uncommitted | source turn [<n>] | source branch [<base>] | auto on | auto off | notes send | notes clear | review]";
 
 const SOURCE_USAGE = "Usage: /diff source session | uncommitted | turn [<n>] | branch [<base>]";
 
@@ -23,6 +25,8 @@ export const DIFF_SUBCOMMANDS = [
   { value: "close", description: "Close the diff pane" },
   { value: "focus", description: "Move keyboard focus into the pane" },
   { value: "width", description: "Set the pane width in columns" },
+  { value: "wrap ellipsis", description: "Truncate overflowing lines in the diff pane with …" },
+  { value: "wrap soft-wrap", description: "Soft-wrap overflowing lines onto the next row" },
   { value: "refresh", description: "Re-read the working tree now" },
   { value: "source session", description: "Changes made since this session began (default)" },
   { value: "source uncommitted", description: "Compare HEAD with the working tree" },
@@ -58,6 +62,16 @@ export function parseDiffCommand(args: string): DiffCommand {
         return { kind: "invalid", message: "Usage: /diff width <columns>" };
       }
       return { kind: "width", width: value };
+    }
+    case "wrap": {
+      const [mode, ...extra] = rest;
+      if (
+        extra.length === 0 &&
+        (mode === undefined || mode === "ellipsis" || mode === "soft-wrap")
+      ) {
+        return { kind: "wrap", mode };
+      }
+      return { kind: "invalid", message: "Usage: /diff wrap ellipsis | wrap soft-wrap" };
     }
     case "source": {
       const [kind, base, ...extra] = rest;

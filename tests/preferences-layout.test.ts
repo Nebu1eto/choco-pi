@@ -520,6 +520,7 @@ test(
         [{ initialSection: "codex", initialFocusId: "editConfig" }, "tools"],
         [{ initialSection: "model", initialFocusId: "piModel" }, "model"],
         [{ initialSection: "appearance", initialFocusId: "diffPaneDefault" }, "appearance"],
+        [{ initialSection: "appearance", initialFocusId: "diffPaneWrap" }, "appearance"],
         [{ initialSection: "advanced" }, "advanced"],
       ] as const) {
         const panel = openPanel(module, config, sections, initial);
@@ -546,6 +547,15 @@ test(
         assert.match(cursorRow(diffFocused), /^Diff panel/);
       } finally {
         diffFocused.dispose();
+      }
+      const wrapFocused = openPanel(module, config, sections, {
+        initialSection: "appearance",
+        initialFocusId: "diffPaneWrap",
+      });
+      try {
+        assert.match(cursorRow(wrapFocused), /^Diff panel wrap/);
+      } finally {
+        wrapFocused.dispose();
       }
     });
   },

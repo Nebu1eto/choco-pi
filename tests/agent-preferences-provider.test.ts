@@ -102,6 +102,7 @@ test(
         "contextSoftCap",
         "autoCompactionPoint",
         "diffPaneDefault",
+        "diffPaneWrap",
       ],
     );
     assert.equal(items[0].currentValue, "Match user");
@@ -149,6 +150,10 @@ test(
     assert.equal(items[10].currentValue, "auto");
     assert.deepEqual(items[10].values, ["on", "off", "auto"]);
     assert.ok(items[10].description?.includes("/diff"));
+    assert.equal(items[11].label, "Diff panel wrap");
+    assert.equal(items[11].currentValue, "ellipsis");
+    assert.deepEqual(items[11].values, ["ellipsis", "soft-wrap"]);
+    assert.ok(items[11].description?.includes("/diff"));
 
     assert.deepEqual(section.handleChange("agentLanguage", "Korean"), { kind: "update" });
     assert.deepEqual(section.handleChange("agentStyle", "concise"), { kind: "update" });
@@ -159,6 +164,8 @@ test(
     assert.deepEqual(section.handleChange("autoCompactionPoint", "unlimited"), { kind: "update" });
     assert.deepEqual(section.handleChange("diffPaneDefault", "on"), { kind: "update" });
     assert.deepEqual(section.handleChange("diffPaneDefault", "bogus"), { kind: "update" });
+    assert.deepEqual(section.handleChange("diffPaneWrap", "soft-wrap"), { kind: "update" });
+    assert.deepEqual(section.handleChange("diffPaneWrap", "bogus"), { kind: "update" });
     assert.deepEqual(section.handleChange("contextSoftCap", "bogus"), { kind: "update" });
     assert.deepEqual(section.handleChange("sessionAutoNameModel", "openai/gpt-5.6-luna"), {
       kind: "update",
@@ -178,6 +185,7 @@ test(
     assert.equal(settings.contextSoftCap, "strict", "an invalid value is not persisted");
     assert.equal(settings.autoCompactionPoint, "unlimited");
     assert.equal(settings.diffPaneDefault, "on", "an invalid diff panel default is not persisted");
+    assert.equal(settings.diffPaneWrap, "soft-wrap", "an invalid diff panel wrap is not persisted");
     assert.equal(settings.sessionAutoName, false);
     assert.equal(settings.sessionAutoNameModel, "openai/gpt-5.6-luna");
     assert.ok(
@@ -280,12 +288,18 @@ test(
       section: "appearance",
       focusId: "diffPaneDefault",
     });
+    assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap", ctx), {
+      open: true,
+      section: "appearance",
+      focusId: "diffPaneWrap",
+    });
 
     assert.deepEqual(resolveAgentPreferencesArgs("language Japanese", ctx), { open: false });
     assert.deepEqual(resolveAgentPreferencesArgs("style concise", ctx), { open: false });
     assert.deepEqual(resolveAgentPreferencesArgs("persona pessimistic", ctx), { open: false });
     assert.deepEqual(resolveAgentPreferencesArgs("usage-limit fallback", ctx), { open: false });
     assert.deepEqual(resolveAgentPreferencesArgs("diff off", ctx), { open: false });
+    assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap soft-wrap", ctx), { open: false });
     await settleWrites();
     const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
     assert.equal(settings.agentLanguage, "Japanese");
@@ -293,8 +307,9 @@ test(
     assert.equal(settings.agentPersona, "pessimistic");
     assert.equal(settings.agentOnUsageLimit, "fallback");
     assert.equal(settings.diffPaneDefault, "off");
+    assert.equal(settings.diffPaneWrap, "soft-wrap");
     assert.deepEqual(notices.at(-1), [
-      "Diff panel default: off (manual only; /diff opens it)",
+      "Diff panel wrap: soft-wrap (wrap overflowing lines to the next row)",
       "info",
     ]);
 
@@ -304,6 +319,15 @@ test(
     assert.equal(diffUnchanged.diffPaneDefault, "off");
     assert.deepEqual(notices.at(-1), [
       'Diff panel default "bogus" is not one of on, off, auto.',
+      "warning",
+    ]);
+
+    assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap bogus", ctx), { open: false });
+    await settleWrites();
+    const wrapUnchanged = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    assert.equal(wrapUnchanged.diffPaneWrap, "soft-wrap");
+    assert.deepEqual(notices.at(-1), [
+      'Diff panel wrap "bogus" is not one of ellipsis, soft-wrap.',
       "warning",
     ]);
 
@@ -382,7 +406,10 @@ test("usage-limit completions offer the command and filter its values", () => {
 });
 
 test("diff completions offer the command and filter its values", () => {
-  assert.deepEqual(agentPreferencesCompletions("di"), [{ value: "diff ", label: "diff" }]);
+  assert.deepEqual(agentPreferencesCompletions("di"), [
+    { value: "diff ", label: "diff" },
+    { value: "diff-wrap ", label: "diff-wrap" },
+  ]);
   assert.deepEqual(agentPreferencesCompletions("diff "), [
     { value: "diff on", label: "diff on" },
     { value: "diff off", label: "diff off" },
@@ -391,6 +418,13 @@ test("diff completions offer the command and filter its values", () => {
   assert.deepEqual(agentPreferencesCompletions("diff o"), [
     { value: "diff on", label: "diff on" },
     { value: "diff off", label: "diff off" },
+  ]);
+  assert.deepEqual(agentPreferencesCompletions("diff-wrap "), [
+    { value: "diff-wrap ellipsis", label: "diff-wrap ellipsis" },
+    { value: "diff-wrap soft-wrap", label: "diff-wrap soft-wrap" },
+  ]);
+  assert.deepEqual(agentPreferencesCompletions("diff-wrap s"), [
+    { value: "diff-wrap soft-wrap", label: "diff-wrap soft-wrap" },
   ]);
 });
 

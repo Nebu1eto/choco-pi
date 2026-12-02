@@ -14,7 +14,9 @@ export function bodyNote(
   return truncateToWidth(`${BODY_INDENT}${styler.fg(color, text)}`, width, "…");
 }
 
-export type HunkRows = { lines: string[]; mapped: boolean };
+export type RowSpan = { start: number; end: number };
+
+export type HunkRows = { lines: string[]; mapped: boolean; lineSpans?: readonly RowSpan[] };
 
 export function renderHunkRows<File extends { hunks: readonly DiffHunk[] }>(
   file: File,
@@ -81,6 +83,23 @@ export function hunkRowOfLine(
   return undefined;
 }
 
+export function hunkLineRowSpan(
+  part: Pick<HunkRows, "lines" | "lineSpans">,
+  hunk: DiffHunk,
+  lineIndex: number,
+  mode: "unified" | "split",
+): RowSpan | undefined {
+  if (part.lineSpans !== undefined) {
+    const span = part.lineSpans[lineIndex];
+    if (span && span.start >= 0 && span.end > span.start && span.end <= part.lines.length) {
+      return span;
+    }
+    return undefined;
+  }
+  const row = hunkRowOfLine(hunk, part.lines.length, lineIndex, mode);
+  return row === undefined ? undefined : { start: row, end: row + 1 };
+}
+
 export type AnnotationPlace = "header" | "end" | { afterLine: number };
 
 export type BodyAnnotation = { hunkId: string; place: AnnotationPlace; lines: string[] };
@@ -102,6 +121,7 @@ export type BodyBlock = {
   lines: string[];
   hunkStart: Map<string, number>;
   rowOfLine(hunkId: string, lineIndex: number): number | undefined;
+  rowSpanOfLine(hunkId: string, lineIndex: number): RowSpan | undefined;
   annotationRows: number[];
 };
 
@@ -128,6 +148,7 @@ export function bodyBlock(input: BodyBlockInput): BodyBlock {
   const lines: string[] = [];
   const hunkStart = new Map<string, number>();
   const lineRows = new Map<string, Map<number, number>>();
+  const lineSpanRows = new Map<string, Map<number, RowSpan>>();
   const annotationRows = Array.from({ length: input.annotations?.length ?? 0 }, () => -1);
   input.hunks.forEach((hunk, hunkIndex) => {
     const part = input.rows[hunkIndex] ?? { lines: [], mapped: false };
@@ -142,8 +163,8 @@ export function bodyBlock(input: BodyBlockInput): BodyBlock {
       if (part.lines.length === 0 || annotation.place === "end") end.push(index);
       else if (annotation.place === "header") place(0, index);
       else {
-        const row = hunkRowOfLine(hunk, part.lines.length, annotation.place.afterLine, mode);
-        place(row ?? part.lines.length - 1, index);
+        const span = hunkLineRowSpan(part, hunk, annotation.place.afterLine, mode);
+        place(span ? span.end - 1 : part.lines.length - 1, index);
       }
     });
     const rows = new Map<number, number>();
@@ -165,17 +186,26 @@ export function bodyBlock(input: BodyBlockInput): BodyBlock {
     });
     for (const index of end) emit(index);
     const byLine = new Map<number, number>();
+    const spansByLine = new Map<number, RowSpan>();
     hunk.lines.forEach((_line, lineIndex) => {
-      const row = hunkRowOfLine(hunk, part.lines.length, lineIndex, mode);
-      const at = rows.get(row ?? 0);
-      if (at !== undefined) byLine.set(lineIndex, at);
+      const span = hunkLineRowSpan(part, hunk, lineIndex, mode);
+      const startAt = rows.get(span?.start ?? 0);
+      if (startAt !== undefined) byLine.set(lineIndex, startAt);
+      if (span) {
+        const endAt = rows.get(span.end - 1);
+        if (startAt !== undefined && endAt !== undefined) {
+          spansByLine.set(lineIndex, { start: startAt, end: endAt + 1 });
+        }
+      }
     });
     lineRows.set(hunk.id, byLine);
+    lineSpanRows.set(hunk.id, spansByLine);
   });
   return {
     lines,
     hunkStart,
     annotationRows,
     rowOfLine: (hunkId, lineIndex) => lineRows.get(hunkId)?.get(lineIndex) ?? hunkStart.get(hunkId),
+    rowSpanOfLine: (hunkId, lineIndex) => lineSpanRows.get(hunkId)?.get(lineIndex),
   };
 }
