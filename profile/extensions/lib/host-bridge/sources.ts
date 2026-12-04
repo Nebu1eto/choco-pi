@@ -1,4 +1,5 @@
 import { arr, bool, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { finiteNum } from "../finite-number.ts";
 
 import { isRuntimeRecord, isString, type RuntimeValue } from "../runtime-values.ts";
@@ -127,21 +128,13 @@ function isGoalRuntime(value: RuntimeValue): value is GoalRuntime {
   );
 }
 
-function globalSlot(key: symbol): RuntimeValue {
-  // SAFETY: Process-global symbol slots are published by sibling packages; the value is validated before use.
-  const slots = globalThis as typeof globalThis & {
-    [slot: symbol]: RuntimeValue;
-  };
-  return slots[key];
-}
-
 function subagentRegistry(): SubagentRegistry | undefined {
-  const slot = globalSlot(SUBAGENT_REGISTRY_SYMBOL);
+  const slot = readGlobalSlot(SUBAGENT_REGISTRY_SYMBOL);
   return isSubagentRegistry(slot) ? slot : undefined;
 }
 
 function shellManager(): ShellManager | undefined {
-  const slot = globalSlot(SHELL_MANAGER_SYMBOL);
+  const slot = readGlobalSlot(SHELL_MANAGER_SYMBOL);
   return isShellManager(slot) ? slot : undefined;
 }
 
@@ -267,7 +260,7 @@ function createShellSource(sessionId: string): ShellSource {
 }
 
 function goalRuntime(sessionId: string): GoalRuntime | undefined {
-  const slot = globalSlot(GOAL_RUNTIME_SYMBOL);
+  const slot = readGlobalSlot(GOAL_RUNTIME_SYMBOL);
   if (!(slot instanceof Map)) return undefined;
   const runtime: unknown = slot.get(sessionId);
   if (!isGoalRuntime(runtime)) return undefined;

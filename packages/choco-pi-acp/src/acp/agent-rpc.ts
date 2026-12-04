@@ -17,8 +17,7 @@ export async function attemptRpc<Value>(request: Promise<Value>): Promise<RpcAtt
   try {
     return { value: await request, error: null };
   } catch (error) {
-    // SAFETY: promise rejections may contain any JavaScript value; BoundaryValue is the
-    const failure = error as BoundaryValue;
+    const failure: BoundaryValue = error;
     return { value: null, error: failure };
   }
 }

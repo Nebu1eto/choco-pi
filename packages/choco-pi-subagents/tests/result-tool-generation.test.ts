@@ -1,32 +1,16 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import subagentsExtension from "../src/index.ts";
 import { claimSubagentResultRead } from "../src/result-read.ts";
-import type { AgentRecord } from "../src/types.ts";
 import { loadExtensionHost } from "./fixtures/extension-host.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
 import { useProfileAgents } from "./fixtures/profile-agents.ts";
 import { reasonValidator } from "./fixtures/json-shapes.ts";
 import { parseJson } from "./fixtures/parse-json.ts";
-
-interface GlobalManagerEntry {
-  getRecord(id: string): AgentRecord | undefined;
-  waitForAll(): Promise<void>;
-  spawn(
-    pi: ExtensionAPI,
-    ctx: ExtensionContext,
-    type: string,
-    prompt: string,
-    options: { description: string; isBackground: boolean; isolated: boolean },
-  ): string;
-}
+import { managerSlotValue, readManagerEntry } from "./fixtures/manager-slot.ts";
 
 async function fixture(t: TestContext, sessionId: string) {
   const missedNotifications = { count: 0 };
@@ -51,13 +35,8 @@ function resultText(result: Awaited<ReturnType<ToolDefinition["execute"]>>): str
 }
 
 test("top-level get_subagent_result refuses repeated generation reads and retains missed results", async (t) => {
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: This test reads only the package's documented process-global manager slot.
-  const registry = globalThis as typeof globalThis & {
-    [registryKey: symbol]: GlobalManagerEntry | undefined;
-  };
   const root = await fixture(t, "result-generation-probe");
-  const manager = registry[key];
+  const manager = readManagerEntry();
   assert.ok(manager);
   const resultTool = root.tool("get_subagent_result");
   assert.ok(resultTool);
@@ -124,17 +103,12 @@ test("top-level get_subagent_result refuses repeated generation reads and retain
   } finally {
     await root.shutdown();
   }
-  assert.equal(registry[key], undefined);
+  assert.equal(managerSlotValue(), undefined);
 });
 
 test("top-level get_subagent_result treats an aborted wait as benign and releases its claim", async (t) => {
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: This test reads only the package's documented process-global manager slot.
-  const registry = globalThis as typeof globalThis & {
-    [registryKey: symbol]: GlobalManagerEntry | undefined;
-  };
   const root = await fixture(t, "result-abort-probe");
-  const manager = registry[key];
+  const manager = readManagerEntry();
   assert.ok(manager);
   try {
     const context = root.ctx;
@@ -164,7 +138,7 @@ test("top-level get_subagent_result treats an aborted wait as benign and release
   } finally {
     await root.shutdown();
   }
-  assert.equal(registry[key], undefined);
+  assert.equal(managerSlotValue(), undefined);
 });
 
 test("get_workflow_result treats an aborted wait as benign and leaves the workflow unconsumed", async (t) => {

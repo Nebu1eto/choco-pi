@@ -1,3 +1,4 @@
+import { errorCode } from "@choco-pi/shared/value-guards";
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
@@ -151,8 +152,7 @@ export async function verifyToolBinary(
     });
 
     proc.on("error", (err) => {
-      // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-      const errno = (err as NodeJS.ErrnoException).code;
+      const errno = errorCode(err);
       if (errno === "EAGAIN" || errno === "EBUSY" || errno === "ETIMEDOUT") {
         onTransient?.();
       }

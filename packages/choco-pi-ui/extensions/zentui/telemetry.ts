@@ -44,17 +44,10 @@ function resolveAutoCompaction(
   factory: SettingsManagerFactory | undefined,
 ): boolean | undefined {
   try {
-    const isProjectTrusted =
-      // SAFETY: the preceding runtime guard validates the members used through this structural view.
-      (
-        ctx as ExtensionContext & {
-          isProjectTrusted?: () => BoundaryValue;
-        }
-      ).isProjectTrusted;
-    if (!isCallable(factory?.create) || !isCallable(isProjectTrusted)) {
+    if (!isCallable(factory?.create) || !(ctx.isProjectTrusted instanceof Function)) {
       return undefined;
     }
-    const trusted = isProjectTrusted.call(ctx);
+    const trusted: BoundaryValue = ctx.isProjectTrusted();
     if (!isBoolean(trusted)) return undefined;
     const settings = factory.create(ctx.cwd, undefined, { projectTrusted: trusted });
     if (!isCallable(settings?.drainErrors) || !isCallable(settings.getCompactionEnabled)) {

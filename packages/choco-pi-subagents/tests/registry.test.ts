@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bool, compile, obj, str } from "@earendil-works/pi-schema";
 
 import { runInChildSessionContext } from "../src/child-context.ts";
@@ -13,6 +12,7 @@ import type {
 } from "../src/ui/shell-section-contract.ts";
 import { loadExtension, type LoadedExtension } from "./fixtures/load-extension.ts";
 import { createModellessSdk, makeExtensionContext } from "./sdk-fixture.ts";
+import { MANAGER_SLOT, managerSlotValue, readManagerEntry } from "./fixtures/manager-slot.ts";
 
 const statusMessageResult = compile(
   obj(
@@ -33,17 +33,12 @@ function activateSubagents(): Promise<LoadedExtension> {
 }
 
 test("root registry capabilities survive a child activation", async () => {
-  const key = Symbol.for("pi-subagents:manager");
   type RegistryEntry = {
     hasFleetRows?: unknown;
     isFleetActive?: unknown;
     registerShellSection(provider: ShellSectionProvider): ShellSectionRegistration;
     getAllRecords(): AgentRecord[];
     stop(id: string): boolean;
-  };
-  // SAFETY: This test reads only its symbol-keyed optional registry slot on the global object.
-  const registry = globalThis as typeof globalThis & {
-    [registryKey: symbol]: RegistryEntry | undefined;
   };
   let storedEntry: RegistryEntry | undefined;
   let bufferedRegistration: ShellSectionRegistration | undefined;
@@ -59,7 +54,7 @@ test("root registry capabilities survive a child activation", async () => {
     stop: async () => {},
     openViewer: async () => {},
   };
-  Object.defineProperty(registry, key, {
+  Object.defineProperty(globalThis, MANAGER_SLOT, {
     configurable: true,
     get: () => storedEntry,
     set: (entry: RegistryEntry | undefined) => {
@@ -113,7 +108,7 @@ test("root registry capabilities survive a child activation", async () => {
     assert.ok(shutdown);
     await shutdown();
   }
-  assert.equal(registry[key], undefined);
+  assert.equal(managerSlotValue(), undefined);
 });
 
 test("root activation wires the live manager into a persisted turn-start status handler", async (t) => {
@@ -121,25 +116,8 @@ test("root activation wires the live manager into a persisted turn-start status 
   t.after(() => {
     host.session.dispose();
   });
-  const key = Symbol.for("pi-subagents:manager");
-  type RegistryEntry = {
-    hasRunning(): boolean;
-    getAllRecords(): AgentRecord[];
-    stop(id: string): boolean;
-    spawn(
-      pi: ExtensionAPI,
-      ctx: ExtensionContext,
-      type: string,
-      prompt: string,
-      options: { description: string; isBackground: boolean; isolated: boolean },
-    ): string;
-  };
-  // SAFETY: This test reads only its symbol-keyed registry entry from the actual activation.
-  const registry = globalThis as typeof globalThis & {
-    [registryKey: symbol]: RegistryEntry | undefined;
-  };
   const root = await activateSubagents();
-  const rootEntry = registry[key];
+  const rootEntry = readManagerEntry();
   assert.ok(rootEntry);
 
   try {
@@ -171,5 +149,5 @@ test("root activation wires the live manager into a persisted turn-start status 
     assert.ok(shutdown);
     await shutdown();
   }
-  assert.equal(registry[key], undefined);
+  assert.equal(managerSlotValue(), undefined);
 });

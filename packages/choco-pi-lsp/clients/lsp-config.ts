@@ -122,9 +122,7 @@ export function persistPiLensGlobalConfigKey(
   try {
     let raw: Record<string, LspDictionaryValue> = {};
     try {
-      // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-      const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8")) as unknown;
-
+      const parsed: LspBoundaryValue = JSON.parse(fs.readFileSync(configPath, "utf-8"));
       if (parsed && isObjectRecord(parsed) && !Array.isArray(parsed)) {
         raw = parsed;
       }
@@ -285,8 +283,7 @@ export function loadPiLensGlobalConfig(
   configPath = getPiLensGlobalConfigPath(),
 ): PiLensGlobalConfig | undefined {
   try {
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8")) as unknown;
+    const parsed: LspBoundaryValue = JSON.parse(fs.readFileSync(configPath, "utf-8"));
     return parsePiLensGlobalConfig(parsed, configPath);
   } catch {
     return undefined;
@@ -300,8 +297,7 @@ function parsePiLensGlobalConfigContents(
   configPath: string,
 ): PiLensGlobalConfig | undefined {
   try {
-    // SAFETY: JSON.parse is intentionally retained as an untrusted boundary value; parsePiLensGlobalConfig validates it before field access.
-    const parsed = JSON.parse(contents) as LspBoundaryValue;
+    const parsed: LspBoundaryValue = JSON.parse(contents);
     return parsePiLensGlobalConfig(parsed, configPath);
   } catch (error) {
     throw new Error(`Could not parse choco-pi-lsp config at ${configPath}`, { cause: error });

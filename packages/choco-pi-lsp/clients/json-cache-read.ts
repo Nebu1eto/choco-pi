@@ -11,8 +11,7 @@ export function readJsonCache<T>(
   onError?: (err: LspBoundaryValue) => void,
 ): T | undefined {
   try {
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const parsed = JSON.parse(fs.readFileSync(path, "utf-8")) as unknown;
+    const parsed: LspBoundaryValue = JSON.parse(fs.readFileSync(path, "utf-8"));
     return validate(parsed);
   } catch (err) {
     try {
@@ -31,9 +30,7 @@ export async function readJsonCacheAsync<T>(
 ): Promise<T | undefined> {
   try {
     const raw = await fsPromises.readFile(path, "utf-8");
-
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed: LspBoundaryValue = JSON.parse(raw);
     return validate(parsed);
   } catch (err) {
     try {

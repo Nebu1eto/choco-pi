@@ -164,7 +164,6 @@ test("atomic JSON writes preserve modes and never expose partial files", async (
         assert.equal(parsed.payload.length, payloadSize);
         reads += 1;
       } catch (error) {
-        // SAFETY: BoundaryValue represents arbitrary runtime values; errorCode performs the shape check.
         if (errorCode(error) !== "ENOENT") throw error;
       }
     }

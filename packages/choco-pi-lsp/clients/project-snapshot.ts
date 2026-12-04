@@ -1,3 +1,4 @@
+import { isRuntimeArray } from "@choco-pi/shared/runtime-values";
 import { assignOptionalProperties } from "./optional-properties.ts";
 import {
   isFiniteNumber,
@@ -21,6 +22,7 @@ import type {
   ProjectSnapshotPersistWorkerResult,
 } from "./project-snapshot-persist-worker.ts";
 import type { ProjectLanguageProfile } from "./language-policy.ts";
+import { parseProjectSnapshotPayload } from "./project-snapshot-payload.ts";
 import { detectProjectConventions, type ProjectConventions } from "./project-conventions.ts";
 import type { RuleScanResult } from "./rules-scanner.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
@@ -80,19 +82,20 @@ export interface ProjectSnapshot {
   conventions?: ProjectConventions;
 }
 
+function isFileSeqEntry(entry: LspBoundaryValue): entry is [string, number] {
+  return isRuntimeArray(entry) && isString(entry[0]) && isFiniteNumber(entry[1]);
+}
+
+function isCachedExportEntry(entry: LspBoundaryValue): entry is [string, string] {
+  return isRuntimeArray(entry) && isString(entry[0]) && isString(entry[1]);
+}
+
 function parseSequenceIndex(value: LspBoundaryValue): SnapshotSequenceIndex | undefined {
   if (!value || !isObjectRecord(value)) return undefined;
-
-  // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-  const index = value as Partial<SnapshotSequenceIndex>;
-
-  if (!isFiniteNumber(index.projectSeq)) return undefined;
-  if (!Array.isArray(index.fileSeqByPath)) return undefined;
-  const fileSeqByPath = index.fileSeqByPath.filter(
-    (entry): entry is [string, number] =>
-      Array.isArray(entry) && isString(entry[0]) && isFiniteNumber(entry[1]),
-  );
-  return { projectSeq: index.projectSeq, fileSeqByPath };
+  const { projectSeq, fileSeqByPath } = value;
+  if (!isFiniteNumber(projectSeq)) return undefined;
+  if (!isRuntimeArray(fileSeqByPath)) return undefined;
+  return { projectSeq, fileSeqByPath: fileSeqByPath.filter(isFileSeqEntry) };
 }
 
 export function getProjectSnapshotPath(cwd: string): string {
@@ -120,35 +123,28 @@ export function isProjectSnapshotFresh(
 
 function parseSnapshot(value: LspBoundaryValue): ProjectSnapshot | null {
   if (!value || !isObjectRecord(value)) return null;
-
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  const snapshot = value as Partial<ProjectSnapshot>;
-  if (snapshot.version !== PROJECT_SNAPSHOT_VERSION) return null;
-
-  if (!isString(snapshot.projectRoot)) return null;
-
-  if (!isString(snapshot.generatedAt)) return null;
-
-  if (!isFiniteNumber(snapshot.seq)) return null;
-  if (!Array.isArray(snapshot.cachedExports)) return null;
+  const { projectRoot, generatedAt, seq, cachedExports } = value;
+  if (value.version !== PROJECT_SNAPSHOT_VERSION) return null;
+  if (!isString(projectRoot)) return null;
+  if (!isString(generatedAt)) return null;
+  if (!isFiniteNumber(seq)) return null;
+  if (!isRuntimeArray(cachedExports)) return null;
+  const payload = parseProjectSnapshotPayload(value);
   return {
     version: PROJECT_SNAPSHOT_VERSION,
-    projectRoot: snapshot.projectRoot,
-    generatedAt: snapshot.generatedAt,
-    seq: snapshot.seq,
-    files: snapshot.files ?? {},
-    symbols: snapshot.symbols ?? {},
-    reverseDeps: snapshot.reverseDeps ?? {},
-    cachedExports: snapshot.cachedExports.filter(
-      (entry): entry is [string, string] =>
-        Array.isArray(entry) && isString(entry[0]) && isString(entry[1]),
-    ),
-    sequenceIndex: parseSequenceIndex(snapshot.sequenceIndex),
-    wordIndex: snapshot.wordIndex,
-    projectRulesScan: snapshot.projectRulesScan,
-    startupScan: snapshot.startupScan,
-    languageProfile: snapshot.languageProfile,
-    conventions: snapshot.conventions,
+    projectRoot,
+    generatedAt,
+    seq,
+    files: payload.files,
+    symbols: payload.symbols,
+    reverseDeps: payload.reverseDeps,
+    cachedExports: cachedExports.filter(isCachedExportEntry),
+    sequenceIndex: parseSequenceIndex(value.sequenceIndex),
+    wordIndex: payload.wordIndex,
+    projectRulesScan: payload.projectRulesScan,
+    startupScan: payload.startupScan,
+    languageProfile: payload.languageProfile,
+    conventions: payload.conventions,
   };
 }
 
@@ -161,18 +157,14 @@ export interface ProjectSnapshotMeta {
 
 function parseSnapshotMeta(value: LspBoundaryValue): ProjectSnapshotMeta | null {
   if (!value || !isObjectRecord(value)) return null;
-
-  // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-  const meta = value as Partial<ProjectSnapshotMeta>;
-
-  if (!isFiniteNumber(meta.version)) return null;
-
-  if (!isFiniteNumber(meta.seq)) return null;
+  const { timestamp, version, seq } = value;
+  if (!isFiniteNumber(version)) return null;
+  if (!isFiniteNumber(seq)) return null;
   return {
-    timestamp: isString(meta.timestamp) ? meta.timestamp : "",
-    version: meta.version,
-    seq: meta.seq,
-    sequenceIndex: parseSequenceIndex(meta.sequenceIndex),
+    timestamp: isString(timestamp) ? timestamp : "",
+    version,
+    seq,
+    sequenceIndex: parseSequenceIndex(value.sequenceIndex),
   };
 }
 

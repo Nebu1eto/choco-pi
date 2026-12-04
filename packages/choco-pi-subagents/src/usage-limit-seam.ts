@@ -1,4 +1,6 @@
 import { arr, bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { isRuntimeMap, isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { formatProviderLabel } from "../../choco-pi-ui/extensions/zentui/model-display.ts";
 import { finiteNum, isFiniteNumber, isString } from "./value-guards.ts";
 
@@ -187,28 +189,9 @@ const isRecheck = compile(
 
 export type HostSlotValue = {} | null | undefined;
 
-interface UsageLimitPolicyCandidate {
-  owner?: HostSlotValue;
-  generation?: HostSlotValue;
-  preference?: HostSlotValue;
-  classify?: HostSlotValue;
-  corroborate?: HostSlotValue;
-  pickFallback?: HostSlotValue;
-  closeProvider?: HostSlotValue;
-  isClosed?: HostSlotValue;
-  accountId?: HostSlotValue;
-  recheck?: HostSlotValue;
-  reopen?: HostSlotValue;
-}
-
-interface UsageLimitPolicyRegistry {
-  [USAGE_LIMIT_POLICY_SYMBOL]?: HostSlotValue;
-}
-
 export function isUsageLimitPolicy(value: HostSlotValue): value is UsageLimitPolicy {
-  if (!(value instanceof Object)) return false;
-  // SAFETY: Every member of the candidate view is unvalidated host data; each is checked below.
-  const candidate = value as UsageLimitPolicyCandidate;
+  if (!isRuntimeRecord(value)) return false;
+  const candidate = value;
   return (
     isString(candidate.owner) &&
     isFiniteNumber(candidate.generation) &&
@@ -227,11 +210,9 @@ export function isUsageLimitPolicy(value: HostSlotValue): value is UsageLimitPol
 export function readUsageLimitPolicy(owner: string | undefined): UsageLimitPolicy | undefined {
   if (owner === undefined) return undefined;
   try {
-    // SAFETY: The symbol slot is read as unvalidated host data and checked before use.
-    const registry = globalThis as typeof globalThis & UsageLimitPolicyRegistry;
-    const slot = registry[USAGE_LIMIT_POLICY_SYMBOL];
-    if (!(slot instanceof Map)) return undefined;
-    const candidate: unknown = slot.get(owner);
+    const slot = readGlobalSlot(USAGE_LIMIT_POLICY_SYMBOL);
+    if (!isRuntimeMap(slot)) return undefined;
+    const candidate = slot.get(owner);
     if (!isUsageLimitPolicy(candidate) || candidate.owner !== owner) return undefined;
     return candidate;
   } catch {

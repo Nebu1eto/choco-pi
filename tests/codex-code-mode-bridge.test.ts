@@ -166,7 +166,6 @@ test("the prompt catalogs bridged tools with deterministic summaries", () => {
       makeTool("lsp_diagnostics", obj({ path: opt(str()) }, { open: true })),
     ]),
   );
-  // SAFETY: ProgrammaticCodeModeToolDefinition is a CodeModeToolDefinition member.
   const line = buildBridgedToolsLine(bridged);
   assert.match(line, /^Pi tools callable in exec/);
   assert.match(line, /ALL_TOOLS/);
@@ -198,7 +197,6 @@ test("bridged tools stay discoverable in ALL_TOOLS and callable through the guar
   const bridged = collectBridgedTools(
     makeRunner([makeTool("read_symbol", obj({ path: str() }, { open: true }))]),
   );
-  // SAFETY: ProgrammaticCodeModeToolDefinition is a CodeModeToolDefinition member.
   const preamble = scopeAllToolsToDeferredCustom("text(1);", bridged);
   assert.match(preamble, /ALL_TOOLS=globalThis.ALL_TOOLS.filter/);
   assert.match(preamble, /\["read_symbol"\]/, "bridged name survives the ALL_TOOLS filter");

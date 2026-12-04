@@ -18,7 +18,6 @@ import {
   getCurrentTools,
   normalizeContext,
   type Model,
-  type ModelThinkingLevel,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
@@ -194,8 +193,7 @@ function buildCompactionReasoning(
 ): NativeCompactionRequestOptions["reasoning"] {
   const level = pi.getThinkingLevel();
   if (!compactionTargetModel.reasoning || level === "off") return undefined;
-  // SAFETY: getThinkingLevel returns ModelThinkingLevel or "off", and the preceding branch excludes "off".
-  const clampedLevel = clampThinkingLevel(compactionTargetModel, level as ModelThinkingLevel);
+  const clampedLevel = clampThinkingLevel(compactionTargetModel, level);
   const rawEffort = compactionTargetModel.thinkingLevelMap?.[clampedLevel] ?? clampedLevel;
   const effort =
     isString(rawEffort) && resolveCodexRuntimePlanForState(ctx, state).effectiveOpenAICodex
@@ -621,9 +619,9 @@ function resolveForegroundPromptInput(
           builtInput,
         )
       : { decision: "not_applicable" as const };
-  // SAFETY: Canonical replay produced these JSON objects from Responses input items and every retained item passed the record parser.
-  const validatedCanonicalInput = canonicalReplay.input?.every(isRecord)
-    ? (canonicalReplay.input as ResponsesInputItem[])
+  const canonicalInput = canonicalReplay.input;
+  const validatedCanonicalInput: ResponsesInputItem[] | undefined = canonicalInput?.every(isRecord)
+    ? canonicalInput
     : undefined;
   const checkpointModel = latestNativeCompaction.ok
     ? latestNativeCompaction.entry.details?.model

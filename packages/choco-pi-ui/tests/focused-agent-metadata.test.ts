@@ -73,7 +73,6 @@ function isUiModule(module: ZentuiModuleRecord): module is ZentuiModuleRecord & 
 }
 
 function runtimeRegistry(): typeof globalThis & FocusedAgentRuntimeRegistry {
-  // SAFETY: This test writes only the independently declared optional seam slot.
   return globalThis;
 }
 

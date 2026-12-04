@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { compile, obj, unknown } from "@earendil-works/pi-schema";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { compile, obj, str, unknown } from "@earendil-works/pi-schema";
+import { isRuntimeMap, isString, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import type { JsonObject } from "./types.ts";
 import { isStringValue, parseRuntimeRecord } from "./validation.ts";
 
@@ -34,18 +35,57 @@ function isChildSessionRegistry<T>(value: T): value is T & ChildSessionRegistry 
   return matchesChildSessionRegistry(value) && value.isChildSessionId instanceof Function;
 }
 
+const matchesRootSession = compile(
+  obj(
+    { transcriptPath: str(), projectDir: str(), envFile: str(), backgroundTasks: unknown() },
+    { open: true },
+  ),
+).check;
+
+function isRootSession(value: RuntimeValue): value is RootSession {
+  return matchesRootSession(value) && value.backgroundTasks instanceof Function;
+}
+
+function isSessionRootMap(value: RuntimeValue): value is Map<string, string> {
+  if (!isRuntimeMap(value)) return false;
+  for (const [sessionId, rootSessionId] of value) {
+    if (!isString(sessionId) || !isString(rootSessionId)) return false;
+  }
+  return true;
+}
+
+function isRootSessionMap(value: RuntimeValue): value is Map<string, RootSession> {
+  if (!isRuntimeMap(value)) return false;
+  for (const [sessionId, session] of value) {
+    if (!isString(sessionId) || !isRootSession(session)) return false;
+  }
+  return true;
+}
+
 function subagentSessionRoots(): Map<string, string> {
-  // SAFETY: Symbol.for provides a process-wide slot that only this module writes, always with a Map.
-  const slot = globalThis as typeof globalThis & { [SESSION_ROOTS_KEY]?: Map<string, string> };
-  slot[SESSION_ROOTS_KEY] ??= new Map();
-  return slot[SESSION_ROOTS_KEY];
+  const existing = readGlobalSlot(SESSION_ROOTS_KEY);
+  if (existing === undefined) {
+    const roots = new Map<string, string>();
+    writeGlobalSlot(SESSION_ROOTS_KEY, roots);
+    return roots;
+  }
+  if (!isSessionRootMap(existing)) {
+    throw new TypeError("Subagent session root slot must be a Map<string, string>.");
+  }
+  return existing;
 }
 
 function rootSessions(): Map<string, RootSession> {
-  // SAFETY: Symbol.for provides a process-wide slot that only this module writes, always with a Map.
-  const slot = globalThis as typeof globalThis & { [ROOT_SESSIONS_KEY]?: Map<string, RootSession> };
-  slot[ROOT_SESSIONS_KEY] ??= new Map();
-  return slot[ROOT_SESSIONS_KEY];
+  const existing = readGlobalSlot(ROOT_SESSIONS_KEY);
+  if (existing === undefined) {
+    const sessions = new Map<string, RootSession>();
+    writeGlobalSlot(ROOT_SESSIONS_KEY, sessions);
+    return sessions;
+  }
+  if (!isRootSessionMap(existing)) {
+    throw new TypeError("Root session slot must be a Map<string, RootSession>.");
+  }
+  return existing;
 }
 
 function nonEmptyText(value: RuntimeValue): string | undefined {

@@ -10,7 +10,9 @@ import {
   getOutputTranscriptDefault,
 } from "../output-file.ts";
 import { ResumeModelError } from "../agent-manager.ts";
-import { createActivityTracker, type FleetPanelUIContext } from "./helpers.ts";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { createActivityTracker } from "./helpers.ts";
+import { isString } from "../value-guards.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 
 type BatchAgent = SubagentsRuntime["state"]["currentBatchAgents"][number];
@@ -241,22 +243,15 @@ export function installBackgroundResume(pi: ExtensionAPI, rt: SubagentsRuntime) 
   const removeHookContinuationListener = pi.events.on(
     "choco-pi-hooks:subagent-continue",
     (payload) => {
-      if (!(payload instanceof Object) || Array.isArray(payload)) return;
-      // SAFETY: The private event-bus producer validates these two string members before emission.
-      const request = payload as { id?: unknown; reason?: unknown };
-      if (
-        Object.prototype.toString.call(request.id) !== "[object String]" ||
-        Object.prototype.toString.call(request.reason) !== "[object String]"
-      )
-        return;
-      continueFromHook(rt, String(request.id), String(request.reason));
+      if (!isRuntimeRecord(payload)) return;
+      const { id, reason } = payload;
+      if (!isString(id) || !isString(reason)) return;
+      continueFromHook(rt, id, reason);
     },
   );
 
   pi.on("tool_execution_start", (_event, ctx) => {
-    // SAFETY: Pi's UI context implements the FleetPanel UI surface consumed here.
-    const fleetContext = ctx as FleetPanelUIContext;
-    rt.views.fleet.setUICtx(fleetContext.ui);
+    rt.views.fleet.setUICtx(ctx.ui);
     rt.views.fleet.onTurnStart();
   });
 

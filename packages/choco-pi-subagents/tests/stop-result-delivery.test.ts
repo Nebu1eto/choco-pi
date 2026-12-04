@@ -17,6 +17,7 @@ import { ownMethod } from "./fixtures/own-method.ts";
 import { reasonValidator } from "./fixtures/json-shapes.ts";
 import { parseJson } from "./fixtures/parse-json.ts";
 import { loadExtensionHost } from "./fixtures/extension-host.ts";
+import { managerSlotValue, readManagerEntry } from "./fixtures/manager-slot.ts";
 import { modellessHost } from "./sdk-fixture.ts";
 
 type RuntimeValue = {} | null | undefined;
@@ -122,12 +123,7 @@ async function fixture(t: TestContext, initialMaxConcurrent = 1) {
   });
   const { pi, ctx, session } = loaded;
   session.dispose = () => undefined;
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: Root activation owns this documented manager slot in this isolated test process.
-  const registry = globalThis as typeof globalThis & {
-    [key: symbol]: Pick<AgentManager, "spawn" | "getRecord" | "waitForAll"> | undefined;
-  };
-  const manager = registry[key];
+  const manager = readManagerEntry();
   assert.ok(manager);
   const control: RunnerControl = { maxConcurrent: initialMaxConcurrent, aborts: 0, stopCalls: 0 };
   const pending: Array<() => void> = [];
@@ -172,7 +168,7 @@ async function fixture(t: TestContext, initialMaxConcurrent = 1) {
       for (const settle of pending) settle();
       await manager.waitForAll();
       await loaded.shutdown();
-      assert.equal(registry[key], undefined);
+      assert.equal(managerSlotValue(), undefined);
     },
   };
 }

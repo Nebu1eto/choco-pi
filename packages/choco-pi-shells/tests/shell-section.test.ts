@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { TUI } from "@earendil-works/pi-tui";
 
 import type {
@@ -18,6 +19,10 @@ import type { ShellStreamChunk } from "../src/ui/shells-overlay.ts";
 import { quietTui } from "./helpers/tui.ts";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
+
+type ShellSectionHostFixture = {
+  registerShellSection?: (provider: ShellSectionProvider) => RuntimeValue;
+};
 
 function shell(overrides: Partial<ShellResult> = {}): ShellResult {
   return {
@@ -177,27 +182,37 @@ test("stop uses root administrator authority and preserves rejection", async () 
 });
 
 test("detects only a structurally valid shell section host", () => {
-  interface TestRegistry {
-    [key: symbol]:
-      | { registerShellSection?: (provider: ShellSectionProvider) => ShellSectionRegistration }
-      | undefined;
-  }
-  // SAFETY: This test temporarily owns and restores the documented process-global seam.
-  const registry = globalThis as typeof globalThis & TestRegistry;
-  const original = registry[MANAGER_KEY];
+  const original = Object.getOwnPropertyDescriptor(globalThis, MANAGER_KEY);
+  const install = (value: ShellSectionHostFixture) => {
+    Object.defineProperty(globalThis, MANAGER_KEY, { value, configurable: true, writable: true });
+  };
   try {
-    delete registry[MANAGER_KEY];
+    Reflect.deleteProperty(globalThis, MANAGER_KEY);
     assert.equal(findShellSectionHost(), undefined);
-    registry[MANAGER_KEY] = {};
+    install({});
     assert.equal(findShellSectionHost(), undefined);
 
     const registration: ShellSectionRegistration = { unregister() {} };
-    const host = { registerShellSection: (_provider: ShellSectionProvider) => registration };
-    registry[MANAGER_KEY] = host;
-    assert.equal(findShellSectionHost()?.registerShellSection, host.registerShellSection);
+    const registered: ShellSectionProvider[] = [];
+    install({
+      registerShellSection: (provider: ShellSectionProvider) => {
+        registered.push(provider);
+        return registration;
+      },
+    });
+    const provider = createShellSectionProvider({
+      manager: new ManagerFixture(),
+      rootSessionId: "root",
+    });
+    assert.equal(findShellSectionHost()?.registerShellSection(provider), registration);
+    assert.deepEqual(registered, [provider]);
+    provider.dispose();
+
+    install({ registerShellSection: () => ({}) });
+    assert.throws(() => findShellSectionHost()?.registerShellSection(provider), TypeError);
   } finally {
-    if (original) registry[MANAGER_KEY] = original;
-    else delete registry[MANAGER_KEY];
+    if (original) Object.defineProperty(globalThis, MANAGER_KEY, original);
+    else Reflect.deleteProperty(globalThis, MANAGER_KEY);
   }
 });
 

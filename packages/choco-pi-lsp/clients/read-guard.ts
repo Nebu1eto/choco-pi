@@ -1218,14 +1218,10 @@ export class ReadGuard {
       }
     }
 
-    const intervals = reads.map(
-      (read) =>
-        // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-        [
-          Math.max(1, read.effectiveOffset - this.config.contextLines),
-          read.effectiveOffset + read.effectiveLimit - 1 + this.config.contextLines,
-        ] as [number, number],
-    );
+    const intervals = reads.map((read): [number, number] => [
+      Math.max(1, read.effectiveOffset - this.config.contextLines),
+      read.effectiveOffset + read.effectiveLimit - 1 + this.config.contextLines,
+    ]);
 
     intervals.sort((a, b) => a[0] - b[0]);
 

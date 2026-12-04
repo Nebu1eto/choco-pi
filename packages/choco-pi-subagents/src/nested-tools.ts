@@ -31,6 +31,7 @@ import {
 } from "./invocation-config.ts";
 import { SUBAGENT_DEPTH_CEILING } from "./limits.ts";
 import { handleBase } from "./mention.ts";
+import { hookWorktreePathOf } from "./hook-worktree-path.ts";
 import { resolveModel } from "./model-resolver.ts";
 import { nonEmptyText } from "./non-empty-text.ts";
 import { promiseFrom } from "./promise-from.ts";
@@ -1004,12 +1005,7 @@ function nestedAgentTool(scope: NestedToolScope, initialRegistry: AgentRegistry)
     parameters: nestedAgentParameters(scope, initialRegistry, nameDescription),
     execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
       if (params.resume) return resumeNestedAgent(scope, params, params.resume, signal, ctx);
-      // SAFETY: choco-pi-hooks adds this internal member in PreToolUse only after a successful WorktreeCreate hook.
-      const hookWorktreePath = (
-        params as typeof params & {
-          __choco_hook_worktree_path?: string;
-        }
-      ).__choco_hook_worktree_path;
+      const hookWorktreePath = hookWorktreePathOf(params);
       return spawnNestedAgent(scope, params, { signal, ctx, hookWorktreePath });
     },
   });

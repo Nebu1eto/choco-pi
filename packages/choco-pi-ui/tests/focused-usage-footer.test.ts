@@ -90,7 +90,6 @@ const PLAIN_THEME = {
 };
 
 function registry(): typeof globalThis & RuntimeRegistry {
-  // SAFETY: This test mutates only the optional cross-extension symbol seam.
   return globalThis;
 }
 

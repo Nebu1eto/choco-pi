@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  registerNativeSteeringBridge,
-  type NativeSteeringCandidate,
-} from "../src/extension/native-steering-bridge.ts";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { registerNativeSteeringBridge } from "../src/extension/native-steering-bridge.ts";
 import {
   closeNativeSteering,
   openNativeSteering,
@@ -17,10 +15,6 @@ import type {
 } from "../src/providers/openai-codex/types.ts";
 
 const NATIVE_STEERING_SYMBOL: unique symbol = Symbol.for("choco-pi-codex:native-steering");
-
-interface NativeSteeringRegistryFixture {
-  [NATIVE_STEERING_SYMBOL]?: NativeSteeringCandidate | null;
-}
 
 class Socket implements WebSocketLike {
   private readonly listeners = new Map<string, Set<(event: WebSocketEvent) => void>>();
@@ -79,9 +73,7 @@ test("native steering bridge reports only pending owner steers", async () => {
     assert.equal(candidate, secondCandidate);
     assert.equal(Object.isFrozen(candidate), true);
     assert.equal(candidate.isNativeSteerPending instanceof Function, true);
-    // SAFETY: The fixture describes only this symbol-keyed optional test slot.
-    const registry = globalThis as typeof globalThis & NativeSteeringRegistryFixture;
-    assert.equal(registry[NATIVE_STEERING_SYMBOL], candidate);
+    assert.equal(readGlobalSlot(NATIVE_STEERING_SYMBOL), candidate);
     assert.equal(candidate.isNativeSteerPending("unknown-owner"), false);
 
     const owner = "pending-owner";

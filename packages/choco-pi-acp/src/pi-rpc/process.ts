@@ -330,8 +330,7 @@ export class PiRpcProcess {
         child.once("error", onError);
       });
     } catch (failure) {
-      // SAFETY: a rejected spawn settlement carries an arbitrary runtime value;
-      const cause = failure as BoundaryValue;
+      const cause: BoundaryValue = failure;
       const code = errorCode(cause);
       if (code === "ENOENT") {
         throw new PiRpcSpawnError(

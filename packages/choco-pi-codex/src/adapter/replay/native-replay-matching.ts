@@ -55,7 +55,6 @@ function collectPiReplayMessages(entries: readonly SessionEntry[]): AgentMessage
 }
 
 export function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry): AgentMessage {
-  // SAFETY: NativeCompactionEntry carries the complete persisted compactionSummary message fields.
   return {
     role: "compactionSummary",
     summary: entry.summary,

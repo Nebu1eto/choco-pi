@@ -535,8 +535,7 @@ export function decorateToolDefinition(definition: ToolDefinition): ToolDefiniti
 }
 
 export function installToolRendering(): void {
-  // SAFETY: AgentSession owns getToolDefinition; this guarded patch changes rendering metadata only.
-  const prototype = AgentSession.prototype as PatchedSessionPrototype;
+  const prototype: PatchedSessionPrototype = AgentSession.prototype;
   if (prototype.__chocoPiZentuiToolRenderingApplied) return;
   const getToolDefinition = prototype.getToolDefinition;
   prototype.getToolDefinition = function getZentuiToolDefinition(

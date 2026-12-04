@@ -140,14 +140,13 @@ export type Lifecycle = {
   admission?: StartupAdmission;
 };
 
-// SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-const globalBridge = globalThis as typeof globalThis & {
-  __chocoPiSessionBridge?: BridgeState;
-};
+declare global {
+  var __chocoPiSessionBridge: BridgeState | undefined;
+}
 
 export function bridgeState(): BridgeState {
-  globalBridge.__chocoPiSessionBridge ??= { runtimes: new Map() };
-  return globalBridge.__chocoPiSessionBridge;
+  globalThis.__chocoPiSessionBridge ??= { runtimes: new Map() };
+  return globalThis.__chocoPiSessionBridge;
 }
 
 export function errorMessage(error: RuntimeValue): string {

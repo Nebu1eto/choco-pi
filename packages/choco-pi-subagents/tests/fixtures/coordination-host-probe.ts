@@ -20,6 +20,7 @@ import { hostParams } from "../../src/schema-bridge.ts";
 
 import subagentsExtension from "../../src/index.ts";
 import { parseSubagentMessageNotification } from "../../src/ui/notification-render.ts";
+import { readManagerEntry } from "./manager-slot.ts";
 
 const TRACE_PATH = process.env.CHOCO_PI_COORDINATION_TRACE;
 if (!TRACE_PATH) {
@@ -201,23 +202,7 @@ function managerRecord(id: string): {
   terminalResultGeneration?: number;
   sessionFile?: string;
 } {
-  // SAFETY: The production package documents this process-global manager read seam.
-  const registry = globalThis as typeof globalThis & {
-    [key: symbol]:
-      | {
-          getRecord?: (recordId: string) => {
-            id?: string;
-            alias?: string;
-            status?: string;
-            resultGeneration?: number;
-            terminalResultGeneration?: number;
-            sessionFile?: string;
-          };
-          waitForAll?: () => Promise<void>;
-        }
-      | undefined;
-  };
-  const record = registry[Symbol.for("pi-subagents:manager")]?.getRecord?.(id);
+  const record = readManagerEntry()?.getRecord(id);
   if (!record) throw new Error(`production manager record unavailable for ${id}`);
   return record;
 }
@@ -480,12 +465,8 @@ function registerSettlementBarrier(pi: ExtensionAPI): void {
     async execute(_toolCallId, params) {
       const id = params.agent_id;
       if (childId !== id) throw new Error("settlement barrier child ID mismatch");
-      // SAFETY: The production package documents this process-global manager read seam.
-      const registry = globalThis as typeof globalThis & {
-        [key: symbol]: { waitForAll?: () => Promise<void> } | undefined;
-      };
-      const manager = registry[Symbol.for("pi-subagents:manager")];
-      if (!manager?.waitForAll) throw new Error("production manager registry unavailable");
+      const manager = readManagerEntry();
+      if (!manager) throw new Error("production manager registry unavailable");
       trace("settlement_barrier_started", { id });
       await bounded(manager.waitForAll(), 12_000, "fixture child did not settle");
       await bounded(

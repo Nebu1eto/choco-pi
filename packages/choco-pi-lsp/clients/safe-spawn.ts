@@ -1,5 +1,6 @@
+import { errorCode } from "@choco-pi/shared/value-guards";
 import { assignOptionalProperties } from "./optional-properties.ts";
-import { isString, type LspBoundaryValue } from "./runtime-guards.ts";
+import { isBoolean, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import { type ChildProcess, type SpawnSyncReturns, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -44,8 +45,7 @@ export class SpawnFailureError extends Error {
 }
 
 export function hasSpawnFailureKind(error: LspBoundaryValue, kind: SpawnFailureType): boolean {
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  return error instanceof Error && "kind" in error && (error as { kind?: unknown }).kind === kind;
+  return error instanceof Error && "kind" in error && error.kind === kind;
 }
 
 export interface SpawnResult {
@@ -61,11 +61,6 @@ export interface SpawnResult {
 
 function toError(error: LspBoundaryValue): Error {
   return error instanceof Error ? error : new Error(String(error));
-}
-
-function errorCode(error: Error): string | undefined {
-  // SAFETY: The adjacent Error and property-presence checks establish the optional Node error code representation.
-  return (error as NodeJS.ErrnoException).code;
 }
 
 async function cwdIsUnresolvable(cwd: string | undefined): Promise<boolean> {
@@ -215,16 +210,27 @@ interface LifetimeCleanupState {
 
 const lifetimeStateKey = Symbol.for("choco-pi-lsp.safe-spawn.lifetime-state");
 
-// SAFETY: This module owns the symbol or process-global slot and writes only the declared state representation.
-const processWithLifetimeState = process as typeof process & {
-  [lifetimeStateKey]?: LifetimeCleanupState;
-};
-const lifetimeState =
-  processWithLifetimeState[lifetimeStateKey] ??
-  (processWithLifetimeState[lifetimeStateKey] = {
-    pids: new Set<number>(),
-    installed: false,
+function isLifetimeCleanupState(value: LspBoundaryValue): value is LifetimeCleanupState {
+  return isObjectRecord(value) && value.pids instanceof Set && isBoolean(value.installed);
+}
+
+function adoptLifetimeState(): LifetimeCleanupState {
+  const existing: LspBoundaryValue = Object.getOwnPropertyDescriptor(
+    process,
+    lifetimeStateKey,
+  )?.value;
+  if (isLifetimeCleanupState(existing)) return existing;
+  const created: LifetimeCleanupState = { pids: new Set<number>(), installed: false };
+  Object.defineProperty(process, lifetimeStateKey, {
+    value: created,
+    writable: true,
+    configurable: true,
+    enumerable: true,
   });
+  return created;
+}
+
+const lifetimeState = adoptLifetimeState();
 
 function killPidTreeSync(pid: number): void {
   if (process.platform === "win32") {
@@ -250,8 +256,8 @@ function installLifetimeCleanup(): void {
     for (const pid of lifetimeState.pids) killPidTreeSync(pid);
   });
 
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as NodeJS.Signals[]) {
+  const forwardedSignals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const signal of forwardedSignals) {
     process.once(signal, () => {
       for (const pid of lifetimeState.pids) killPidTreeSync(pid);
       process.kill(process.pid, signal);
@@ -566,8 +572,7 @@ function findCmdUnsafeValue(command: string, args: string[]): string | undefined
 }
 
 function synthesizeEnoentError(command: string): NodeJS.ErrnoException {
-  // SAFETY: The adjacent Error and property-presence checks establish the optional Node error code representation.
-  const err = new Error(`spawn ${command} ENOENT`) as NodeJS.ErrnoException;
+  const err: NodeJS.ErrnoException = new Error(`spawn ${command} ENOENT`);
   err.code = "ENOENT";
   err.syscall = "spawn";
   err.path = command;

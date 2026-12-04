@@ -1,21 +1,19 @@
-import type { ResolvedSyntheticConfig } from "./config.ts";
+import { compile } from "@earendil-works/pi-schema";
+import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
+import { type ResolvedSyntheticConfig, ResolvedSyntheticConfigSchema } from "./config.ts";
 
 const SYNTHETIC_CONFIG_STATE_KEY = Symbol.for("choco-pi.provider-synthetic.config-state");
 
-type SyntheticConfigRegistry = {
-  [key: symbol]: ResolvedSyntheticConfig | undefined;
-};
-
-// SAFETY: This module exclusively owns the fixed symbol slot and writes only ResolvedSyntheticConfig values.
-const registry = globalThis as SyntheticConfigRegistry;
+const isResolvedSyntheticConfig = compile(ResolvedSyntheticConfigSchema).check;
 let loadingPromise: Promise<ResolvedSyntheticConfig> | undefined;
 
 export function getSyntheticConfigState(): ResolvedSyntheticConfig | undefined {
-  return registry[SYNTHETIC_CONFIG_STATE_KEY];
+  const published = readGlobalSlot(SYNTHETIC_CONFIG_STATE_KEY);
+  return isResolvedSyntheticConfig(published) ? published : undefined;
 }
 
 export function publishSyntheticConfig(config: ResolvedSyntheticConfig): void {
-  registry[SYNTHETIC_CONFIG_STATE_KEY] = config;
+  writeGlobalSlot(SYNTHETIC_CONFIG_STATE_KEY, config);
 }
 
 export async function ensureSyntheticConfig(): Promise<ResolvedSyntheticConfig> {

@@ -124,10 +124,8 @@ function recordProjectChange(args: {
   source: ProjectChangeSource;
   dbg: (msg: string) => void;
 }): void {
-  // SAFETY: The runtime dependency is the concrete RuntimeCoordinator; the optional member check immediately after this access preserves compatibility.
-  const bump = (args.runtime as Partial<RuntimeCoordinator>).bumpFileSeq;
-  if (!bump) return;
-  const { projectSeq, fileSeq } = bump.call(args.runtime, args.filePath);
+  if (!args.runtime.bumpFileSeq) return;
+  const { projectSeq, fileSeq } = args.runtime.bumpFileSeq(args.filePath);
   try {
     appendProjectChange(args.cwd, {
       seq: projectSeq,

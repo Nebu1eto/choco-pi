@@ -15,26 +15,10 @@ import { loadExtensionHost, type ExtensionHost } from "./fixtures/extension-host
 import { toolContext } from "./fixtures/tool-context.ts";
 import { modellessHost } from "./sdk-fixture.ts";
 import { promiseFrom } from "../src/promise-from.ts";
-
-interface GlobalManagerEntry {
-  getRecord(id: string): AgentRecord | undefined;
-  waitForAll(): Promise<void>;
-  spawn(
-    pi: ExtensionAPI,
-    ctx: ExtensionContext,
-    type: string,
-    prompt: string,
-    options: { description: string; isBackground: boolean; isolated: boolean },
-  ): string;
-}
+import { readManagerEntry } from "./fixtures/manager-slot.ts";
 
 type ToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
 type ToolParams = Parameters<ToolDefinition["execute"]>[1];
-
-function managerRegistry(): { [registryKey: symbol]: GlobalManagerEntry | undefined } {
-  // SAFETY: This test reads only the package's documented process-global manager slot.
-  return globalThis;
-}
 
 function resultText(result: ToolResult): string {
   const first = result.content[0];
@@ -108,7 +92,7 @@ test("root failure results set isError for not-found and invalid input", async (
 
 test("root agent_message holds for a queued agent and rejects a settled one", async (t) => {
   await withRootTools(t, "tool-error-steer", async (host, context, pi) => {
-    const manager = managerRegistry()[Symbol.for("pi-subagents:manager")];
+    const manager = readManagerEntry();
     assert.ok(manager);
     await call(host, context, "subagent_limits", { max_concurrent: 1 });
     const spawn = (label: string) =>

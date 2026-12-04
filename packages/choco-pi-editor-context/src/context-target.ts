@@ -63,7 +63,6 @@ async function unlinkIfPresent(path: string): Promise<void> {
   try {
     await unlink(path);
   } catch (error) {
-    // SAFETY: BoundaryValue intentionally models arbitrary caught filesystem errors.
     if (errorCode(error) !== "ENOENT") throw error;
   }
 }

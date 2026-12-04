@@ -67,12 +67,11 @@ export function resolveImageDescriptionModel(
   ctx: ExtensionContext,
   providerName: "openai-codex" | "openai" = "openai-codex",
 ): string {
-  // SAFETY: ExtensionContext supplies Pi's model registry; this narrows only the documented optional lookup methods used below.
-  const registry = ctx.modelRegistry as {
+  const registry: {
     getAvailable?: () => Model<Api>[];
     getAll?: () => Model<Api>[];
     find?: (provider: string, modelId: string) => Model<Api> | undefined;
-  };
+  } = ctx.modelRegistry;
   const models = [...(registry.getAvailable?.() ?? []), ...(registry.getAll?.() ?? [])].filter(
     (model) => isUsableDescriptionModel(model, providerName),
   );

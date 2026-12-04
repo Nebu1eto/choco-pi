@@ -149,8 +149,7 @@ function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void
   runtime.beginTurn();
   clearLastAnalyzedStateCache();
 
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  const cwd = (ctx as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+  const cwd = ctx?.cwd ?? process.cwd();
   void readCrossProcessTouchesForTurnStart({ cwd })
     .then((entries) => {
       if (entries.length === 0) return;
@@ -208,8 +207,7 @@ export function registerTurnHooks(activation: TurnHooksActivation): void {
 
   pi.on("agent_end", async (_event, ctx) => {
     if (!activationState.lensEnabled) return;
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    setAmbientAbortSignal((ctx as { signal?: AbortSignal })?.signal);
+    setAmbientAbortSignal(ctx?.signal);
     try {
       await flushDebouncedToolResults();
       if (ctx.ui) {
@@ -228,8 +226,7 @@ export function registerTurnHooks(activation: TurnHooksActivation): void {
 
   pi.on("turn_end", async (_event, ctx) => {
     if (!activationState.lensEnabled) return;
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    setAmbientAbortSignal((ctx as { signal?: AbortSignal })?.signal);
+    setAmbientAbortSignal(ctx?.signal);
     try {
       await finishTurn(activation, ctx);
     } catch (turnEndErr) {

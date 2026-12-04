@@ -23,6 +23,7 @@ import { makeExtensionContext, modellessHost, sessionManagerWithId } from "./sdk
 import { waitFor } from "./wait-for.ts";
 import { promiseFrom } from "../src/promise-from.ts";
 import { ownMethod } from "./fixtures/own-method.ts";
+import { readManagerEntry } from "./fixtures/manager-slot.ts";
 
 type RuntimeValue = {} | null | undefined;
 type BusHandler = (data: RuntimeValue) => void;
@@ -127,16 +128,7 @@ async function hostFixture(t: TestContext, options: { root?: string; cwd?: strin
   const start = loaded.handlers.get("session_start");
   assert.ok(start);
   await start({ type: "session_start", reason: "startup" }, ctx);
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: The root activation owns this documented manager slot in this isolated test process.
-  const registry = globalThis as typeof globalThis & {
-    [key: symbol]:
-      | (Pick<AgentManager, "spawn" | "getRecord" | "waitForAll"> & {
-          getAllRecords(): readonly { id: string }[];
-        })
-      | undefined;
-  };
-  const manager = registry[key];
+  const manager = readManagerEntry();
   assert.ok(manager);
   let closed = false;
   return {

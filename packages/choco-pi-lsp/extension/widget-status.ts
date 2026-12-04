@@ -1,3 +1,4 @@
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { isRuntimeFunction, isRuntimeString } from "../tools/runtime-values.ts";
 import { readObjectProperty, type LspBoundaryValue } from "../clients/runtime-guards.ts";
@@ -101,18 +102,13 @@ export function createLspStatusUpdaters(
 }
 
 export type LensWidgetTui = { requestRender: () => void };
-export type LensWidgetTheme = { fg: (color: string, s: string) => string };
+export type LensWidgetTheme = LspStatusTheme;
 export type LensWidgetComponent = {
   render: (width: number) => string[];
   invalidate: () => void;
 };
 export type LensWidgetFactory = (tui: LensWidgetTui, theme: LensWidgetTheme) => LensWidgetComponent;
-export type LensWidgetUi = { setWidget?: unknown };
-export type LensWidgetSetWidget = (
-  id: string,
-  widget: LensWidgetFactory | undefined,
-  options?: { placement: "belowEditor" },
-) => void;
+export type LensWidgetUi = Partial<Pick<ExtensionUIContext, "setWidget">>;
 
 export interface LensWidgetMount {
   mountLensWidget: (ui: LensWidgetUi | undefined, mode: ExtensionRunMode) => boolean;
@@ -128,7 +124,7 @@ export function createLensWidgetMount(
       dbg(`widget mount ${modeSuppressionNote(mode)}`);
       return false;
     }
-    if (!isRuntimeFunction(ui?.setWidget)) {
+    if (!ui || !isRuntimeFunction(readObjectProperty(ui, "setWidget"))) {
       if (!activationState.widgetMountFailureLogged) {
         activationState.widgetMountFailureLogged = true;
         logExtension({
@@ -139,9 +135,7 @@ export function createLensWidgetMount(
       }
       return false;
     }
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    const setWidget = ui.setWidget as LensWidgetSetWidget;
-    setWidget(
+    ui.setWidget?.(
       "choco-pi-lsp",
       (tui: LensWidgetTui, theme: LensWidgetTheme) => {
         activationState.renderInvalidator = () => {
@@ -171,10 +165,8 @@ export function createLensWidgetMount(
   function unmountLensWidget(ui: LensWidgetUi | undefined): boolean {
     activationState.renderInvalidator = undefined;
     setRenderCallback(() => {});
-    if (!isRuntimeFunction(ui?.setWidget)) return false;
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    const setWidget = ui.setWidget as LensWidgetSetWidget;
-    setWidget("choco-pi-lsp", undefined);
+    if (!ui || !isRuntimeFunction(readObjectProperty(ui, "setWidget"))) return false;
+    ui.setWidget?.("choco-pi-lsp", undefined);
     activationState.mountedLensWidgetUi = undefined;
     return true;
   }

@@ -33,11 +33,6 @@ export function createHostPorts(pi: ExtensionAPI, options: CreateHostPortsOption
     const bus = pi.events;
     bus?.emit?.call(bus, channel, payload);
   };
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  const activeTools = pi as {
-    getActiveTools?: () => string[];
-    setActiveTools?: (names: string[]) => void;
-  };
   return createDefaultHostPorts({
     notify: {
       user(message, level) {
@@ -82,8 +77,10 @@ export function createHostPorts(pi: ExtensionAPI, options: CreateHostPortsOption
     flags: { get: (name) => pi.getFlag(name) },
     tools: {
       has: (name) => settleAsync(() => !isRuntimeUndefined(lookupHostTool(pi, name))),
-      getActive: () => activeTools.getActiveTools?.() ?? [],
-      setActive: (names) => activeTools.setActiveTools?.(names),
+      getActive: () => pi.getActiveTools?.() ?? [],
+      setActive: (names) => {
+        pi.setActiveTools?.(names);
+      },
     },
   });
 }

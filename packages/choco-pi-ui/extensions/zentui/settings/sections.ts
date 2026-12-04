@@ -466,7 +466,6 @@ function buildSegmentsItems(config: PolishedTuiConfig): SettingItem[] {
 }
 function branchLengthValues(maxLength: GitBranchMaxLength): string[] {
   const current = String(maxLength);
-  // SAFETY: the adjacent membership check restricts this string to the asserted settings option union.
   return branchLengthPresetValues.includes(current)
     ? [...branchLengthPresetValues]
     : [current, ...branchLengthPresetValues];

@@ -22,6 +22,7 @@ import {
 import type { StopWorkflowPort } from "../src/types.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
 import { useProfileAgents } from "./fixtures/profile-agents.ts";
+import { readManagerEntry } from "./fixtures/manager-slot.ts";
 import {
   cleanupProviders,
   createUsageLimitEnv,
@@ -495,12 +496,7 @@ async function extensionFixture(t: TestContext, latches: Map<string, Latch>) {
   const pending: Array<() => void> = [];
   injectPendingRunner(t, session, pending);
   await loaded.start();
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: Root activation owns this documented manager slot in this isolated test process.
-  const registry = globalThis as typeof globalThis & {
-    [key: symbol]: Pick<AgentManager, "spawn" | "getRecord" | "waitForAll"> | undefined;
-  };
-  const manager = registry[key];
+  const manager = readManagerEntry();
   assert.ok(manager);
   return {
     root,

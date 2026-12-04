@@ -72,7 +72,6 @@ function setup(t: TestContext, shells: readonly ShellResult[] = []) {
 }
 
 function registry(): typeof globalThis & NativeSteeringRegistry {
-  // SAFETY: Tests isolate and restore only the symbol-keyed native-steering bridge slot.
   return globalThis;
 }
 

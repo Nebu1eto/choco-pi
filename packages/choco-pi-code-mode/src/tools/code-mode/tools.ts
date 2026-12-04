@@ -133,13 +133,15 @@ export async function registerCodeModeTools(
 }
 
 async function getOrCreateRuntime(pi: ExtensionAPI): Promise<SharedCodeModeRuntime> {
-  // SAFETY: REGISTRATION_KEY is a module-private symbol; this module is the sole writer and validates stored legacy/runtime values before use.
-  const state = pi.events as typeof pi.events & {
-    [REGISTRATION_KEY]?: CodeModeProcessState | SharedCodeModeRuntime;
-  };
-  const existing = state[REGISTRATION_KEY];
+  const events = pi.events;
+  const existing: unknown = Object.getOwnPropertyDescriptor(events, REGISTRATION_KEY)?.value;
   const processState = isProcessState(existing) ? existing : await replaceLegacyState(existing);
-  state[REGISTRATION_KEY] = processState;
+  Object.defineProperty(events, REGISTRATION_KEY, {
+    value: processState,
+    configurable: true,
+    writable: true,
+    enumerable: true,
+  });
   if (!processState.boundApis.has(pi)) {
     processState.boundApis.add(pi);
     registerCodeModeEvents(pi, processState.runtime);

@@ -39,7 +39,6 @@ import {
 const model: Model<Api> = {
   id: "scratch",
   name: "scratch",
-  // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
   api: "scratch-test-api",
   provider: "scratch-test",
   baseUrl: "http://127.0.0.1.invalid",

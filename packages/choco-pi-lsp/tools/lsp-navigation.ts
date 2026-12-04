@@ -1389,8 +1389,7 @@ async function runWorkspaceSymbol(call: OperationCall): Promise<SymbolNode[]> {
 async function runFindSymbol(call: OperationCall) {
   const { params } = call;
   const query = requireText(params.query, "query parameter required for find_symbol");
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const symbols = (await call.lspService.documentSymbol(call.target.filePath)) as SymbolNode[];
+  const symbols: SymbolNode[] = await call.lspService.documentSymbol(call.target.filePath);
   return findSymbolMatches(symbols, query, {
     maxResults: Math.max(1, Math.min(100, params.max_results ?? 20)),
     topLevelOnly: params.top_level_only ?? false,
@@ -1568,8 +1567,7 @@ async function documentSymbolFallback(call: OperationCall) {
       ? tokenAtPosition(content, params.line, params.character)
       : undefined;
   if (!token) return [];
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const docSymbols = (await lspService.documentSymbol(target.filePath)) as SymbolNode[];
+  const docSymbols: SymbolNode[] = await lspService.documentSymbol(target.filePath);
   return pickLocalSymbolLocation(docSymbols, token, target.filePath);
 }
 

@@ -1,4 +1,5 @@
 import { isCanonicalCodexSubscriptionModel } from "@choco-pi/shared/codex-model";
+import { deleteGlobalSlot, readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { AgentRecord } from "../types.ts";
 import { getSessionContextUsage, getSessionCost } from "../usage.ts";
@@ -30,10 +31,6 @@ export interface FocusedAgentRuntime {
 
 export interface FocusedAgentRuntimeSource {
   current: () => FocusedAgentRuntime | undefined;
-}
-
-interface FocusedAgentRuntimeRegistry {
-  [FOCUSED_AGENT_RUNTIME_SYMBOL]?: FocusedAgentRuntimeSource;
 }
 
 type SessionModel = AgentSession["model"];
@@ -102,16 +99,10 @@ export function publishFocusedAgentRuntime(
 ): () => void {
   const source: FocusedAgentRuntimeSource = { current };
   try {
-    // SAFETY: Both packages independently declare the optional Symbol.for slot;
-    const registry = globalThis as typeof globalThis & FocusedAgentRuntimeRegistry;
-    Object.defineProperty(registry, FOCUSED_AGENT_RUNTIME_SYMBOL, {
-      configurable: true,
-      writable: true,
-      value: source,
-    });
+    writeGlobalSlot(FOCUSED_AGENT_RUNTIME_SYMBOL, source);
     return () => {
-      if (registry[FOCUSED_AGENT_RUNTIME_SYMBOL] === source) {
-        delete registry[FOCUSED_AGENT_RUNTIME_SYMBOL];
+      if (readGlobalSlot(FOCUSED_AGENT_RUNTIME_SYMBOL) === source) {
+        deleteGlobalSlot(FOCUSED_AGENT_RUNTIME_SYMBOL);
       }
     };
   } catch {

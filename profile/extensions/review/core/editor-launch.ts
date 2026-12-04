@@ -105,7 +105,6 @@ function waitForExit(child: SpawnedEditor): Promise<void> {
 }
 
 const defaultSpawn: SpawnEditor = (command, args, options) =>
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
   nodeSpawn(command, [...args], options);
 
 export async function launchEditor(

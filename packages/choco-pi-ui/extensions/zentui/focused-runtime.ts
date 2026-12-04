@@ -1,3 +1,4 @@
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { buildCostLabel } from "./format.ts";
 import {
   type BoundaryValue,
@@ -19,10 +20,6 @@ export type FocusedAgentRuntime = {
   contextWindow: number | null;
 };
 
-type FocusedAgentRuntimeRegistry = {
-  [FOCUSED_AGENT_RUNTIME_SYMBOL]?: BoundaryValue;
-};
-
 export type FocusScopedUsage = {
   costLabel?: string;
   contextPercent?: number | null;
@@ -41,9 +38,7 @@ function validUsageNumber(value: BoundaryValue, allowZero: boolean): number | nu
 
 export function readFocusedAgentRuntime(): FocusedAgentRuntime | undefined {
   try {
-    // SAFETY: The optional symbol slot remains a BoundaryValue until every consumed member passes a boundary guard.
-    const registry = globalThis as typeof globalThis & FocusedAgentRuntimeRegistry;
-    const source = registry[FOCUSED_AGENT_RUNTIME_SYMBOL];
+    const source = readGlobalSlot(FOCUSED_AGENT_RUNTIME_SYMBOL);
     if (!isBoundaryRecord(source) || !isCallable(source.current)) return undefined;
     const value = source.current();
     if (!isBoundaryRecord(value)) return undefined;

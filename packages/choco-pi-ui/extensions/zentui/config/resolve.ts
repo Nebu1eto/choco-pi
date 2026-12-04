@@ -169,7 +169,6 @@ function resolveExtensionStatuses(
   });
 }
 
-// SAFETY: the config parser has validated the value or constructed it from the named canonical key set.
 function resolveFooterSegments(
   canonical: BoundaryValue,
   legacy: BoundaryValue,

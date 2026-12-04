@@ -15,7 +15,8 @@ import {
 import { thinkingLevelSchema } from "../workflow.ts";
 import { isWorktreeIsolationEnabled } from "../worktree.ts";
 import { delegationRenderers } from "../delegation-render.ts";
-import { type FleetPanelUIContext, textResult } from "./helpers.ts";
+import { textResult } from "./helpers.ts";
+import { hookWorktreePathOf } from "../hook-worktree-path.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isNonEmptyString } from "../value-guards.ts";
@@ -221,15 +222,8 @@ export function installAgentTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
     renderResult: delegationRenderers.renderResult,
 
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-      // SAFETY: Pi's UI context implements the FleetPanel UI surface consumed here.
-      const fleetContext = ctx as FleetPanelUIContext;
-      rt.views.fleet.setUICtx(fleetContext.ui);
-      // SAFETY: choco-pi-hooks adds this internal member in PreToolUse only after a successful WorktreeCreate hook.
-      const hookWorktreePath = (
-        params as typeof params & {
-          __choco_hook_worktree_path?: string;
-        }
-      ).__choco_hook_worktree_path;
+      rt.views.fleet.setUICtx(ctx.ui);
+      const hookWorktreePath = hookWorktreePathOf(params);
       return executeAgentTool({
         pi,
         rt,

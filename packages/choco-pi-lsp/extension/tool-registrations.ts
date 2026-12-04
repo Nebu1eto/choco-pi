@@ -135,24 +135,19 @@ function createActivationTool(
   catalog: ActivatableToolInfo[],
   rememberedLazyTools: Set<string>,
 ) {
-  return createActivateToolsTool(
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    activation.pi,
-    catalog,
-    {
-      onActivated: (names) => {
-        for (const name of names) rememberedLazyTools.add(name);
-      },
-      deferredToolSupport: (ctx) => {
-        try {
-          return supportsDeferredTools(readObjectProperty(ctx, "model"));
-        } catch {
-          return false;
-        }
-      },
-      onMutation: recordToolSetMutation,
+  return createActivateToolsTool(activation.pi, catalog, {
+    onActivated: (names) => {
+      for (const name of names) rememberedLazyTools.add(name);
     },
-  );
+    deferredToolSupport: (ctx) => {
+      try {
+        return supportsDeferredTools(readObjectProperty(ctx, "model"));
+      } catch {
+        return false;
+      }
+    },
+    onMutation: recordToolSetMutation,
+  });
 }
 
 export function registerTools(activation: ExtensionActivation): LazyToolRegistration {

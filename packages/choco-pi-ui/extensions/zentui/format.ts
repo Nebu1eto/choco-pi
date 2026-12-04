@@ -16,7 +16,7 @@ import { resolveOsIcon, resolvePackageIcon, resolveRuntimeSymbol } from "./icons
 import type { PackageVersionResult } from "./package-version.ts";
 import type { RuntimeInfo } from "./runtime.ts";
 import { renderStyleForSource } from "./style.ts";
-import { type BoundaryValue, isCallable, isNumber, isObjectValue } from "./runtime-values.ts";
+import { type BoundaryValue, isBoundaryRecord, isNumber } from "./runtime-values.ts";
 
 export function formatGitCommitSegment(
   theme: Pick<Theme, "fg">,
@@ -141,9 +141,8 @@ function normalizeUsageNumber(value: BoundaryValue): number {
 }
 
 function usageCostTotal(usage: SessionUsage | undefined): number {
-  if (!isObjectValue(usage?.cost) || usage.cost === null) return 0;
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  return normalizeUsageNumber((usage.cost as { total?: BoundaryValue }).total);
+  const cost = usage?.cost;
+  return isBoundaryRecord(cost) ? normalizeUsageNumber(cost.total) : 0;
 }
 
 function addUsageTotal(total: number, value: number): number {
@@ -240,13 +239,9 @@ export function __resetUsageTotalsCacheForTests(): void {
 }
 
 export function readUsageEntries(ctx: ExtensionContext): readonly SessionEntry[] | undefined {
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  const sessionManager = ctx.sessionManager as {
-    getEntries?: () => readonly SessionEntry[];
-    getBranch?: () => readonly SessionEntry[];
-  };
-  if (isCallable(sessionManager.getEntries)) return sessionManager.getEntries();
-  if (isCallable(sessionManager.getBranch)) return sessionManager.getBranch();
+  const sessionManager = ctx.sessionManager;
+  if (sessionManager.getEntries instanceof Function) return sessionManager.getEntries();
+  if (sessionManager.getBranch instanceof Function) return sessionManager.getBranch();
   return undefined;
 }
 

@@ -25,7 +25,7 @@
   },
   "scripts": {
     "typecheck": "tsrs --noEmit",
-    "lint": "oxlint",
+    "lint": "TSRS_FAST=0 oxlint",
     "format": "oxfmt .",
     "test": "vitest run extensions src && node --test tests/*.test.ts",
     "test:watch": "vitest",

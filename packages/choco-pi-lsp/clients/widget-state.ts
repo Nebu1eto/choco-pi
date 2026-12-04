@@ -584,8 +584,10 @@ export function recordLsp(
 
 const HORIZONTAL_MIN_WIDTH = 70;
 
+type WidgetColor = "dim" | "error" | "warning" | "success" | "accent";
+
 interface WidgetTheme {
-  fg: (color: string, s: string) => string;
+  fg: (color: WidgetColor, s: string) => string;
 }
 
 interface WidgetPalette {
@@ -766,11 +768,7 @@ function formatFileRowVertical(rec: FileRecord, theme: WidgetTheme): string {
   return ` ${dot} ${base}  ${palette.dim(runnerNames)}${formatterMarks(rec, palette)}${counts}`;
 }
 
-function packHorizontalRow(
-  recs: FileRecord[],
-  totalWidth: number,
-  theme: { fg: (color: string, s: string) => string },
-): string {
+function packHorizontalRow(recs: FileRecord[], totalWidth: number, theme: WidgetTheme): string {
   if (recs.length === 0) return "";
   const dim = (s: string) => theme.fg("dim", s);
   const indent = "   ";

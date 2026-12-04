@@ -1,3 +1,5 @@
+import { isFunction, isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import type {
   ShellSectionProvider,
   ShellSectionRegistration,
@@ -22,10 +24,6 @@ export interface ShellSectionManager extends ShellsManager {
 
 interface ShellSectionHost {
   registerShellSection: (provider: ShellSectionProvider) => ShellSectionRegistration;
-}
-
-interface ShellSectionRegistry {
-  [key: symbol]: Partial<ShellSectionHost> | undefined;
 }
 
 interface DisplayShell {
@@ -140,11 +138,24 @@ export function createShellSectionProvider(options: {
   };
 }
 
+function isShellSectionRegistration(value: RuntimeValue): value is ShellSectionRegistration {
+  return isRuntimeRecord(value) && value.unregister instanceof Function;
+}
+
 export function findShellSectionHost(): ShellSectionHost | undefined {
-  // SAFETY: The optional process-global entry is a structural cross-extension seam.
-  const entry = (globalThis as typeof globalThis & ShellSectionRegistry)[SUBAGENT_MANAGER_KEY];
-  if (!(entry?.registerShellSection instanceof Function)) return undefined;
-  return { registerShellSection: entry.registerShellSection };
+  const entry = readGlobalSlot(SUBAGENT_MANAGER_KEY);
+  if (!isRuntimeRecord(entry)) return undefined;
+  const register = entry.registerShellSection;
+  if (!isFunction(register)) return undefined;
+  return {
+    registerShellSection(provider) {
+      const registration = register.call(entry, provider);
+      if (!isShellSectionRegistration(registration)) {
+        throw new TypeError("The subagent shell section host returned an invalid registration.");
+      }
+      return registration;
+    },
+  };
 }
 
 function toSectionRow(shell: ShellSummary, rootSessionId: string): ShellSectionRow {

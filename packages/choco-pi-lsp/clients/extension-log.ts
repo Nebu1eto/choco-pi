@@ -252,8 +252,7 @@ export function installConsoleGuard(): boolean {
       });
     };
     installedConsoleMethods.set(method, replacement);
-    // SAFETY: CONSOLE_METHODS contains only mutable function members of the Console interface.
-    console[method] = replacement as Console[ConsoleMethod];
+    console[method] = replacement;
   }
   return true;
 }
@@ -263,8 +262,7 @@ export function uninstallConsoleGuard(): boolean {
   consoleGuardInstalled = false;
   for (const [method, original] of originalConsoleMethods) {
     if (console[method] === installedConsoleMethods.get(method)) {
-      // SAFETY: The map stores the exact original callable captured from this console member.
-      console[method] = original as Console[ConsoleMethod];
+      console[method] = original;
     }
   }
   originalConsoleMethods.clear();

@@ -28,6 +28,8 @@ import {
   type FocusedAgentRuntimeSource,
 } from "../src/ui/focused-runtime.ts";
 import { installMethodPatch } from "../src/ui/method-patch-registry.ts";
+import { isFunction, isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { createSdkFixture, modellessHost } from "./sdk-fixture.ts";
 import { promiseFrom } from "../src/promise-from.ts";
 import { makeAgentRecord } from "./fixtures/agents.ts";
@@ -134,14 +136,13 @@ function reportStats(
   session.getSessionStats = () => ({ ...base, ...stats() });
 }
 
-interface FocusedAgentRuntimeRegistry {
-  [FOCUSED_AGENT_RUNTIME_SYMBOL]?: FocusedAgentRuntimeSource;
+function isFocusedAgentRuntimeSource(value: RuntimeValue): value is FocusedAgentRuntimeSource {
+  return isRuntimeRecord(value) && isFunction(value.current);
 }
 
 function currentFocusedRuntime() {
-  // SAFETY: The publisher and this fixture share the exported symbol and source type.
-  const registry = globalThis as typeof globalThis & FocusedAgentRuntimeRegistry;
-  return registry[FOCUSED_AGENT_RUNTIME_SYMBOL]?.current();
+  const source = readGlobalSlot(FOCUSED_AGENT_RUNTIME_SYMBOL);
+  return isFocusedAgentRuntimeSource(source) ? source.current() : undefined;
 }
 
 function makeUserMessage(content: string): UserMessage {

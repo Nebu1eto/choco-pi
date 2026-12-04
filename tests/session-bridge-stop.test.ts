@@ -32,7 +32,6 @@ import { publishStopState, removeStopState } from "../profile/extensions/lib/sto
 const model: Model<Api> = {
   id: "stop",
   name: "stop",
-  // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
   api: "stop-test-api",
   provider: "stop-test",
   baseUrl: "http://127.0.0.1.invalid",

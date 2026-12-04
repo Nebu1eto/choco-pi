@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import {
-  type ProcessRegistry,
+  PROCESS_SHELL_MANAGER_SLOT,
   ShellsActivation,
   type ShellsExtensionOptions,
 } from "./shells-activation.ts";
@@ -31,7 +31,5 @@ export default function shellsExtension(pi: ExtensionAPI): void {
 }
 
 function activateShells(pi: ExtensionAPI, options: ShellsExtensionOptions): void {
-  // SAFETY: Symbol.for provides the process-wide slot used only for ShellManager instances here.
-  const registry = globalThis as typeof globalThis & ProcessRegistry;
-  new ShellsActivation(pi, options, registry).register();
+  new ShellsActivation(pi, options, PROCESS_SHELL_MANAGER_SLOT).register();
 }

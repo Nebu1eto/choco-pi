@@ -4,6 +4,7 @@ import test from "node:test";
 import { type AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
+import { writeGlobalSlot } from "@choco-pi/shared/symbols";
 import { resetProviderHealth } from "../src/provider-health.ts";
 import type { UsageLimitPolicy } from "../src/usage-limit-seam.ts";
 import { promiseFrom } from "../src/promise-from.ts";
@@ -215,15 +216,9 @@ test("a stopped run rejects resume until settlement, then starts a fresh generat
 const PARKED_PROVIDER = "anthropic-generation-usage-limit";
 const PARKING_SLOT = Symbol.for("choco-pi.usage-limit-policy");
 
-interface PolicySlot {
-  [PARKING_SLOT]?: Map<string, UsageLimitPolicy>;
-}
-
 function installParkingPolicy(owner: string): Map<string, UsageLimitPolicy> {
-  // SAFETY: The test owns this process-global slot for its duration.
-  const slots = globalThis as typeof globalThis & PolicySlot;
-  const policies = slots[PARKING_SLOT] ?? new Map<string, UsageLimitPolicy>();
-  slots[PARKING_SLOT] = policies;
+  const policies = new Map<string, UsageLimitPolicy>();
+  writeGlobalSlot(PARKING_SLOT, policies);
   policies.set(owner, {
     owner,
     generation: 1,

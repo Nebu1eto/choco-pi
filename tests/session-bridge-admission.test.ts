@@ -51,7 +51,6 @@ function deferred(): Deferred {
 const model: Model<Api> = {
   id: "admission",
   name: "admission",
-  // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
   api: "admission-test-api",
   provider: "admission-test",
   baseUrl: "http://127.0.0.1.invalid",

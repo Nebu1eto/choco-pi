@@ -1,3 +1,4 @@
+import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import { isBoolean, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -65,42 +66,31 @@ interface LegacyNdjsonGlobalState {
 
 const NDJSON_GLOBAL_STATE_KEY = Symbol.for("choco-pi-lsp.ndjson-logger.state");
 
-// SAFETY: This symbol-keyed global slot is written only by this module with one of its two state versions.
-const globalStateHost = globalThis as typeof globalThis & {
-  [key: symbol]: NdjsonGlobalState | LegacyNdjsonGlobalState | undefined;
-};
-const existingGlobalState = globalStateHost[NDJSON_GLOBAL_STATE_KEY];
+const existingGlobalState = readGlobalSlot(NDJSON_GLOBAL_STATE_KEY);
 
 function isSharedWriterState(value: LspBoundaryValue): value is NdjsonGlobalState {
   if (!value || !isObjectRecord(value)) return false;
-
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  const candidate = value as Partial<NdjsonGlobalState>;
-  const knownSchema =
-    candidate.schema === undefined || candidate.schema === NDJSON_GLOBAL_STATE_SCHEMA;
+  const knownSchema = value.schema === undefined || value.schema === NDJSON_GLOBAL_STATE_SCHEMA;
   const knownVersion =
-    candidate.version === undefined ||
-    candidate.version === NDJSON_LEGACY_GLOBAL_STATE_VERSION ||
-    candidate.version === NDJSON_GLOBAL_STATE_VERSION;
+    value.version === undefined ||
+    value.version === NDJSON_LEGACY_GLOBAL_STATE_VERSION ||
+    value.version === NDJSON_GLOBAL_STATE_VERSION;
   return (
     knownSchema &&
     knownVersion &&
-    candidate.writers instanceof Map &&
-    candidate.exitFlushers instanceof Set &&
-    candidate.registeredLogFiles instanceof Set &&
-    isBoolean(candidate.exitHandlerRegistered)
+    value.writers instanceof Map &&
+    value.exitFlushers instanceof Set &&
+    value.registeredLogFiles instanceof Set &&
+    isBoolean(value.exitHandlerRegistered)
   );
 }
 
 function isLegacyGlobalState(value: LspBoundaryValue): value is LegacyNdjsonGlobalState {
   if (!value || !isObjectRecord(value)) return false;
-
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  const candidate = value as Partial<LegacyNdjsonGlobalState>;
   return (
-    candidate.exitFlushers instanceof Set &&
-    candidate.registeredLogFiles instanceof Set &&
-    isBoolean(candidate.exitHandlerRegistered)
+    value.exitFlushers instanceof Set &&
+    value.registeredLogFiles instanceof Set &&
+    isBoolean(value.exitHandlerRegistered)
   );
 }
 
@@ -125,7 +115,7 @@ if (isSharedWriterState(existingGlobalState)) {
   existingGlobalState.version = NDJSON_GLOBAL_STATE_VERSION;
   ndjsonGlobalState = existingGlobalState;
 } else if (existingGlobalState === undefined) {
-  ndjsonGlobalState = globalStateHost[NDJSON_GLOBAL_STATE_KEY] = {
+  ndjsonGlobalState = {
     schema: NDJSON_GLOBAL_STATE_SCHEMA,
     version: NDJSON_GLOBAL_STATE_VERSION,
     writers: new Map<string, NdjsonWriterState>(),
@@ -133,6 +123,7 @@ if (isSharedWriterState(existingGlobalState)) {
     exitHandlerRegistered: false,
     registeredLogFiles: new Set<string>(),
   };
+  writeGlobalSlot(NDJSON_GLOBAL_STATE_KEY, ndjsonGlobalState);
 } else if (isLegacyGlobalState(existingGlobalState)) {
   legacyGlobalState = existingGlobalState;
 }

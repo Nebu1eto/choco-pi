@@ -85,15 +85,11 @@ export function wrapToolForCompactLine<T extends ToolDefinition<any, any>>(tool:
     } catch {
       summaryText = "";
     }
-
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const resultLike = result as CompactLineResultLike;
+    const resultLike: CompactLineResultLike = result;
     if (!summaryText) {
       summaryText = stripAnsi(fullTextOf(resultLike).split("\n")[0] ?? "").trim();
     }
-
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const contextIsError = (context as { isError?: boolean } | undefined)?.isError;
+    const contextIsError = context?.isError;
     const isError = contextIsError ?? resultLike.isError === true;
     const line = buildCompactToolLine(summaryText, isError, theme);
     return {

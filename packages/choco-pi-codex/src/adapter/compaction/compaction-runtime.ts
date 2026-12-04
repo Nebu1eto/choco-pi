@@ -97,8 +97,7 @@ async function resolveRequestAuth(
   headers?: ProviderHeaders | undefined;
   baseUrl?: string | undefined;
 }> {
-  // SAFETY: Pi's ModelRegistry owns this optional auth method, and it is checked before invocation.
-  const modelRegistry = ctx.modelRegistry as {
+  const modelRegistry: {
     getApiKeyAndHeaders?: (currentModel: RuntimeModel) =>
       | Promise<
           | {
@@ -110,7 +109,7 @@ async function resolveRequestAuth(
           | { ok: false; error: string }
         >
       | undefined;
-  };
+  } = ctx.modelRegistry;
 
   if (!(modelRegistry.getApiKeyAndHeaders instanceof Function)) {
     return {};

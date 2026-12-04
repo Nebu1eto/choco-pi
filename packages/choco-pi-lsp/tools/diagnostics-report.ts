@@ -1042,8 +1042,7 @@ async function applyInlineSuppressionsToSummaries(
       for (const d of policyKept) {
         const { weak } = anchorsForDiagnostic(cwd, summary.filePath, d, content);
         if (getDisposition(cwd, weak)?.disposition === "flagged") {
-          // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-          (d as { flagged?: boolean }).flagged = true;
+          d.flagged = true;
         }
       }
       if (policyKept.length === summary.diagnostics.length) return summary;

@@ -8,6 +8,7 @@ import {
 } from "../review-rounds.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isAdmissionOpen, ADMISSION_CLOSED_MESSAGE } from "@choco-pi/shared/stop-control";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { resolveSpawnType, resolveInternalSpawnType } from "../agent-types.ts";
 import type { AgentRecord } from "../types.ts";
 import type {
@@ -34,6 +35,16 @@ type SpawnArgs = [
 ];
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
+
+const globalSlots: { [key: symbol]: RuntimeValue } = globalThis;
+
+export function publishedManagerEntry(): RuntimeValue {
+  return globalSlots[MANAGER_KEY];
+}
+
+export function unpublishManagerEntry(): void {
+  delete globalSlots[MANAGER_KEY];
+}
 
 const STALE_ADMISSION_MESSAGE =
   "Session changed while the review round was being admitted; nothing was started.";
@@ -206,6 +217,8 @@ function createRegistryEntry(rt: SubagentsRuntime, spawners: TopLevelSpawners) {
   };
 }
 
+export type ManagerRegistryEntry = ReturnType<typeof createRegistryEntry>;
+
 export function installManagerRegistry(rt: SubagentsRuntime) {
   const reviewRounds = new ReviewRoundStore(defaultReviewRoundsDir());
   const admitReviewRound = (
@@ -232,14 +245,9 @@ export function installManagerRegistry(rt: SubagentsRuntime) {
   const resolveAgentRef = (ref: string): AgentRecord | undefined => resolveLiveAgentRef(rt, ref);
 
   const registryEntry = createRegistryEntry(rt, { spawnTopLevel, spawnInternalTopLevel });
-  interface GlobalManagerRegistry {
-    [key: symbol]: typeof registryEntry | undefined;
-  }
-  // SAFETY: This process-global symbol slot is owned by the registry protocol documented above.
-  const globalManagerRegistry = globalThis as typeof globalThis & GlobalManagerRegistry;
-  const ownsManagerRegistry = globalManagerRegistry[MANAGER_KEY] === undefined;
+  const ownsManagerRegistry = publishedManagerEntry() === undefined;
   if (ownsManagerRegistry) {
-    globalManagerRegistry[MANAGER_KEY] = registryEntry;
+    globalSlots[MANAGER_KEY] = registryEntry;
   }
 
   return {
@@ -250,8 +258,6 @@ export function installManagerRegistry(rt: SubagentsRuntime) {
     noticeOf,
     spawnTopLevel,
     spawnResolved,
-    globalManagerRegistry,
-    MANAGER_KEY,
     registryEntry,
     resolveAgentRef,
   };

@@ -52,7 +52,6 @@ function readSettings(file: string): SettingsWithHooks | undefined {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!(parsed instanceof Object) || Array.isArray(parsed)) return undefined;
-    // SAFETY: JSON parsing and the non-array object check establish the settings property bag boundary.
     return parsed;
   } catch {
     return undefined;

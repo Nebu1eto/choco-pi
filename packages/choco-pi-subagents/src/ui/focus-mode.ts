@@ -2,7 +2,7 @@ import { isCanonicalCodexSubscriptionModel } from "@choco-pi/shared/codex-model"
 import type { AgentSession, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, Key, matchesKey, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
 import { bool, compile, num, obj, oneOf, opt } from "@earendil-works/pi-schema";
-import { isRuntimeArray } from "@choco-pi/shared/runtime-values";
+import { isFunction, isRuntimeArray } from "@choco-pi/shared/runtime-values";
 import type { AgentRecord } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
 import { decideSessionFastMode, snapshotFastMode } from "../fast-mode-bridge.ts";
@@ -197,9 +197,8 @@ interface HostProbe {
   render?: HostBoundaryValue;
   children?: HostBoundaryValue;
   markdownTransformers?: HostBoundaryValue;
+  getFocusedComponent?: HostBoundaryValue;
 }
-
-type TUIWithFocusedComponent = TUI & { getFocusedComponent?: () => HostBoundaryValue };
 
 function hostObject(value: HostBoundaryValue): HostProbe | undefined {
   if (
@@ -210,7 +209,6 @@ function hostObject(value: HostBoundaryValue): HostProbe | undefined {
   ) {
     return undefined;
   }
-  // SAFETY: The guard above admits only a non-array, non-callable host object,
   return value;
 }
 
@@ -255,9 +253,8 @@ function findPendingMessages(tui: TUI, document: RenderTarget): RenderTarget | u
 }
 
 function findEditor(tui: TUI): EditorLike | undefined {
-  // SAFETY: Pi's TUI may expose this optional private accessor; its result is parsed by isEditorLike.
-  const getFocused = (tui as TUIWithFocusedComponent).getFocusedComponent;
-  const focused = getFocused instanceof Function ? getFocused.call(tui) : undefined;
+  const getFocused = hostObject(tui)?.getFocusedComponent;
+  const focused = isFunction(getFocused) ? getFocused.call(tui) : undefined;
   if (isEditorLike(focused)) return focused;
 
   for (const root of tui.children) {

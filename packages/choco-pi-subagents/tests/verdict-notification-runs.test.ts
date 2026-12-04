@@ -11,6 +11,7 @@ import { ownMethod } from "./fixtures/own-method.ts";
 import { loadExtensionHost } from "./fixtures/extension-host.ts";
 import { PlainTheme } from "./fixtures/theme.ts";
 import { isString } from "../src/value-guards.ts";
+import { readManagerEntry } from "./fixtures/manager-slot.ts";
 
 const NoticeDetails = obj({ status: str(), others: opt(arr(unknown())) }, { open: true });
 const isNoticeDetails = compile(NoticeDetails).check;
@@ -171,12 +172,7 @@ async function host(t: TestContext) {
   });
   const { pi, ctx, session } = loaded;
   const renderer = loaded.messageRenderer("subagent-notification");
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: Root activation owns this documented manager slot in this isolated test process.
-  const registry = globalThis as typeof globalThis & {
-    [key: symbol]: Pick<AgentManager, "spawn"> | undefined;
-  };
-  const rootManager = registry[key];
+  const rootManager = readManagerEntry();
   assert.ok(rootManager);
   const pending: Pending[] = [];
   session.dispose = () => undefined;

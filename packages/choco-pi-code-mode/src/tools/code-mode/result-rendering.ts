@@ -188,7 +188,6 @@ function renderHiddenOutputSummary(
 }
 
 function asDetails(value: BoundaryValue): CodeModeResultDetails {
-  // SAFETY: Registered code-mode tools are the sole producers of these details and construct CodeModeResultDetails; the object check rejects absent foreign details.
   return value && isObjectValue(value) ? value : {};
 }
 

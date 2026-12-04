@@ -1,11 +1,10 @@
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import {
   estimateTokens,
   sessionEntryToContextMessages,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { SessionLifecycle } from "./session-lifecycle.ts";
-import { type BoundaryValue, isNumber, isObjectValue } from "./runtime-values.ts";
+import { type BoundaryValue, isBoundaryRecord, isNumber } from "./runtime-values.ts";
 
 export type LiveContextOverride = {
   tokens: number;
@@ -15,8 +14,8 @@ function usageComponent(value: BoundaryValue): number {
   return isNumber(value) && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-export function calculateLiveContextTokens(usage: Usage | undefined): number | undefined {
-  if (!usage) return undefined;
+export function calculateLiveContextTokens(usage: BoundaryValue): number | undefined {
+  if (!isBoundaryRecord(usage)) return undefined;
   const totalTokens = usageComponent(usage.totalTokens);
   if (totalTokens > 0) return totalTokens;
   const calculated =
@@ -28,12 +27,10 @@ export function calculateLiveContextTokens(usage: Usage | undefined): number | u
 }
 
 export function liveContextFromMessage(message: BoundaryValue): LiveContextOverride | undefined {
-  if (!message || !isObjectValue(message)) return undefined;
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  const assistant = message as Partial<AssistantMessage>;
-  if (assistant.role !== "assistant") return undefined;
-  if (assistant.stopReason === "error" || assistant.stopReason === "aborted") return undefined;
-  const tokens = calculateLiveContextTokens(assistant.usage);
+  if (!isBoundaryRecord(message)) return undefined;
+  if (message.role !== "assistant") return undefined;
+  if (message.stopReason === "error" || message.stopReason === "aborted") return undefined;
+  const tokens = calculateLiveContextTokens(message.usage);
   return tokens === undefined ? undefined : { tokens };
 }
 

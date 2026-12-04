@@ -71,15 +71,12 @@ test("malformed or unavailable session stats return null without throwing", () =
   assert.equal(getSessionCostBaseline(failed), null);
   assert.deepEqual(getSessionContextUsage(failed), { percent: null, contextWindow: null });
 
-  const malformed = session(() =>
-    // SAFETY: This fixture deliberately violates the declared stats value invariants.
-    ({
-      sessionId: "",
-      cost: Number.NaN,
-      tokens: { input: 0, output: 0, cacheWrite: 0 },
-      contextUsage: { percent: Number.POSITIVE_INFINITY, contextWindow: -1 },
-    }),
-  );
+  const malformed = session(() => ({
+    sessionId: "",
+    cost: Number.NaN,
+    tokens: { input: 0, output: 0, cacheWrite: 0 },
+    contextUsage: { percent: Number.POSITIVE_INFINITY, contextWindow: -1 },
+  }));
   assert.equal(getSessionCost(malformed), null);
   assert.equal(getSessionCostBaseline(malformed), null);
   assert.deepEqual(getSessionContextUsage(malformed), { percent: null, contextWindow: null });

@@ -481,7 +481,6 @@ function details<Details>(
 }
 
 function registry(): typeof globalThis & GlobalFixtureRegistry {
-  // SAFETY: The production extension owns this Symbol.for slot and stores only a ShellManager there.
   return globalThis;
 }
 

@@ -344,27 +344,12 @@ export class AstGrepClient {
     };
   }
 
-  private async tempScanDetailed(
+  private tempScanDetailed(
     dir: string,
     ruleYaml: string,
     options: SgExecutionOptions = {},
   ): Promise<SgScanResult> {
-    // SAFETY: Production uses SgRunner; historic test embedders provide this same optional method signature.
-    const compatibleRunner = this.runner as SgRunner & {
-      tempScanDetailedAsync?: (
-        dir: string,
-        ruleId: string,
-        ruleYaml: string,
-        timeout?: number,
-        options?: SgExecutionOptions,
-      ) => Promise<SgScanResult>;
-    };
-    const detailed = compatibleRunner.tempScanDetailedAsync;
-    if (detailed) {
-      return detailed.call(this.runner, dir, "agent-rule", ruleYaml, 30_000, options);
-    }
-    const matches = await this.runner.tempScanAsync(dir, "agent-rule", ruleYaml, 30_000, options);
-    return { matches, status: 0 };
+    return this.runner.tempScanDetailedAsync(dir, "agent-rule", ruleYaml, 30_000, options);
   }
 
   async searchWithRule(

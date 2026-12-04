@@ -157,8 +157,8 @@ async function runGhJson(cwd: string, args: string[], runner: ExecRunner): Promi
   }
   if (result.code !== 0) throw ghFailure(args, result.code, result.stderr);
   try {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    return JSON.parse(result.stdout) as unknown;
+    const parsed: unknown = JSON.parse(result.stdout);
+    return parsed;
   } catch {
     throw new Error(`gh ${args.join(" ")} returned invalid JSON.`);
   }

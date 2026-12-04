@@ -818,7 +818,6 @@ export function getSavedFileDetails<Value>(
     path,
   };
   if (Object.keys(metadata).length > 0) {
-    // SAFETY: this is the upstream saved-file JSON payload with only the validated path field removed; known metadata fields follow the CLI contract and extension fields remain intact at runtime.
     details.metadata = metadata;
   }
   if (commandInfo.subcommand) {

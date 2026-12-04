@@ -86,9 +86,8 @@ function compileJobClickOrFillStep(
   });
   if (compiled.error)
     return { error: compiled.error.replaceAll("semantic_action", `job step ${action}`) };
-  // SAFETY: compileAgentBrowserSemanticAction returns a compiled action whenever it does not return an error.
-  const compiledAction = compiled.compiled!;
-  return { args: compiledAction.args };
+  if (!compiled.compiled) return { error: `job step ${action} did not compile to an action.` };
+  return { args: compiled.compiled.args };
 }
 
 function getUnsupportedJobStepField(

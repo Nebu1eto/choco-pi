@@ -1,8 +1,11 @@
+import { isRuntimeMap } from "@choco-pi/shared/runtime-values";
 import {
   type BoundaryPropertyMap,
   type BoundaryValue,
   invokeWithReceiver,
+  isBoundaryRecord,
   isCallable,
+  isSymbol,
 } from "./runtime-values.ts";
 export const ZENTUI_PROTOTYPE_PATCH_REGISTRY = Symbol.for("pi-zentui.prototype-patch-registry");
 
@@ -38,6 +41,43 @@ type PatchRegistry = Map<PrototypePatchAdapter, PatchRecord>;
 
 type PatchTarget = BoundaryPropertyMap;
 
+const PROTOTYPE_PATCH_ADAPTERS: ReadonlySet<BoundaryValue> = new Set<PrototypePatchAdapter>([
+  "user-message-render",
+  "user-message-invalidate",
+  "selector-border-render",
+]);
+
+function isPrototypePatchAdapter(value: BoundaryValue): value is PrototypePatchAdapter {
+  return PROTOTYPE_PATCH_ADAPTERS.has(value);
+}
+
+function isRegistration(value: BoundaryValue): value is Registration {
+  return (
+    isBoundaryRecord(value) &&
+    isSymbol(value.token) &&
+    (value.behavior === undefined || isCallable(value.behavior))
+  );
+}
+
+function isPatchRecord(value: BoundaryValue): value is PatchRecord {
+  return (
+    isBoundaryRecord(value) &&
+    (value.method === "render" || value.method === "invalidate") &&
+    isCallable(value.predecessor) &&
+    isCallable(value.wrapper) &&
+    (value.predecessorDescriptor === undefined || isBoundaryRecord(value.predecessorDescriptor)) &&
+    (value.registration === undefined || isRegistration(value.registration))
+  );
+}
+
+function isPatchRegistry(value: BoundaryValue): value is PatchRegistry {
+  if (!isRuntimeMap(value)) return false;
+  for (const [adapter, record] of value) {
+    if (!isPrototypePatchAdapter(adapter) || !isPatchRecord(record)) return false;
+  }
+  return true;
+}
+
 function isPatchTarget(value: BoundaryValue): value is PatchTarget {
   return value !== null && Object(value) === value;
 }
@@ -49,8 +89,7 @@ function patchTargetOf(value: BoundaryValue, method: string): PatchTarget {
 
 function existingRegistry(target: PatchTarget): PatchRegistry | undefined {
   const existing = target[ZENTUI_PROTOTYPE_PATCH_REGISTRY];
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  return existing instanceof Map ? (existing as PatchRegistry) : undefined;
+  return isPatchRegistry(existing) ? existing : undefined;
 }
 
 function registryFor(target: PatchTarget): PatchRegistry {
@@ -135,8 +174,7 @@ export function installPrototypePatch(
     }
     const nextRecord: PatchRecord = {
       method,
-      // SAFETY: the preceding runtime guard validates the members used through this structural view.
-      predecessor: predecessor,
+      predecessor,
       predecessorDescriptor,
       wrapper: () => undefined,
     };

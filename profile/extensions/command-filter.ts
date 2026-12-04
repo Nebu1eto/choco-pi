@@ -6,10 +6,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui";
 
-type FilterableRunnerPrototype = Omit<ExtensionRunner, "getRegisteredCommands"> & {
+interface CommandListingPrototype {
   getRegisteredCommands: (this: ExtensionRunner) => ResolvedCommand[];
-  __chocoPiCommandFilterApplied?: boolean;
-};
+}
+
+const COMMAND_FILTER_APPLIED = "__chocoPiCommandFilterApplied";
 
 const HIDDEN_BUILTIN_COMMANDS = new Set(["scoped-models", "session"]);
 
@@ -53,14 +54,22 @@ export default function commandFilter(pi: ExtensionAPI): void {
     ctx.ui.addAutocompleteProvider(hideBuiltinCommands);
   });
 
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const prototype = ExtensionRunner.prototype as FilterableRunnerPrototype;
-  if (prototype.__chocoPiCommandFilterApplied) return;
+  const prototype: CommandListingPrototype = ExtensionRunner.prototype;
+  const applied: unknown = Object.getOwnPropertyDescriptor(
+    prototype,
+    COMMAND_FILTER_APPLIED,
+  )?.value;
+  if (applied) return;
 
   const getRegisteredCommands = prototype.getRegisteredCommands;
 
   prototype.getRegisteredCommands = function getFilteredCommands(): ResolvedCommand[] {
     return getRegisteredCommands.call(this).filter((command) => !isExcludedCommand(command));
   };
-  prototype.__chocoPiCommandFilterApplied = true;
+  Object.defineProperty(prototype, COMMAND_FILTER_APPLIED, {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: true,
+  });
 }

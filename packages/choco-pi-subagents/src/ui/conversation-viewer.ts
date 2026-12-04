@@ -1045,10 +1045,8 @@ export class ConversationViewer implements Component {
 
   private markdownTransformers(): readonly MarkdownTransformer[] {
     try {
-      // SAFETY: extensionRunner exposes this accessor in the pi runtime; the
-      const runner = this.session.extensionRunner as
-        | { getMarkdownTransformers?: () => MarkdownTransformer[] }
-        | undefined;
+      const runner: { getMarkdownTransformers?: () => MarkdownTransformer[] } | undefined =
+        this.session.extensionRunner;
       const transformers = runner?.getMarkdownTransformers?.();
       const extensionTransformers = Array.isArray(transformers) ? transformers : [];
       return [...this.hostMarkdownTransformers, ...extensionTransformers];

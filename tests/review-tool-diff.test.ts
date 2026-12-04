@@ -46,12 +46,8 @@ const plainConfig: ResolvedReviewConfig = {
   heuristics: { riskPatterns: [], collapsePatterns: [] },
 };
 
-type SessionPrototype = typeof AgentSession.prototype & {
-  __chocoPiToolDiffApplied?: boolean;
-};
-
-// SAFETY: The fixture supplies every host member exercised by this test.
-const prototype = AgentSession.prototype as SessionPrototype;
+const TOOL_DIFF_APPLIED = "__chocoPiToolDiffApplied";
+const prototype: AgentSession = AgentSession.prototype;
 const stockGetToolDefinition = Object.getOwnPropertyDescriptor(prototype, "getToolDefinition");
 
 function restoreStockGetToolDefinition(): void {
@@ -61,7 +57,7 @@ function restoreStockGetToolDefinition(): void {
 
 installToolDiffRendering({ config: () => plainConfig });
 restoreStockGetToolDefinition();
-delete prototype.__chocoPiToolDiffApplied;
+Reflect.deleteProperty(prototype, TOOL_DIFF_APPLIED);
 
 class BackgroundlessTheme extends PlainTheme {
   override getBgAnsi(_color: ThemeBg): string {
@@ -183,14 +179,13 @@ test("patches AgentSession.getToolDefinition exactly once and passes other tools
     return registry.get(name);
   };
 
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  prototype.getToolDefinition = base as SessionPrototype["getToolDefinition"];
-  delete prototype.__chocoPiToolDiffApplied;
+  prototype.getToolDefinition = base;
+  Reflect.deleteProperty(prototype, TOOL_DIFF_APPLIED);
   try {
     installToolDiffRendering({ config: () => plainConfig });
     const patched = Object.getOwnPropertyDescriptor(prototype, "getToolDefinition");
     assert.ok(prototype.getToolDefinition !== base);
-    assert.equal(prototype.__chocoPiToolDiffApplied, true);
+    assert.equal(ownPropertyValue(prototype, TOOL_DIFF_APPLIED), true);
 
     installToolDiffRendering({ config: () => plainConfig });
     installToolDiffRendering({ config: () => plainConfig });
@@ -212,7 +207,7 @@ test("patches AgentSession.getToolDefinition exactly once and passes other tools
     assert.equal(prototype.getToolDefinition("write"), decorated, "decoration identity is stable");
   } finally {
     restoreStockGetToolDefinition();
-    delete prototype.__chocoPiToolDiffApplied;
+    Reflect.deleteProperty(prototype, TOOL_DIFF_APPLIED);
   }
 });
 

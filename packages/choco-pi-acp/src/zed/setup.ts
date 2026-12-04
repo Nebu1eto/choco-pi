@@ -770,8 +770,7 @@ async function readExisting(path: string): Promise<{ exists: boolean; source: st
   try {
     return { exists: true, source: await readFile(path, "utf8") };
   } catch (failure) {
-    // SAFETY: filesystem APIs may throw arbitrary runtime values; errorCode validates before access.
-    const cause = failure as BoundaryValue;
+    const cause: BoundaryValue = failure;
     if (errorCode(cause) === "ENOENT") return { exists: false, source: "{}\n" };
     throw failure;
   }

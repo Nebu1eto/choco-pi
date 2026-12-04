@@ -36,7 +36,8 @@ import type {
   StopShellResult,
 } from "./shell-manager.ts";
 import { isStaleContextError, STALE_CONTEXT_ERROR_PREFIX } from "@choco-pi/shared/lifecycle";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { deleteGlobalSlot, readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
 import {
   lifecycleKindForChange,
   SHELL_LIFECYCLE_CHANNELS,
@@ -84,8 +85,45 @@ export interface ShellsExtensionOptions {
 }
 
 export interface ProcessRegistry {
-  [MANAGER_KEY]?: ShellManager;
+  current(): ShellManager | undefined;
+  install(manager: ShellManager): void;
+  clear(): void;
 }
+
+const SHELL_MANAGER_METHODS = [
+  "onChange",
+  "pendingCompletions",
+  "hasRunning",
+  "isCompletionAcknowledged",
+  "acknowledgeCompletion",
+  "start",
+  "read",
+  "stop",
+  "list",
+  "toolCallIdOf",
+  "cleanupOwner",
+  "dispose",
+] as const;
+
+function isShellManager(value: RuntimeValue): value is ShellManager {
+  return (
+    isRuntimeRecord(value) &&
+    SHELL_MANAGER_METHODS.every((method) => value[method] instanceof Function)
+  );
+}
+
+export const PROCESS_SHELL_MANAGER_SLOT: ProcessRegistry = {
+  current() {
+    const manager = readGlobalSlot(MANAGER_KEY);
+    return isShellManager(manager) ? manager : undefined;
+  },
+  install(manager) {
+    writeGlobalSlot(MANAGER_KEY, manager);
+  },
+  clear() {
+    deleteGlobalSlot(MANAGER_KEY);
+  },
+};
 
 function viewedResult<Result>(value: Result, view: RuntimeValue) {
   return {
@@ -269,8 +307,8 @@ export class ShellsActivation {
     this.registry = registry;
     this.manager = ShellsActivation.adoptManager(registry);
     this.reminderNow = options.now ?? Date.now;
-    this.backgroundWorkParticipant = createShellsBackgroundWorkParticipant(
-      () => registry[MANAGER_KEY],
+    this.backgroundWorkParticipant = createShellsBackgroundWorkParticipant(() =>
+      registry.current(),
     );
     this.notificationGate = new ShellNotificationGate({
       manager: this.manager,
@@ -309,10 +347,10 @@ export class ShellsActivation {
   }
 
   private static adoptManager(registry: ProcessRegistry): ShellManager {
-    const existing = registry[MANAGER_KEY];
+    const existing = registry.current();
     if (existing) return existing;
     const created = new ShellManager();
-    registry[MANAGER_KEY] = created;
+    registry.install(created);
     return created;
   }
 
@@ -805,11 +843,11 @@ export class ShellsActivation {
       this.detachLifecycle();
       return;
     }
-    if (this.registry[MANAGER_KEY] !== this.manager) {
+    if (this.registry.current() !== this.manager) {
       this.detachLifecycle();
       return;
     }
-    delete this.registry[MANAGER_KEY];
+    this.registry.clear();
     this.unregisterBackgroundWork?.();
     this.unregisterBackgroundWork = undefined;
     try {

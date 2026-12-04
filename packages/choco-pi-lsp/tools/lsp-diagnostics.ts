@@ -719,7 +719,6 @@ function coveredSourcesForCheck(
   const covered = new Set<string>();
   let servers: Array<{ id: string; role?: string }> = [];
   try {
-    // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
     servers = getServersForFileWithConfig(file) ?? [];
   } catch {
     return [];

@@ -756,7 +756,6 @@ async function importSqlite(): Promise<typeof import("node:sqlite") | null> {
     if (msg.includes("SQLite is an experimental feature")) return;
     original.forward(warning, ...args);
   };
-  // SAFETY: emitWarning accepts every documented emitWarning overload and preserves its arguments unchanged.
   process.emitWarning = emitWarning;
   try {
     sqliteModule = await import("node:sqlite");
@@ -780,8 +779,7 @@ async function runSqliteQuery(dbPath: string, sql: string): Promise<QueryResult>
       const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
       try {
         const rows = db.prepare(sql).all();
-        // SAFETY: node:sqlite returns row objects whose values are SQLite scalar values.
-        return { status: "success", rows: rows };
+        return { status: "success", rows };
       } finally {
         db.close();
       }

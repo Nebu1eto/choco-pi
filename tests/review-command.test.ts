@@ -826,7 +826,6 @@ test("S records a pull request outcome locally before command-level planning", a
       },
       list: () => Promise.resolve([]),
     },
-    // SAFETY: The fixture supplies every host member exercised by this test.
     styler: theme,
     now: () => "2026-01-03T00:00:00.000Z",
   });

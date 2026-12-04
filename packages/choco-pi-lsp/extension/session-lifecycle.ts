@@ -121,26 +121,20 @@ function restoreLazyToolSet(
   sessionReason: string | undefined,
   ctx: SessionStartCtx,
 ): void {
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  const piWithActiveTools = activation.pi as {
-    getActiveTools?: () => string[];
-    setActiveTools?: (names: string[]) => void;
-  };
-  const getActiveTools = piWithActiveTools.getActiveTools;
-  const setActiveTools = piWithActiveTools.setActiveTools;
-  if (!getActiveTools || !setActiveTools) return;
+  const { pi } = activation;
+  if (!pi.getActiveTools || !pi.setActiveTools) return;
   const lazyNames = lazyTools.LAZY_TOOL_CATALOG.map((t) => t.name);
   if (activation.getLensFlag("no-lazy-tools") === true) {
-    const active = getActiveTools();
+    const active = pi.getActiveTools();
     const missing = lazyNames.filter((name) => !active.includes(name));
-    if (missing.length > 0) setActiveTools([...active, ...missing]);
+    if (missing.length > 0) pi.setActiveTools([...active, ...missing]);
     return;
   }
   const freshSession = isFreshSessionStart(sessionReason);
   if (freshSession) lazyTools.rememberedLazyTools.clear();
-  const plan = planToolSet(getActiveTools(), new Set(lazyNames), lazyTools.rememberedLazyTools);
+  const plan = planToolSet(pi.getActiveTools(), new Set(lazyNames), lazyTools.rememberedLazyTools);
   if (!plan.changed) return;
-  setActiveTools(plan.desired);
+  pi.setActiveTools(plan.desired);
   recordToolSetMutation({
     addedCount: plan.addedCount,
     removedCount: plan.removedCount,

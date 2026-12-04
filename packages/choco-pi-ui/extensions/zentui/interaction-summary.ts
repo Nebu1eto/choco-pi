@@ -2,7 +2,6 @@ import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { compile, int, lit, obj, oneOf, str, union, unknown } from "@earendil-works/pi-schema";
 import { Text } from "@earendil-works/pi-tui";
-import type { ColorSource, ColorSpec } from "./config.ts";
 import { formatCount, formatElapsedDuration } from "./format.ts";
 import { isSafeSgrStylePrefix } from "./style.ts";
 import { renderWorkingLineHigh } from "./working-line.ts";
@@ -1147,16 +1146,13 @@ export function renderTurnSummaryEntry(
   if (entry.data.version === 2 || entry.data.version === 3) {
     return new Text(`${entry.data.stylePrefix}${text}${SGR_RESET}`, 0, 0);
   }
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  const options = (themeOptions ?? {}) as {
-    colorSource?: ColorSource;
-    workingLineHigh?: ColorSpec;
-  };
+  const options: BoundaryRecord = isBoundaryRecord(themeOptions) ? themeOptions : {};
+  const workingLineHigh = options.workingLineHigh;
   return new Text(
     `${renderWorkingLineHigh(
       theme,
       options.colorSource === "terminal" ? "terminal" : "theme",
-      options.workingLineHigh,
+      isString(workingLineHigh) ? workingLineHigh : undefined,
       text,
     )}${SGR_RESET}`,
     0,

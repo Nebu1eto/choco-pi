@@ -156,22 +156,16 @@ export function colorValue(record: BoundaryRecord, key: string): string | undefi
 export function definedColors(
   colors: Partial<Record<keyof PolishedTuiConfig["colors"], string | undefined>>,
 ): Partial<PolishedTuiConfig["colors"]> {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return Object.fromEntries(
-    Object.entries(colors).filter((entry): entry is [keyof PolishedTuiConfig["colors"], string] =>
-      isString(entry[1]),
-    ),
-  ) as Partial<PolishedTuiConfig["colors"]>;
+  return definedEntries(colors);
 }
 
 export function normalizeIconOverrides(record: BoundaryRecord): Partial<IconGlyphs> {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return Object.fromEntries(
-    ICON_GLYPH_KEYS.flatMap((key) => {
-      const value = stringValue(record, key);
-      return value === undefined ? [] : [[key, value]];
-    }),
-  ) as Partial<IconGlyphs>;
+  const overrides: Partial<IconGlyphs> = {};
+  for (const key of ICON_GLYPH_KEYS) {
+    const value = stringValue(record, key);
+    if (value !== undefined) overrides[key] = value;
+  }
+  return overrides;
 }
 
 export function normalizeColors(record: BoundaryRecord): Partial<PolishedTuiConfig["colors"]> {
@@ -314,31 +308,40 @@ function isFooterSegmentKey(value: string): value is keyof FooterSegmentsConfig 
 }
 
 export function validColorSourceEntries(record: BoundaryRecord): Partial<ColorSourcesConfig> {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return Object.fromEntries(
-    Object.entries(record).filter((entry): entry is [keyof ColorSourcesConfig, ColorSource] => {
-      const [key, value] = entry;
-      return isColorSourceKey(key) && (value === "theme" || value === "terminal");
-    }),
-  ) as Partial<ColorSourcesConfig>;
+  const entries: Partial<ColorSourcesConfig> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (isColorSourceKey(key) && isColorSource(value)) entries[key] = value;
+  }
+  return entries;
 }
 
 export function validUiFeatureEntries(record: BoundaryRecord): Partial<UiFeaturesConfig> {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return Object.fromEntries(
-    Object.entries(record).filter((entry): entry is [keyof UiFeaturesConfig, boolean] => {
-      const [key, value] = entry;
-      return isUiFeatureKey(key) && isBoolean(value);
-    }),
-  ) as Partial<UiFeaturesConfig>;
+  const entries: Partial<UiFeaturesConfig> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (isUiFeatureKey(key) && isBoolean(value)) entries[key] = value;
+  }
+  return entries;
 }
 
 export function validFooterSegmentEntries(record: BoundaryRecord): Partial<FooterSegmentsConfig> {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return Object.fromEntries(
-    Object.entries(record).filter((entry): entry is [keyof FooterSegmentsConfig, boolean] => {
-      const [key, value] = entry;
-      return isFooterSegmentKey(key) && isBoolean(value);
-    }),
-  ) as Partial<FooterSegmentsConfig>;
+  const entries: Partial<FooterSegmentsConfig> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (isFooterSegmentKey(key) && isBoolean(value)) entries[key] = value;
+  }
+  return entries;
+}
+
+function isColorSource(value: BoundaryValue): value is ColorSource {
+  return value === "theme" || value === "terminal";
+}
+
+function definedEntries<Target>(source: {
+  [Key in keyof Target]?: Target[Key] | undefined;
+}): Partial<Target> {
+  const defined: Partial<Target> = {};
+  for (const key in source) {
+    const value = source[key];
+    if (value !== undefined) defined[key] = value;
+  }
+  return defined;
 }

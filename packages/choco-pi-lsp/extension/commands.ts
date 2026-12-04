@@ -6,7 +6,6 @@ import { persistPiLensGlobalConfigKey, setRuntimeLensFlagOverride } from "../cli
 import { getLSPService, resetLSPService } from "../clients/lsp/index.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { dbg, normalizeCommandArgs, notifyUi, settleAsync } from "./shared.ts";
-import type { LspStatusTheme } from "./widget-status.ts";
 
 type CommandCtx = Parameters<
   Parameters<ExtensionActivation["pi"]["registerCommand"]>[1]["handler"]
@@ -14,16 +13,12 @@ type CommandCtx = Parameters<
 
 function repaintLspStatusFor(activation: ExtensionActivation, ctx: CommandCtx): void {
   try {
-    // SAFETY: Pi command contexts define ui with these optional status and theme members.
-    const ui = (
-      ctx as {
-        ui?: {
-          setStatus?: (id: string, text: string | undefined) => void;
-          theme?: LspStatusTheme;
-        };
-      }
-    ).ui;
-    if (ui?.setStatus && ui.theme) activation.updateLspStatus(ui.setStatus, ui.theme);
+    const ui = ctx.ui;
+    if (ui?.setStatus && ui.theme) {
+      activation.updateLspStatus((id, text) => {
+        ui.setStatus(id, text);
+      }, ui.theme);
+    }
   } catch (err) {
     dbg(`/lsp status repaint skipped: ${String(err)}`);
   }

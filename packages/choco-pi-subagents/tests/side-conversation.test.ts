@@ -237,7 +237,6 @@ test("side launch forks the main session state without a context preamble", asyn
     "viewers start the side transcript at the fork",
   );
 
-  // SAFETY: Captured launch options contain the two fields buildEffectivePrompt reads.
   const effectivePrompt = buildEffectivePrompt(ctx, question, capturedOptions);
   assert.equal(effectivePrompt, question);
   assert.doesNotMatch(effectivePrompt, /# Parent Conversation Context/);

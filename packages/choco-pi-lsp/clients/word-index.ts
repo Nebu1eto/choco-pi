@@ -473,16 +473,8 @@ export async function collectWordIndexDocs(
         prioritizeCodeKinds: true,
       });
   const truncated = preflightFiles?.truncated ?? files.length === maxFiles;
-  const docs = Object.assign(
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    [] as Array<{
-      path: string;
-      content: string;
-      mtimeMs: number;
-      size: number;
-    }>,
-    { truncated, skipped: 0 },
-  );
+  const entries: Array<{ path: string; content: string; mtimeMs: number; size: number }> = [];
+  const docs = Object.assign(entries, { truncated, skipped: 0 });
   if (!shouldContinue()) return docs;
   const deadline = createDeadline(WORD_INDEX_BUILD_YIELD_BUDGET_MS);
   for (const file of files.slice(0, maxFiles)) {

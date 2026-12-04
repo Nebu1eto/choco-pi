@@ -2,9 +2,10 @@ import type { ShellManager, ShellResult } from "./shell-manager.ts";
 import { arr, compile, lit, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 
-const NATIVE_STEERING_SYMBOL: unique symbol = Symbol.for("choco-pi-codex:native-steering");
+const NATIVE_STEERING_SYMBOL = Symbol.for("choco-pi-codex:native-steering");
 
 export const SHELL_COMPLETION_PENDING_ENTRY = "shell-completion-pending";
 
@@ -12,14 +13,6 @@ const IDLE_DEBOUNCE_MS = 250;
 const STREAMING_MAX_HOLD_MS = 5_000;
 const NATIVE_STEER_RECHECK_MS = 250;
 const NATIVE_STEER_MAX_HOLD_MS = 30_000;
-
-interface NativeSteeringCandidate {
-  isNativeSteerPending?: unknown;
-}
-
-interface NativeSteeringRegistry {
-  [NATIVE_STEERING_SYMBOL]?: NativeSteeringCandidate | null;
-}
 
 interface PendingCompletionData {
   keys: string[];
@@ -87,11 +80,9 @@ function isSteerPendingProbe(value: RuntimeValue): value is (sessionId: string) 
 
 export function isNativeSteerPending(sessionId: string): boolean {
   try {
-    // SAFETY: The symbol-keyed slot is a candidate until its method is proven callable.
-    const registry = globalThis as typeof globalThis & NativeSteeringRegistry;
-    const candidate = registry[NATIVE_STEERING_SYMBOL];
-    if (!candidate) return false;
-    const probe: unknown = candidate.isNativeSteerPending;
+    const candidate = readGlobalSlot(NATIVE_STEERING_SYMBOL);
+    if (!isRuntimeRecord(candidate)) return false;
+    const probe = candidate.isNativeSteerPending;
     if (!isSteerPendingProbe(probe)) return false;
     return Boolean(probe.call(candidate, sessionId));
   } catch {
@@ -147,7 +138,6 @@ export class ShellNotificationGate {
       try {
         this.appendEntry(SHELL_COMPLETION_PENDING_ENTRY, { keys: [], shells: [] });
       } catch (error) {
-        // SAFETY: catch produces unknown; the helper narrows before reading the message.
         if (!isStaleContextError(error)) {
           console.error("[choco-pi-shells] Shell completion persistence failed", error);
         }
@@ -215,7 +205,6 @@ export class ShellNotificationGate {
     try {
       this.appendEntry(SHELL_COMPLETION_PENDING_ENTRY, { keys, shells });
     } catch (error) {
-      // SAFETY: catch produces unknown; the helper narrows before reading the message.
       if (!isStaleContextError(error)) {
         console.error("[choco-pi-shells] Shell completion persistence failed", error);
       }
@@ -281,7 +270,6 @@ export class ShellNotificationGate {
       }
       this.deliveredCallback?.(pending.map(([, shell]) => shell));
     } catch (error) {
-      // SAFETY: catch produces unknown; the helper narrows before reading the message.
       if (isStaleContextError(error)) {
         this.stopped = true;
         this.clearTimer();

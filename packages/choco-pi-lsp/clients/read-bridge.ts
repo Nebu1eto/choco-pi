@@ -68,8 +68,7 @@ function isValidEntry(entry: LspBoundaryValue): entry is ReadBridgeEntry {
 }
 
 export function registerReadBridge(deps: BridgeDeps): void {
-  // SAFETY: This module owns the symbol or process-global slot and writes only the declared state representation.
-  if (READ_BRIDGE_KEY in (globalThis as object)) return;
+  if (READ_BRIDGE_KEY in globalThis) return;
 
   const bridge: ReadBridge = Object.freeze({
     version: 1 as const,

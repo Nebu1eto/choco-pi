@@ -8,6 +8,8 @@ import type {
   ResourceLoader,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { isFunction, isRuntimeArray, isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import {
   createToolSearchToolDefinition,
   DISABLED_TOOL_NAMES,
@@ -156,17 +158,13 @@ export function computeChildToolGate({
 
 const LEAN_SURFACE_SYMBOL = Symbol.for("choco-pi.tool-search.lean-surface");
 
-interface LeanSurfaceRegistry {
-  [LEAN_SURFACE_SYMBOL]?: { alwaysActive?: () => readonly string[] };
-}
-
 function leanSurfaceNames(): Set<string> | undefined {
   try {
-    // SAFETY: The registry slot is optional in this declaration, so an absent
-    const registry = globalThis as typeof globalThis & LeanSurfaceRegistry;
-    const names = registry[LEAN_SURFACE_SYMBOL]?.alwaysActive?.();
-    if (!Array.isArray(names) || names.length === 0) return undefined;
-    return new Set(names);
+    const surface = readGlobalSlot(LEAN_SURFACE_SYMBOL);
+    if (!isRuntimeRecord(surface) || !isFunction(surface.alwaysActive)) return undefined;
+    const names = surface.alwaysActive();
+    if (!isRuntimeArray(names) || names.length === 0) return undefined;
+    return new Set(names.filter(isString));
   } catch {
     return undefined;
   }

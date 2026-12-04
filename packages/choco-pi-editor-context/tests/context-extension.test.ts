@@ -246,11 +246,8 @@ test("passes the real ctx cwd as an additional approved workspace root", async (
 
 test("rejection notification is bounded to diagnostic codes and never echoes selection text", async () => {
   const sentinel = "DO-NOT-ECHO-SELECTION";
-  // SAFETY: The runtime boundary may supply extra fields; the formatter must ignore them.
-  const maliciousDiagnostic = {
-    code: "CONTEXT_READ_FAILED",
-    text: sentinel,
-  } as ContextStoreDiagnostic;
+  const diagnosticWithSelection = { code: "CONTEXT_READ_FAILED", text: sentinel } as const;
+  const maliciousDiagnostic: ContextStoreDiagnostic = diagnosticWithSelection;
   const store = storeDouble({
     consume: () => Promise.resolve({ status: "rejected", diagnostics: [maliciousDiagnostic] }),
   });

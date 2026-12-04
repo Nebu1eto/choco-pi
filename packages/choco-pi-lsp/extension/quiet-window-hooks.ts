@@ -27,8 +27,7 @@ import type { LspStatusTheme } from "./widget-status.ts";
 
 export function registerTurnSummaryRenderer(activation: ExtensionActivation): void {
   const { pi } = activation;
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  if (isRuntimeFunction((pi as { registerMessageRenderer?: unknown }).registerMessageRenderer)) {
+  if (isRuntimeFunction(readObjectProperty(pi, "registerMessageRenderer"))) {
     try {
       pi.registerMessageRenderer(TURN_SUMMARY_CUSTOM_TYPE, renderTurnSummaryMessage);
     } catch (registerRendererErr) {

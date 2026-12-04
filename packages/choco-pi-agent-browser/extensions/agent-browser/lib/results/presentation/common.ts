@@ -1,5 +1,5 @@
 import { parseJsonValue } from "@choco-pi/shared/json";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeArray, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 import { containsManagedSessionRestoreKey } from "../../managed-session-capabilities.ts";
 import { hasRuntimeType } from "../../parsing.ts";
@@ -43,11 +43,9 @@ export function redactModelFacingTextIfSensitive(text: string): string {
 export function getArrayField<Value>(
   data: Record<string, Value>,
   key: string,
-): AgentBrowserResultValue[] | undefined {
+): RuntimeValue[] | undefined {
   const value = data[key];
-  if (!Array.isArray(value)) return undefined;
-  // SAFETY: presentation records are decoded from the upstream CLI JSON envelope, so array members are JSON result values.
-  return value as AgentBrowserResultValue[];
+  return isRuntimeArray(value) ? value : undefined;
 }
 
 export function getStringField<Value>(

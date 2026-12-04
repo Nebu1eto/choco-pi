@@ -65,10 +65,11 @@ type ToolResult = Parameters<AnyRenderResult>[0];
 
 const isEditPatchDetails = compile(obj({ patch: str() }, { open: true })).check;
 
-type PatchedSessionPrototype = Omit<AgentSession, "getToolDefinition"> & {
+interface ToolLookupPrototype {
   getToolDefinition: (this: AgentSession, name: string) => ToolDefinition | undefined;
-  __chocoPiToolDiffApplied?: boolean;
-};
+}
+
+const TOOL_DIFF_APPLIED = "__chocoPiToolDiffApplied";
 
 const COLLAPSED_BODY_LINES = 10;
 
@@ -746,8 +747,7 @@ const TOOL_RENDERERS = recordOf<ToolDiffToolName, ToolRenderers>()({
 });
 
 function isWrappedTool(name: string): name is ToolDiffToolName {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return (TOOL_DIFF_TOOLS as readonly string[]).includes(name);
+  return TOOL_DIFF_TOOLS.some((tool) => tool === name);
 }
 
 const decorations = new WeakMap<object, ToolDefinition>();
@@ -791,9 +791,9 @@ let activeOptions: ToolDiffRenderingOptions = {};
 
 export function installToolDiffRendering(options: ToolDiffRenderingOptions = {}): void {
   activeOptions = options;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const prototype = AgentSession.prototype as PatchedSessionPrototype;
-  if (prototype.__chocoPiToolDiffApplied) return;
+  const prototype: ToolLookupPrototype = AgentSession.prototype;
+  const applied: unknown = Object.getOwnPropertyDescriptor(prototype, TOOL_DIFF_APPLIED)?.value;
+  if (applied) return;
 
   const getToolDefinition = prototype.getToolDefinition;
   prototype.getToolDefinition = function getDecoratedToolDefinition(
@@ -808,5 +808,10 @@ export function installToolDiffRendering(options: ToolDiffRenderingOptions = {})
       return definition;
     }
   };
-  prototype.__chocoPiToolDiffApplied = true;
+  Object.defineProperty(prototype, TOOL_DIFF_APPLIED, {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: true,
+  });
 }

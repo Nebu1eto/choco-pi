@@ -115,8 +115,7 @@ export class FuzzyFileMentionProvider implements AutocompleteProvider {
     item: AutocompleteItem,
     prefix: string,
   ): { lines: string[]; cursorLine: number; cursorCol: number } {
-    // SAFETY: FILE_MENTION_ITEM is a module-private symbol assigned only to
-    if ((item as FileMentionItem)[FILE_MENTION_ITEM]) {
+    if (FILE_MENTION_ITEM in item && item[FILE_MENTION_ITEM]) {
       return applyFileMention(lines, cursorLine, cursorCol, item.value, prefix);
     }
     return this.base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);

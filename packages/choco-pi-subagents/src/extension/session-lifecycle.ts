@@ -20,6 +20,7 @@ import {
   waitForBackgroundSettle,
 } from "@choco-pi/shared/print-settle-wait";
 import { readStopState } from "@choco-pi/shared/stop-control";
+import { publishedManagerEntry, unpublishManagerEntry } from "./registry.ts";
 import type { LegacyProjectNoticeDelivery } from "@choco-pi/shared/agent-settings";
 import { createMainCompactionActivity } from "../compaction-activity.ts";
 import { announceLegacyProjectSettings } from "../settings.ts";
@@ -320,11 +321,8 @@ function releaseSessionHandles(rt: SubagentsRuntime): void {
   rt.backgroundWork.dispose();
   rt.stopControl.unsubscribeStopControl();
   rt.state.activeRootSessionId = undefined;
-  if (
-    rt.registry.ownsManagerRegistry &&
-    rt.registry.globalManagerRegistry[rt.registry.MANAGER_KEY] === rt.registry.registryEntry
-  ) {
-    delete rt.registry.globalManagerRegistry[rt.registry.MANAGER_KEY];
+  if (rt.registry.ownsManagerRegistry && publishedManagerEntry() === rt.registry.registryEntry) {
+    unpublishManagerEntry();
   }
 }
 

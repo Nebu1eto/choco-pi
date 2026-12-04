@@ -122,7 +122,6 @@ function focusedEditorProbe(value: FocusedComponentBoundary): FocusedEditorProbe
   ) {
     return undefined;
   }
-  // SAFETY: The guard admits only a non-array, non-callable host object;
   return value;
 }
 

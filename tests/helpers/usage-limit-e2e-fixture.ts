@@ -32,8 +32,7 @@ import {
 import { globalPropertyValue, hasFunctions, ownPropertyValue } from "./runtime-load.ts";
 import type { AgentRecord } from "../../packages/choco-pi-subagents/src/types.ts";
 
-// SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
-const E2E_API = "usage-limit-e2e-api" as Api;
+const E2E_API: Api = "usage-limit-e2e-api";
 
 function fakeModel(provider: string, id: string): Model<Api> {
   return {

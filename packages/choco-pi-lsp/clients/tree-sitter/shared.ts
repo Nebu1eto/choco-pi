@@ -6,6 +6,7 @@ import {
   isObjectRecord,
   isString,
   isUndefined,
+  readObjectProperty,
   type LspBoundaryValue,
 } from "../runtime-guards.ts";
 import * as fs from "node:fs";
@@ -153,14 +154,9 @@ function collectErrorCodes(err: LspBoundaryValue): string[] {
   const seen = new Set<unknown>();
   while (current instanceof Error && !seen.has(current)) {
     seen.add(current);
-
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    const code = (current as Error & { code?: unknown }).code;
-
+    const code = readObjectProperty(current, "code");
     if (isString(code)) codes.push(code);
-
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    current = (current as Error & { cause?: unknown }).cause;
+    current = readObjectProperty(current, "cause");
   }
   return codes;
 }

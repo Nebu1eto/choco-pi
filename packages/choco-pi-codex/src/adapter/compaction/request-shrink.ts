@@ -67,15 +67,12 @@ function rewriteToolOutputItem(item: ResponsesInputItem): RewrittenToolOutputIte
       return { recognized: true, item };
     return {
       recognized: true,
-      // SAFETY: The parsed output-item discriminator permits replacing only its string output field.
-      item: { ...record, output: COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE } as ResponsesInputItem,
+      item: { ...record, output: COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE },
     };
   }
   if (record.type === "tool_search_output") {
     if (Array.isArray(record.tools) && record.tools.length === 0) return { recognized: true, item };
-    const rewritten = { ...record, tools: [] };
-    // SAFETY: The tool_search_output discriminator was parsed above; replacing only its tools array preserves the Responses item variant.
-    return { recognized: true, item: rewritten as ResponsesInputItem };
+    return { recognized: true, item: { ...record, tools: [] } };
   }
   return { recognized: false, item };
 }

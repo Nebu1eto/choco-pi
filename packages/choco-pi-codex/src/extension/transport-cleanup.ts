@@ -1,4 +1,5 @@
 import { cleanupOpenAICodexTransportSession } from "../providers/openai-codex/transport-cleanup.ts";
+import { writeGlobalSlot } from "@choco-pi/shared/symbols";
 
 export const CODEX_TRANSPORT_CLEANUP_SYMBOL: unique symbol = Symbol.for(
   "choco-pi-codex:transport-cleanup",
@@ -12,13 +13,7 @@ const CODEX_TRANSPORT_CLEANUP_CANDIDATE: CodexTransportCleanupCandidate = Object
   cleanupOwner: cleanupOpenAICodexTransportSession,
 });
 
-interface CodexTransportCleanupRegistry {
-  [CODEX_TRANSPORT_CLEANUP_SYMBOL]?: CodexTransportCleanupCandidate | null;
-}
-
 export function registerCodexTransportCleanup(): CodexTransportCleanupCandidate {
-  // SAFETY: This extension owns the symbol-keyed slot and publishes only its stateless candidate.
-  const registry = globalThis as typeof globalThis & CodexTransportCleanupRegistry;
-  registry[CODEX_TRANSPORT_CLEANUP_SYMBOL] = CODEX_TRANSPORT_CLEANUP_CANDIDATE;
+  writeGlobalSlot(CODEX_TRANSPORT_CLEANUP_SYMBOL, CODEX_TRANSPORT_CLEANUP_CANDIDATE);
   return CODEX_TRANSPORT_CLEANUP_CANDIDATE;
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import { makeExtensionAPI } from "../../../tests/helpers/host-fixtures.ts";
 import {
   CODEX_TRANSPORT_CLEANUP_SYMBOL,
@@ -29,10 +30,6 @@ const TEST_ENV = { NO_PROXY: "*" };
 interface FakeWebSocketEvent {
   code?: number;
   reason?: string;
-}
-
-interface CleanupRegistryFixture {
-  [CODEX_TRANSPORT_CLEANUP_SYMBOL]?: unknown;
 }
 
 interface FakeWebSocketOptions {
@@ -194,9 +191,7 @@ test("scoped cleanup reclaims bare and keepalive transport state without touchin
     const firstCandidate = registerCodexTransportCleanup();
     const secondCandidate = registerCodexTransportCleanup();
     assert.equal(firstCandidate, secondCandidate);
-    // SAFETY: The fixture describes only this symbol-keyed optional test slot.
-    const registry = globalThis as typeof globalThis & CleanupRegistryFixture;
-    assert.equal(registry[CODEX_TRANSPORT_CLEANUP_SYMBOL], firstCandidate);
+    assert.equal(readGlobalSlot(CODEX_TRANSPORT_CLEANUP_SYMBOL), firstCandidate);
 
     const candidateOwner = "candidate-child";
     await cacheLane(candidateOwner);

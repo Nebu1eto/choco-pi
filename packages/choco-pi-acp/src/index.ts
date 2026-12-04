@@ -16,8 +16,7 @@ async function runInteractivePi(cwd: string): Promise<never> {
   try {
     launch = await resolvePiLaunch(process.env.PI_ACP_PI_COMMAND);
   } catch (failure) {
-    // SAFETY: command resolution may throw an arbitrary runtime value; errorMessage handles every value.
-    const cause = failure as BoundaryValue;
+    const cause: BoundaryValue = failure;
     process.stderr.write(`choco-pi-acp: ${errorMessage(cause)}\n`);
     process.exit(1);
   }
@@ -101,8 +100,7 @@ async function shutdown(exitCode = 0): Promise<void> {
   try {
     await ownedAgent?.shutdown();
   } catch (failure) {
-    // SAFETY: shutdown may reject with an arbitrary runtime value; errorMessage handles every value.
-    const cause = failure as BoundaryValue;
+    const cause: BoundaryValue = failure;
     process.stderr.write(`choco-pi-acp: shutdown failed: ${errorMessage(cause)}\n`);
   }
   process.exit(exitCode);

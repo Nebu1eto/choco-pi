@@ -10,42 +10,19 @@ import {
   setFallbackSubagent,
 } from "../src/agent-types.ts";
 import subagentsExtension from "../src/index.ts";
-import type { AgentConfig, AgentRecord } from "../src/types.ts";
+import type { AgentConfig } from "../src/types.ts";
 import { useProfileAgents } from "./fixtures/profile-agents.ts";
 import { createModellessSdk, makeExtensionAPI } from "./sdk-fixture.ts";
+import { readManagerEntry } from "./fixtures/manager-slot.ts";
+import type { ManagerRegistryEntry } from "../src/extension/registry.ts";
 
 type RuntimeValue = {} | null | undefined;
 type CapturedHandler = (...args: never[]) => RuntimeValue | void | Promise<RuntimeValue | void>;
 
-interface SpawnOptions {
-  description: string;
-  isBackground: boolean;
-}
-interface RegistryEntry {
-  getAllRecords(): AgentRecord[];
-  stop(id: string): boolean;
-  spawn(
-    pi: ExtensionAPI,
-    ctx: ExtensionContext,
-    type: string,
-    prompt: string,
-    options: SpawnOptions,
-  ): string;
-  spawnInternal(
-    pi: ExtensionAPI,
-    ctx: ExtensionContext,
-    type: string,
-    prompt: string,
-    options: SpawnOptions,
-  ): string;
-}
-
-const KEY = Symbol.for("pi-subagents:manager");
-
 async function activate(t: TestContext): Promise<{
   pi: ExtensionAPI;
   ctx: ExtensionContext;
-  entry: RegistryEntry;
+  entry: ManagerRegistryEntry;
   shutdown: () => Promise<void>;
 }> {
   const handlers = new Map<string, CapturedHandler>();
@@ -66,9 +43,7 @@ async function activate(t: TestContext): Promise<{
     sendMessage: noop,
   });
   await subagentsExtension(pi);
-  // SAFETY: the test reads only its own symbol-keyed registry slot.
-  const slots = globalThis as typeof globalThis & { [key: symbol]: RegistryEntry | undefined };
-  const entry = slots[KEY];
+  const entry = readManagerEntry();
   assert.ok(entry, "the root activation publishes the registry entry");
   return {
     pi,

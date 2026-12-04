@@ -215,7 +215,7 @@ Run the built-in type-check against your rules to surface YAML parse errors befo
 
 ```sh
 # type-check only (no emit) — errors in rule files show up via the loader path
-npx tsc --noEmit
+pnpm typecheck
 ```
 
 For richer editor feedback (autocomplete, hover docs), point the VS Code YAML extension at the bundled schemas:

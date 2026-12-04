@@ -50,10 +50,6 @@ export const MAX_DATALAB_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_PAGES = 100;
 const DEFAULT_OUTPUT_DIR = join(tmpdir(), "pi-web-pdf");
 
-interface PromiseConstructorWithTry extends PromiseConstructor {
-  try?: (...args: never[]) => Promise<never>;
-}
-
 function isNumber(value: ConfigValue | undefined): value is number {
   return Object.prototype.toString.call(value) === "[object Number]";
 }
@@ -97,9 +93,7 @@ export function loadPDFConfig(): PDFConfig {
 }
 
 async function getUnpdf() {
-  // SAFETY: promise.try's shim adds only this optional static method to the global Promise constructor.
-  const promiseConstructor = Promise as PromiseConstructorWithTry;
-  if (Object.prototype.toString.call(promiseConstructor.try) !== "[object Function]") {
+  if (!("try" in Promise) || !(Promise.try instanceof Function)) {
     const { default: promiseTry } = await import("promise.try");
     promiseTry.shim();
   }

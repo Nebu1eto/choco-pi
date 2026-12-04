@@ -134,11 +134,7 @@ function parseRuleId(raw: string): string | undefined {
     if (!parsed || !isObjectRecord(parsed) || !("id" in parsed)) {
       return undefined;
     }
-
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const id = (parsed as { id?: unknown }).id;
-
-    return isString(id) ? id : undefined;
+    return isString(parsed.id) ? parsed.id : undefined;
   } catch {
     return undefined;
   }

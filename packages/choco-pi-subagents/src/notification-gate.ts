@@ -1,5 +1,6 @@
 import { STALE_CONTEXT_ERROR_PREFIX } from "@choco-pi/shared/lifecycle";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isFunction, isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 
 export const NUDGE_HOLD_MS = 200;
 const STREAMING_HOLD_MS = 5_000;
@@ -7,20 +8,11 @@ const STEER_HOLD_MS = 30_000;
 const STEER_POLL_MS = 250;
 const NATIVE_STEERING_SYMBOL: unique symbol = Symbol.for("choco-pi-codex:native-steering");
 
-interface NativeSteeringRegistry {
-  [NATIVE_STEERING_SYMBOL]?: {
-    isNativeSteerPending?: ((sessionId: string) => RuntimeValue) | RuntimeValue;
-  } | null;
-}
-
 export function isNativeSteerPending(sessionId: string): boolean {
   try {
-    // SAFETY: The registry value is only invoked after checking its callable seam.
-    const registry = globalThis as typeof globalThis & NativeSteeringRegistry;
-    const candidate = registry[NATIVE_STEERING_SYMBOL];
-    return candidate?.isNativeSteerPending instanceof Function
-      ? candidate.isNativeSteerPending(sessionId) === true
-      : false;
+    const candidate = readGlobalSlot(NATIVE_STEERING_SYMBOL);
+    if (!isRuntimeRecord(candidate) || !isFunction(candidate.isNativeSteerPending)) return false;
+    return candidate.isNativeSteerPending(sessionId) === true;
   } catch {
     return false;
   }
