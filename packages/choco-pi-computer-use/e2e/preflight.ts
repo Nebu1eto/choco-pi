@@ -127,7 +127,7 @@ export async function preflight(options: {
   if (resolve(executable) !== piPath)
     throw new GateError(
       "PI_VERSION_MISMATCH",
-      `${executable} is not the pinned Pi ~1.7.0 launcher`,
+      `${executable} is not the pinned Pi ~1.8.0 launcher`,
     );
   if (!baseline && (requireBaseline || requestedWaivers.size > 0))
     throw new GateError("BASELINE_GATES", "provide --baseline with root gate evidence");

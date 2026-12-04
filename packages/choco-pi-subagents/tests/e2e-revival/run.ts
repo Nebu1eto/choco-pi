@@ -36,7 +36,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const REQUIRED_PI_VERSION = ">=1.7.0 <1.8.0";
+const REQUIRED_PI_VERSION = ">=1.8.0 <1.9.0";
 function supportedPiVersion(version: string | undefined): boolean {
   return /^1\.7\.(0|[1-9]\d*)$/.test(version ?? "");
 }
@@ -1397,7 +1397,7 @@ async function main(): Promise<number> {
   });
   if (values.help) {
     process.stdout.write(
-      "usage: node run.ts [--scenario S1[,S2...]]... --pi <pi ~1.7.0 binary> [--out <dir>] [--sleep-seconds N] [--subagents <index.ts>] [--dry-run]\n",
+      "usage: node run.ts [--scenario S1[,S2...]]... --pi <pi ~1.8.0 binary> [--out <dir>] [--sleep-seconds N] [--subagents <index.ts>] [--dry-run]\n",
     );
     return 0;
   }
@@ -1420,7 +1420,7 @@ async function main(): Promise<number> {
   }
   const piPath = values.pi;
   if (piPath === undefined || piPath.trim() === "") {
-    process.stderr.write("missing required --pi <path> to a Pi ~1.7.0 launcher\n");
+    process.stderr.write("missing required --pi <path> to a Pi ~1.8.0 launcher\n");
     return 2;
   }
   if (REVIVAL_MARKER === "") {

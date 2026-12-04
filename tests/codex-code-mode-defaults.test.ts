@@ -352,6 +352,7 @@ async function createFixtureHost(
     sendMessage: () => {},
     sendUserMessage: () => {},
     appendEntry: () => {},
+    appendUsage: () => {},
     setSessionName: () => {},
     getSessionName: () => undefined,
     setLabel: () => {},

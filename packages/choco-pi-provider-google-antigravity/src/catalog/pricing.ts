@@ -16,14 +16,6 @@ const GEMINI_3_1_PRO_COST: Readonly<ModelCost> = {
   tiers: [{ inputTokensAbove: 200_000, input: 4, output: 18, cacheRead: 0.4, cacheWrite: 0 }],
 };
 
-const GEMINI_2_5_PRO_COST: Readonly<ModelCost> = {
-  input: 1.25,
-  output: 10,
-  cacheRead: 0.125,
-  cacheWrite: 0,
-  tiers: [{ inputTokensAbove: 200_000, input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0 }],
-};
-
 const GEMINI_3_8_FLASH_COST: Readonly<ModelCost> = {
   input: 0.75,
   output: 3.75,
@@ -39,9 +31,9 @@ const GEMINI_3_1_FLASH_LITE_COST: Readonly<ModelCost> = {
 };
 
 const GEMINI_4_STANDARD_COST: Readonly<ModelCost> = {
-  input: 2,
-  output: 10,
-  cacheRead: 0.1,
+  input: 4,
+  output: 20,
+  cacheRead: 0.2,
   cacheWrite: 0,
 };
 
@@ -60,7 +52,7 @@ const GOOGLE_COSTS: ReadonlyMap<string, Readonly<ModelCost>> = new Map([
   ["gemini-3.1-flash-lite", GEMINI_3_1_FLASH_LITE_COST],
   ["gemini-3.1-flash-lite-preview", GEMINI_3_1_FLASH_LITE_COST],
   ["gemini-3-flash-preview", { input: 0.5, output: 3, cacheRead: 0.05, cacheWrite: 0 }],
-  ["gemini-2.5-pro", GEMINI_2_5_PRO_COST],
+  ["gemini-2.5-pro", GEMINI_3_8_FLASH_COST],
   ["gemini-2.5-flash", { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0 }],
   ["gemini-2.5-flash-lite", { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0 }],
   [

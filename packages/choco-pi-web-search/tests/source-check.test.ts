@@ -145,6 +145,7 @@ async function createSourceCheckHost(t: TestContext): Promise<SourceCheckHost> {
     appendEntry: (type: string) => {
       entries.push({ type });
     },
+    appendUsage: () => undefined,
     setSessionName: () => undefined,
     getSessionName: () => undefined,
     setLabel: () => undefined,

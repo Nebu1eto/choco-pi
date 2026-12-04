@@ -172,8 +172,8 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@earendil-works/pi-ai': ~1.7.0
-  '@earendil-works/pi-tui': ~1.7.0
+  '@earendil-works/pi-ai': ~1.8.0
+  '@earendil-works/pi-tui': ~1.8.0
 
 patchedDependencies:
   '@aliou/pi-utils-settings@0.15.1': 5cc9728250aac3a1a3f1dd3a3e69131a4118c21ed4fc7f7df4300523a917149c
@@ -190,11 +190,11 @@ importers:
         specifier: workspace:*
         version: link:packages/choco-pi-shared
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@logtape/logtape':
         specifier: 2.4.2
         version: 2.4.2
@@ -209,14 +209,14 @@ importers:
         version: 7.0.2
     devDependencies:
       '@earendil-works/pi-agent-core':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@oxlint/plugins':
         specifier: 1.79.0
         version: 1.79.0
@@ -254,17 +254,17 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: ^1.3.29
         version: 1.3.29
@@ -275,17 +275,17 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: '*'
         version: 1.3.29
@@ -296,14 +296,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
 
   packages/choco-pi-code-mode:
     dependencies:
@@ -311,20 +311,20 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-agent-core':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       jpeg-js:
         specifier: 0.4.4
         version: 0.4.4
@@ -353,20 +353,20 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-agent-core':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       base64-js:
         specifier: 1.5.1
         version: 1.5.1
@@ -395,14 +395,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: '*'
         version: 1.3.29
@@ -413,14 +413,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: '*'
         version: 1.3.29
@@ -431,17 +431,17 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-agent-core':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
 
   packages/choco-pi-goal:
     dependencies:
@@ -449,14 +449,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: '*'
         version: 1.3.29
@@ -467,14 +467,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: '>=1.3.29'
         version: 1.3.29
@@ -488,14 +488,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       js-yaml:
         specifier: 5.2.3
         version: 5.2.3
@@ -529,17 +529,17 @@ importers:
         version: 1.3.29
     devDependencies:
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@types/node':
         specifier: 20.19.43
         version: 20.19.43
@@ -556,23 +556,23 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
 
   packages/choco-pi-provider-synthetic:
     dependencies:
       '@aliou/pi-utils-settings':
         specifier: ^0.15.0
-        version: 0.15.1(patch_hash=5cc9728250aac3a1a3f1dd3a3e69131a4118c21ed4fc7f7df4300523a917149c)(@earendil-works/pi-coding-agent@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.7.0)
+        version: 0.15.1(patch_hash=5cc9728250aac3a1a3f1dd3a3e69131a4118c21ed4fc7f7df4300523a917149c)(@earendil-works/pi-coding-agent@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.8.0)
       '@aliou/pi-utils-ui':
         specifier: ^0.4.0
-        version: 0.4.1(patch_hash=829d06235d0bb20e7d4ae7fd20dfe3ae1969ab88a89e9809bb59a8eb5d9f5a8f)(@earendil-works/pi-coding-agent@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.7.0)
+        version: 0.4.1(patch_hash=829d06235d0bb20e7d4ae7fd20dfe3ae1969ab88a89e9809bb59a8eb5d9f5a8f)(@earendil-works/pi-coding-agent@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.8.0)
       '@choco-pi/shared':
         specifier: workspace:*
         version: link:../choco-pi-shared
@@ -581,17 +581,17 @@ importers:
         specifier: ^2.27.11
         version: 2.31.1(@types/node@25.9.5)
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@types/node':
         specifier: ^25.0.10
         version: 25.9.5
@@ -620,8 +620,8 @@ importers:
   packages/choco-pi-shared:
     dependencies:
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
 
   packages/choco-pi-shells:
     dependencies:
@@ -629,14 +629,14 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       typebox:
         specifier: '*'
         version: 1.3.29
@@ -647,17 +647,17 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       croner:
         specifier: 10.0.1
         version: 10.0.1
@@ -675,17 +675,17 @@ importers:
         version: link:../choco-pi-shared
     devDependencies:
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@types/node':
         specifier: ^26.0.0
         version: 26.2.0
@@ -705,17 +705,17 @@ importers:
         specifier: workspace:*
         version: link:../choco-pi-shared
       '@earendil-works/pi-ai':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-coding-agent':
-        specifier: ~1.7.0
-        version: 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+        specifier: ~1.8.0
+        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
       '@earendil-works/pi-schema':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@earendil-works/pi-tui':
-        specifier: ~1.7.0
-        version: 1.7.0
+        specifier: ~1.8.0
+        version: 1.8.0
       '@mozilla/readability':
         specifier: 0.6.0
         version: 0.6.0
@@ -761,7 +761,7 @@ packages:
     resolution: {integrity: sha512-1oJraVjjlZD8UM41472MF1O8a41/4OvAxdH/HlQsahZH/gBkhahGw/EjlcVqXTWnCQfo+4X6PksRz63erNsPwQ==}
     peerDependencies:
       '@earendil-works/pi-coding-agent': '>=0.74.0 <1'
-      '@earendil-works/pi-tui': ~1.7.0
+      '@earendil-works/pi-tui': ~1.8.0
     peerDependenciesMeta:
       '@earendil-works/pi-coding-agent':
         optional: true
@@ -978,38 +978,38 @@ packages:
   '@changesets/write@0.4.0':
     resolution: {integrity: sha512-CdTLvIOPiCNuH71pyDu3rA+Q0n65cmAbXnwWH84rKGiFumFzkmHNT8KHTMEchcxN+Kl8I54xGUhJ7l3E7X396Q==}
 
-  '@earendil-works/pi-agent-core@1.7.0':
-    resolution: {integrity: sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==}
+  '@earendil-works/pi-agent-core@1.8.0':
+    resolution: {integrity: sha512-IPhSF+FRO3aM8A2ClvPeCI69Ysdws9LjZGPSlE6ynn4wFpuovaxT2ANZtELUffpAUn6eOrBT9YOioLiW73I0OQ==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-ai@1.7.0':
-    resolution: {integrity: sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==}
-    engines: {node: '>=22.19.0'}
-    hasBin: true
-
-  '@earendil-works/pi-codemode@1.7.0':
-    resolution: {integrity: sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==}
-    engines: {node: '>=22.19.0'}
-
-  '@earendil-works/pi-coding-agent@1.7.0':
-    resolution: {integrity: sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==}
+  '@earendil-works/pi-ai@1.8.0':
+    resolution: {integrity: sha512-piJgd8RcoF4AmGB2wHXdefCa7ERua9bgnTZTTJNaEfgiTt8Q3mAcvVWSavEk43/S9WG58lK8O36RTJty6EFUDw==}
     engines: {node: '>=22.19.0'}
     hasBin: true
 
-  '@earendil-works/pi-mcp@1.7.0':
-    resolution: {integrity: sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==}
+  '@earendil-works/pi-codemode@1.8.0':
+    resolution: {integrity: sha512-J7r96VwJZQfVwhLBGh/1aKbBVLsXluwM7ae/3Bx0FYOATq/dzydPcUGa8Fcev5Ew3foquddudSCGAWAQZkw6JA==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-schema@1.7.0':
-    resolution: {integrity: sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==}
+  '@earendil-works/pi-coding-agent@1.8.0':
+    resolution: {integrity: sha512-0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==}
+    engines: {node: '>=22.19.0'}
+    hasBin: true
+
+  '@earendil-works/pi-mcp@1.8.0':
+    resolution: {integrity: sha512-s3vK0TvxuKoK5oWuQhui7XDjn9KA6CYJ1UVZXHMFrj6wISRZAJFnLfHMt7nVZIHbMeflspSOii/sbI2pa1M1yA==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-telemetry@1.7.0':
-    resolution: {integrity: sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==}
+  '@earendil-works/pi-schema@1.8.0':
+    resolution: {integrity: sha512-RMqRvlbCUIhTDBd9Jlqpyr2Yn07cDncq0CGGeworZP3Ic/MvEspEnK6zbu+KtCzIO5jfVJ3JJqDFICUXOi7QYg==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-tui@1.7.0':
-    resolution: {integrity: sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==}
+  '@earendil-works/pi-telemetry@1.8.0':
+    resolution: {integrity: sha512-jqDSA1DXSS7zBdXQGZENjqbs9aG0ph4uqjuCzcYqPmYBUJiAontFUvjTH44MCb4TdHrf4JsjAg+v5Jh6MSDTjA==}
+    engines: {node: '>=22.19.0'}
+
+  '@earendil-works/pi-tui@1.8.0':
+    resolution: {integrity: sha512-e3h1m8G9t3D7YlbqjqrukVurH6aAuzzSepNbyP6b8xsyvxEUNe4IKLbxXKMd5g6nHhwbvgZmp8LeKdFZVan6gw==}
     engines: {node: '>=22.19.0'}
 
   '@emnapi/core@2.0.0-beta.2':
@@ -1357,8 +1357,8 @@ packages:
       '@types/node':
         optional: true
 
-  '@isaacs/nonrecursive-glob-match@1.0.3':
-    resolution: {integrity: sha512-SI7kyKHq4XXDRozw+r9GlRZkia1ZkFrpLW98r2IC2Bpr8YkFGE3fvjzmxCG0x78A++69HmDNrDvSMYBZmHGpKA==}
+  '@isaacs/nonrecursive-glob-match@1.1.0':
+    resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
@@ -2170,6 +2170,10 @@ packages:
     resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
     engines: {node: '>= 8'}
 
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
+    engines: {node: '>= 8'}
+
   css-select@5.2.2:
     resolution: {integrity: sha512-TizTzUddG/xYLA3NXodFM0fSbNizXjOKhqiQQwvhlspadZokn1KDy0NZFS0wuEubIYAV5/c1/lAr0TaaFXEXzw==}
 
@@ -2891,9 +2895,9 @@ packages:
     resolution: {integrity: sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==}
     engines: {node: 18 || 20 || >=22}
 
-  minimatch@11.0.3:
-    resolution: {integrity: sha512-iny/40PEGkNJQ5/Pv6z3nm6FbRAby32GeZRjCUJk2WnNDbgPSTcdI+DDvLqsgBdD4cD5sMtMheqPPnehCCa8Nw==}
-    engines: {node: 18 || 20 || >=22}
+  minimatch@11.0.9:
+    resolution: {integrity: sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==}
+    engines: {node: 20 || >=22}
 
   mri@1.2.0:
     resolution: {integrity: sha512-tzzskb3bG8LvYGFF/mDTpq3jpI6Q9wc3LEmBaghu+DdCssd1FakN7Bc0hVNmEyGq1bq3RgfkCb3cmQLpNPOroA==}
@@ -3671,18 +3675,18 @@ snapshots:
     dependencies:
       zod: 3.25.76
 
-  '@aliou/pi-utils-settings@0.15.1(patch_hash=5cc9728250aac3a1a3f1dd3a3e69131a4118c21ed4fc7f7df4300523a917149c)(@earendil-works/pi-coding-agent@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.7.0)':
+  '@aliou/pi-utils-settings@0.15.1(patch_hash=5cc9728250aac3a1a3f1dd3a3e69131a4118c21ed4fc7f7df4300523a917149c)(@earendil-works/pi-coding-agent@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.8.0)':
     dependencies:
-      '@aliou/pi-utils-ui': 0.4.1(patch_hash=829d06235d0bb20e7d4ae7fd20dfe3ae1969ab88a89e9809bb59a8eb5d9f5a8f)(@earendil-works/pi-coding-agent@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.7.0)
+      '@aliou/pi-utils-ui': 0.4.1(patch_hash=829d06235d0bb20e7d4ae7fd20dfe3ae1969ab88a89e9809bb59a8eb5d9f5a8f)(@earendil-works/pi-coding-agent@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.8.0)
     optionalDependencies:
-      '@earendil-works/pi-coding-agent': 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+      '@earendil-works/pi-coding-agent': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
     transitivePeerDependencies:
       - '@earendil-works/pi-tui'
 
-  '@aliou/pi-utils-ui@0.4.1(patch_hash=829d06235d0bb20e7d4ae7fd20dfe3ae1969ab88a89e9809bb59a8eb5d9f5a8f)(@earendil-works/pi-coding-agent@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.7.0)':
+  '@aliou/pi-utils-ui@0.4.1(patch_hash=829d06235d0bb20e7d4ae7fd20dfe3ae1969ab88a89e9809bb59a8eb5d9f5a8f)(@earendil-works/pi-coding-agent@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76))(@earendil-works/pi-tui@1.8.0)':
     optionalDependencies:
-      '@earendil-works/pi-coding-agent': 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
-      '@earendil-works/pi-tui': 1.7.0
+      '@earendil-works/pi-coding-agent': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)
+      '@earendil-works/pi-tui': 1.8.0
 
   '@anthropic-ai/sdk@0.129.0(zod@3.25.76)':
     dependencies:
@@ -4057,10 +4061,10 @@ snapshots:
       human-id: 4.2.2
       prettier: 2.8.8
 
-  '@earendil-works/pi-agent-core@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)':
+  '@earendil-works/pi-agent-core@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)':
     dependencies:
-      '@earendil-works/pi-ai': 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)
-      '@earendil-works/pi-schema': 1.7.0
+      '@earendil-works/pi-ai': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)
+      '@earendil-works/pi-schema': 1.8.0
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
       - '@smithy/hash-node'
@@ -4074,10 +4078,10 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-agent-core@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)':
+  '@earendil-works/pi-agent-core@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)':
     dependencies:
-      '@earendil-works/pi-ai': 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
-      '@earendil-works/pi-schema': 1.7.0
+      '@earendil-works/pi-ai': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+      '@earendil-works/pi-schema': 1.8.0
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
       - '@smithy/hash-node'
@@ -4091,13 +4095,13 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)':
+  '@earendil-works/pi-ai@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.10.0)(ws@8.21.3)(zod@3.25.76)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0(zod@3.25.76)
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
       '@aws-sdk/credential-provider-node': 3.972.82
-      '@earendil-works/pi-schema': 1.7.0
-      '@earendil-works/pi-telemetry': 1.7.0
+      '@earendil-works/pi-schema': 1.8.0
+      '@earendil-works/pi-telemetry': 1.8.0
       '@google/genai': 3.6.1(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0
@@ -4117,13 +4121,13 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)':
+  '@earendil-works/pi-ai@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0(zod@3.25.76)
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
       '@aws-sdk/credential-provider-node': 3.972.82
-      '@earendil-works/pi-schema': 1.7.0
-      '@earendil-works/pi-telemetry': 1.7.0
+      '@earendil-works/pi-schema': 1.8.0
+      '@earendil-works/pi-telemetry': 1.8.0
       '@google/genai': 3.6.1(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0
@@ -4143,28 +4147,29 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-codemode@1.7.0':
+  '@earendil-works/pi-codemode@1.8.0':
     dependencies:
       quickjs-wasi: 3.6.2
 
-  '@earendil-works/pi-coding-agent@1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)':
+  '@earendil-works/pi-coding-agent@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(ws@8.21.3)(zod@3.25.76)':
     dependencies:
-      '@earendil-works/pi-agent-core': 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
-      '@earendil-works/pi-ai': 1.7.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
-      '@earendil-works/pi-codemode': 1.7.0
-      '@earendil-works/pi-mcp': 1.7.0
-      '@earendil-works/pi-tui': 1.7.0
+      '@earendil-works/pi-agent-core': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+      '@earendil-works/pi-ai': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@3.25.76))(@smithy/signature-v4@5.7.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.3)(zod@3.25.76)
+      '@earendil-works/pi-codemode': 1.8.0
+      '@earendil-works/pi-mcp': 1.8.0
+      '@earendil-works/pi-schema': 1.8.0
+      '@earendil-works/pi-tui': 1.8.0
       '@silvia-odwyer/photon-node': 0.3.4
       brace-expansion: 5.0.12
       chalk: 6.0.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       diff: 8.0.4
       highlight.js: 10.7.3
       hosted-git-info: 9.0.3
       ignore: 7.0.8
       jiti: 2.7.0
       lovely-mermaid: 0.3.3
-      minimatch: 11.0.3
+      minimatch: 11.0.9
       proper-lockfile: 4.1.2
       quickjs-wasi: 3.6.2
       semver: 7.8.5
@@ -4183,15 +4188,16 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-mcp@1.7.0':
+  '@earendil-works/pi-mcp@1.8.0':
     dependencies:
-      cross-spawn: 7.0.6
+      '@earendil-works/pi-schema': 1.8.0
+      cross-spawn: 7.1.2
 
-  '@earendil-works/pi-schema@1.7.0': {}
+  '@earendil-works/pi-schema@1.8.0': {}
 
-  '@earendil-works/pi-telemetry@1.7.0': {}
+  '@earendil-works/pi-telemetry@1.8.0': {}
 
-  '@earendil-works/pi-tui@1.7.0':
+  '@earendil-works/pi-tui@1.8.0':
     dependencies:
       get-east-asian-width: 1.6.0
       marked: 18.0.11
@@ -4394,7 +4400,7 @@ snapshots:
     optionalDependencies:
       '@types/node': 25.9.5
 
-  '@isaacs/nonrecursive-glob-match@1.0.3': {}
+  '@isaacs/nonrecursive-glob-match@1.1.0': {}
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
@@ -4979,6 +4985,12 @@ snapshots:
   croner@10.0.1: {}
 
   cross-spawn@7.0.6:
+    dependencies:
+      path-key: 3.1.1
+      shebang-command: 2.0.0
+      which: 2.0.2
+
+  cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -5865,9 +5877,9 @@ snapshots:
     dependencies:
       brace-expansion: 5.0.12
 
-  minimatch@11.0.3:
+  minimatch@11.0.9:
     dependencies:
-      '@isaacs/nonrecursive-glob-match': 1.0.3
+      '@isaacs/nonrecursive-glob-match': 1.1.0
       brace-expansion: 5.0.12
 
   mri@1.2.0: {}

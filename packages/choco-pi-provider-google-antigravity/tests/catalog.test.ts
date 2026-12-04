@@ -752,8 +752,8 @@ test("pricing resolves preview/thinking aliases, preserves tiers, clones defensi
     assert.deepEqual(costForAntigravityModel(model.id, "gemini"), model.cost, model.id);
   }
   assert.deepEqual(
-    costForAntigravityModel("claude-sonnet-4-5-thinking", "claude"),
-    ANTHROPIC_MODELS["claude-sonnet-4-5"].cost,
+    costForAntigravityModel("claude-sonnet-4-6-thinking", "claude"),
+    ANTHROPIC_MODELS["claude-sonnet-4-6"].cost,
   );
   assert.deepEqual(costForAntigravityModel("unknown-future-model", "gemini"), {
     input: 0,
@@ -762,13 +762,16 @@ test("pricing resolves preview/thinking aliases, preserves tiers, clones defensi
     cacheWrite: 0,
   });
 
-  const proCost = costForAntigravityModel("gemini-2.5-pro", "gemini");
-  assert.deepEqual(proCost, GOOGLE_MODELS["gemini-2.5-pro"].cost);
-  assert.ok(proCost.tiers && proCost.tiers.length > 0, "gemini-2.5-pro keeps tiered pricing");
+  const proCost = costForAntigravityModel("gemini-3.1-pro-preview", "gemini");
+  assert.deepEqual(proCost, GOOGLE_MODELS["gemini-3.1-pro-preview"].cost);
+  assert.ok(
+    proCost.tiers && proCost.tiers.length > 0,
+    "gemini-3.1-pro-preview keeps tiered pricing",
+  );
   proCost.input = 999;
   proCost.tiers[0].input = 999;
-  const freshProCost = costForAntigravityModel("gemini-2.5-pro", "gemini");
-  assert.deepEqual(freshProCost, GOOGLE_MODELS["gemini-2.5-pro"].cost);
+  const freshProCost = costForAntigravityModel("gemini-3.1-pro-preview", "gemini");
+  assert.deepEqual(freshProCost, GOOGLE_MODELS["gemini-3.1-pro-preview"].cost);
 
   const neon = catalogToProviderModels(FALLBACK_CATALOG).find((m) => m.id === "gemini-4-neon");
   assert.ok(neon);

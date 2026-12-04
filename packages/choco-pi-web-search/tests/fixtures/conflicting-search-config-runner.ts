@@ -75,6 +75,9 @@ const actions = {
   sendUserMessage: () => undefined,
   appendEntry: <Value>(customType: string, data?: Value) =>
     manager.appendCustomEntry(customType, data),
+  appendUsage: ({ kind, provider, model, usage, note }) => {
+    manager.appendUsage(kind, provider, model, usage, note);
+  },
   setSessionName: () => undefined,
   getSessionName: () => undefined,
   setLabel: () => undefined,

@@ -356,6 +356,9 @@ async function createHarness(
     appendEntry: (customType, data) => {
       manager.appendCustomEntry(customType, data);
     },
+    appendUsage: ({ kind, provider, model, usage, note }) => {
+      manager.appendUsage(kind, provider, model, usage, note);
+    },
     setSessionName: (name) => {
       sessionName = name;
     },

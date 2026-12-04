@@ -1,7 +1,7 @@
-# e2e-revival: durable subagent revival against a real Pi 1.7.x
+# e2e-revival: durable subagent revival against a real Pi 1.8.x
 
 This harness is not part of `pnpm test` (no file ends in `.test.ts`).
-It starts a real Pi 1.7.x process in RPC mode with a scripted faux model
+It starts a real Pi 1.8.x process in RPC mode with a scripted faux model
 provider, so it is deterministic, needs no network, and spends no model credit.
 
 Set `PI_LAUNCHER` to your Pi launcher path before running these commands.
@@ -14,7 +14,7 @@ node packages/choco-pi-subagents/tests/e2e-revival/run.ts --pi "$PI_LAUNCHER" --
 
 Options:
 
-- Required: `--pi <path>` to a Pi launcher that reports a stable version in `>=1.7.0 <1.8.0`.
+- Required: `--pi <path>` to a Pi launcher that reports a stable version in `>=1.8.0 <1.9.0`.
 - `--scenario S1[,S2]`: select scenarios (repeatable). Default: all.
 - `--out <dir>`: base directory; each run gets `<dir>/<run-id>/<scenario>/`.
   Default: `/tmp/choco-pi/$PI_SESSION_ID/e2e` (or `/tmp/choco-pi/e2e-revival/e2e`).
