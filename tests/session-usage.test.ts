@@ -172,6 +172,34 @@ test("summarizeMainUsage keeps cache warming outside conversation totals", () =>
   assert.equal(totalTokens(summary.warming.usage), 222);
 });
 
+test("summarizeMainUsage counts appended usage but leaves subagent usage to transcripts", () => {
+  const summary = summarizeMainUsage([
+    assistantEntry("anthropic", "claude-fable-5", { input: 100, costTotal: 1.25 }),
+    simpleEntry("usage", {
+      kind: "subagent",
+      provider: "openai",
+      model: "gpt-5.6-sol",
+      note: "reviewer",
+      usage: usage({ input: 500, costTotal: 3 }),
+    }),
+    simpleEntry("usage", {
+      kind: "image_generation",
+      provider: "google",
+      model: "imagen",
+      usage: usage({ output: 40, costTotal: 0.5 }),
+    }),
+  ]);
+
+  assert.equal(summary.totals.cost, 1.75);
+  assert.equal(summary.totals.input, 100);
+  assert.equal(summary.totals.output, 40);
+  assert.deepEqual(
+    summary.breakdown.map((entry) => entry.key),
+    ["anthropic/claude-fable-5", "google/imagen"],
+  );
+  assert.equal(summary.warming.count, 0);
+});
+
 test("computeCacheWaste bills material full and partial cache collapse", () => {
   const prices = { find: () => ({ cost: { cacheRead: 0.3 } }) };
   const entries: SessionEntry[] = [

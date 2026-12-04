@@ -292,6 +292,7 @@ function applyUsageEntry(scan: SessionScan, entry: RuntimeValue): void {
   if (usage === undefined || at === undefined || provider === undefined || model === undefined)
     return;
   const kind = stringField(entry, "kind") ?? "usage";
+  if (kind === "subagent") return;
   pushRecord(scan, entry, {
     kind: "usage",
     at,

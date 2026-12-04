@@ -28,6 +28,7 @@ import {
   type SubagentJournalHealth,
   type SubagentJournalLookup,
   type SubagentJournalSink,
+  type SubagentUsageSink,
   type SuspendSummary,
   type UsageLimitListener,
 } from "./manager/state.ts";
@@ -47,6 +48,7 @@ import {
 } from "./manager/provider-recheck.ts";
 import { setUsageLimitListener, cancelUsageLimitWaits } from "./manager/usage-limit-park.ts";
 import { setVerdictScratchResolver } from "./manager/verdict-recording.ts";
+import { setUsageSink } from "./manager/usage-report.ts";
 import {
   setJournalSink,
   setJournalLookup,
@@ -113,6 +115,7 @@ export {
   type SubagentJournalHealth,
   type SubagentJournalLookup,
   type SubagentJournalSink,
+  type SubagentUsageSink,
   type SuspendSummary,
   type UsageLimitListener,
 } from "./manager/state.ts";
@@ -210,6 +213,10 @@ export class AgentManager {
 
   setJournalSink(sink: SubagentJournalSink | undefined): void {
     setJournalSink(this.state, sink);
+  }
+
+  setUsageSink(sink: SubagentUsageSink | undefined): void {
+    setUsageSink(this.state, sink);
   }
 
   setJournalLookup(lookup: SubagentJournalLookup | undefined): void {

@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { STALE_CONTEXT_ERROR_PREFIX } from "@choco-pi/shared/lifecycle";
+import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
+import {
+  assistantUsage,
+  type AssistantUsage,
+  type HostAssistantTrace,
+} from "../src/runner/result-collection.ts";
 import {
   getSessionContextUsage,
   getSessionCost,
@@ -7,6 +14,7 @@ import {
   type SessionLike,
   type SessionStatsLike,
 } from "../src/usage.ts";
+import { createSdkFixture } from "./sdk-fixture.ts";
 
 function session(stats: () => SessionStatsLike): SessionLike {
   return { getSessionStats: stats };
@@ -75,4 +83,137 @@ test("malformed or unavailable session stats return null without throwing", () =
   assert.equal(getSessionCost(malformed), null);
   assert.equal(getSessionCostBaseline(malformed), null);
   assert.deepEqual(getSessionContextUsage(malformed), { percent: null, contextWindow: null });
+});
+
+function assistantTrace(
+  provider: string,
+  model: string,
+  input: number,
+  cost: number,
+  responseModel?: string,
+): HostAssistantTrace {
+  return {
+    provider,
+    model,
+    responseModel,
+    usage: {
+      input,
+      output: 1,
+      cacheRead: 2,
+      cacheWrite: 3,
+      totalTokens: input + 6,
+      cost: { input: cost, output: 0.5, cacheRead: 0, cacheWrite: 0, total: cost + 0.5 },
+    },
+  };
+}
+
+function modelUsage(input: number, messages: number, cost: number) {
+  return {
+    input,
+    output: messages,
+    cacheRead: 2 * messages,
+    cacheWrite: 3 * messages,
+    totalTokens: input + 6 * messages,
+    cost: {
+      input: cost,
+      output: 0.5 * messages,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: cost + 0.5 * messages,
+      totalFromProvider: false,
+    },
+  };
+}
+
+test("finished runs append per-model subagent usage once and a resume appends only its delta", async () => {
+  const parent = await createSdkFixture();
+  const child = await createSdkFixture();
+  const runs: HostAssistantTrace[][] = [
+    [
+      assistantTrace("anthropic", "claude", 10, 0.25),
+      assistantTrace("openai", "gpt-latest", 7, 1, "gpt"),
+      assistantTrace("anthropic", "claude", 5, 0.125),
+    ],
+    [assistantTrace("openai", "gpt", 3, 0.75)],
+    [assistantTrace("openai", "gpt", 4, 0.5)],
+  ];
+  const emit = (report: ((usage: AssistantUsage) => void) | undefined) => {
+    for (const trace of runs.shift() ?? []) {
+      const usage = assistantUsage(trace);
+      assert.ok(usage);
+      report?.(usage);
+    }
+  };
+  const runner: AgentManagerRunner = {
+    async runAgent(_ctx, _type, _prompt, options) {
+      options.onSessionCreated?.(child.session);
+      emit(options.onAssistantUsage);
+      return { responseText: "done", session: child.session, aborted: false, steered: false };
+    },
+    async resumeAgent(_session, _prompt, options = {}) {
+      emit(options.onAssistantUsage);
+      return { text: "resumed" };
+    },
+  };
+  const manager = new AgentManager(undefined, 4, undefined, undefined, runner);
+  const rootSessionId = parent.ctx.sessionManager.getSessionId();
+  manager.setUsageSink({ rootSessionId, append: (record) => parent.pi.appendUsage(record) });
+  const usageEntries = () =>
+    parent.ctx.sessionManager.getEntries().flatMap((entry) =>
+      entry.type === "usage"
+        ? [
+            {
+              kind: entry.kind,
+              provider: entry.provider,
+              model: entry.model,
+              usage: entry.usage,
+              note: entry.note,
+            },
+          ]
+        : [],
+    );
+  try {
+    const id = manager.spawn(parent.pi, parent.ctx, "implementer", "work", {
+      description: "usage probe",
+      name: "usage-probe",
+      isBackground: true,
+    });
+    const record = manager.getRecord(id);
+    assert.ok(record);
+    await record.promise;
+    const note = record.alias ?? record.handle;
+    assert.ok(note);
+    const first = [
+      {
+        kind: "subagent",
+        provider: "anthropic",
+        model: "claude",
+        usage: modelUsage(15, 2, 0.375),
+        note,
+      },
+      { kind: "subagent", provider: "openai", model: "gpt", usage: modelUsage(7, 1, 1), note },
+    ];
+    assert.deepEqual(usageEntries(), first);
+
+    await manager.resume(id, "again");
+    assert.equal(record.status, "completed");
+    assert.deepEqual(usageEntries(), [
+      ...first,
+      { kind: "subagent", provider: "openai", model: "gpt", usage: modelUsage(3, 1, 0.75), note },
+    ]);
+
+    manager.setUsageSink({
+      rootSessionId,
+      append: () => {
+        throw new Error(`${STALE_CONTEXT_ERROR_PREFIX} Replaced.`);
+      },
+    });
+    await manager.resume(id, "after reload");
+    assert.equal(record.status, "completed");
+    assert.equal(usageEntries().length, 3);
+  } finally {
+    manager.dispose();
+    child.session.dispose();
+    parent.session.dispose();
+  }
 });

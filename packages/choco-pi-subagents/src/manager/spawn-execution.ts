@@ -13,6 +13,7 @@ import { getSessionCostBaseline } from "../usage.ts";
 import { readStopState, requireAdmissionOpen } from "@choco-pi/shared/stop-control";
 import type { AgentRecord, SubagentType } from "../types.ts";
 import { addUsage } from "../usage.ts";
+import { beginRunUsage } from "./usage-report.ts";
 import {
   adoptHookWorktree,
   cleanupWorktree,
@@ -324,6 +325,7 @@ export function startAgent(
     throw unavailableError(mgr, providerKey, owner, startModelId);
   }
   const runModel = modelRefOf(options.model ?? ctx.model);
+  const runUsage = beginRunUsage(mgr, record);
   const wakeResumeOptions: ResumeOptions = options.isBackground
     ? {
         budgets: options.budgets,
@@ -486,6 +488,7 @@ export function startAgent(
         confirmSessionFile(mgr, record, runGeneration);
         runBudget.controller?.noteUsage(usage);
         addUsage(record.lifetimeUsage, usage);
+        runUsage.note(usage);
         options.onAssistantUsage?.(usage);
       },
       onCompaction: (info) => {
@@ -552,6 +555,7 @@ export function startAgent(
   const promise = (needsPrepare ? prepareRun().then(startRun) : startRun())
     .then(async ({ responseText, session, aborted, steered, failure }) => {
       try {
+        runUsage.report();
         if (mgr.wakeRuns.get(id) === runGeneration) mgr.wakeRuns.delete(id);
         if (isSuspendedGeneration(mgr, record, runGeneration)) {
           settleSuspendedRun(session);
@@ -738,6 +742,7 @@ export function startAgent(
     })
     .catch(async (err) => {
       try {
+        runUsage.report();
         if (mgr.wakeRuns.get(id) === runGeneration) mgr.wakeRuns.delete(id);
         if (isSuspendedGeneration(mgr, record, runGeneration)) {
           settleSuspendedRun(undefined);

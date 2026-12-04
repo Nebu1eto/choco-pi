@@ -98,6 +98,9 @@ export function summarizeMainUsage(entries: readonly SessionEntry[]): MainUsage 
       if (entry.kind === "cache_warm") {
         warmingCount += 1;
         addUsage(warmingUsage, entry.usage);
+      } else if (entry.kind !== "subagent") {
+        addUsage(totals, entry.usage);
+        accumulate(byKey, `${entry.provider}/${entry.model}`, entry.usage);
       }
       continue;
     }

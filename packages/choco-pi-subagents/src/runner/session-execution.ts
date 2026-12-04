@@ -15,6 +15,7 @@ import {
 } from "./loader-setup.ts";
 import {
   assistantUsage,
+  type AssistantUsage,
   collectResponseText,
   finalTurnError,
   getLastAssistantText,
@@ -119,7 +120,7 @@ export async function resumeAgent(
     onFinishAttempt?: RunOptions["onFinishAttempt"];
     maxTurns?: number;
     onToolActivity?: (activity: ToolActivity) => void;
-    onAssistantUsage?: (usage: { input: number; output: number; cacheWrite: number }) => void;
+    onAssistantUsage?: (usage: AssistantUsage) => void;
     onCompaction?: (info: {
       reason: "manual" | "threshold" | "overflow";
       tokensBefore: number;

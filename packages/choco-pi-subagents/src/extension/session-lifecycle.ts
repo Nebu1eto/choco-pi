@@ -30,6 +30,10 @@ export function installSessionStart(pi: ExtensionAPI, rt: SubagentsRuntime) {
     const generation = ++rt.state.revivalGeneration;
     rt.state.currentCtx = ctx;
     const startedSessionId = ctx.sessionManager.getSessionId();
+    rt.core.manager.setUsageSink({
+      rootSessionId: startedSessionId,
+      append: (record) => pi.appendUsage(record),
+    });
     if (rt.registry.ownsManagerRegistry) {
       rt.state.activeRootSessionId = startedSessionId;
       rt.stopControl.subscribeStopControl();

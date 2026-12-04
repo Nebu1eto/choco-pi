@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  ExtensionAPI,
+  ExtensionContext,
+  UsageRecord,
+} from "@earendil-works/pi-coding-agent";
 import { isString } from "../value-guards.ts";
 import {
   admissionRequiredMessage,
@@ -126,6 +131,11 @@ export interface SubagentJournalSink {
   rootSessionId: string;
   append(data: SubagentJournalData): void;
   reportError?(agentId: string, error: Error): void;
+}
+
+export interface SubagentUsageSink {
+  rootSessionId: string;
+  append(record: UsageRecord): void;
 }
 
 export interface RevivalRunCallbacks {
@@ -698,6 +708,7 @@ export interface ManagerState {
   usageLimitListener?: UsageLimitListener;
   verdictScratchDir: (rootSessionId: string) => string;
   journalSink?: SubagentJournalSink;
+  usageSink?: SubagentUsageSink;
   journalLookup?: SubagentJournalLookup;
   journalRoot?: string;
   dormant: Map<string, JournalAgentSnapshot>;

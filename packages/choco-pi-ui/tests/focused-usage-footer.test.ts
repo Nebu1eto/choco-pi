@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { FooterState } from "../extensions/zentui/state.ts";
+import { usageTotalsForEntries } from "../extensions/zentui/format.ts";
 
 const FOCUSED_AGENT_RUNTIME_SYMBOL = Symbol.for("choco-pi.subagents.focused-agent-runtime");
 
@@ -325,4 +326,27 @@ test("wrapped minimalist editor selects focused usage on each render", async (t)
 
   delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
   assert.match(render(), /\$9\.999.*80%\/1\.0k/);
+});
+
+test("footer usage totals count usage entries without moving the latest cache hit rate", () => {
+  const usage = (input: number, cacheRead: number, cacheWrite: number, total: number) => ({
+    input,
+    output: 1,
+    cacheRead,
+    cacheWrite,
+    cost: { total },
+  });
+  const totals = usageTotalsForEntries([
+    { type: "message", id: "a", message: { role: "assistant", usage: usage(10, 30, 0, 0.5) } },
+    { type: "usage", id: "w", usage: usage(0, 0, 100, 0.25) },
+    { type: "usage", id: "s", usage: usage(200, 600, 200, 2) },
+  ]);
+  assert.deepEqual(totals, {
+    input: 210,
+    output: 3,
+    cacheRead: 630,
+    cacheWrite: 300,
+    latestCacheHitRate: 75,
+    cost: 2.75,
+  });
 });

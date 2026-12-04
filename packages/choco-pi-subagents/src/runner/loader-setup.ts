@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import type { Api, ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
 import type {
   BeforeAgentStartEventResult,
@@ -58,6 +58,7 @@ import {
 } from "../fast-mode-bridge.ts";
 import { registerSubagentStatusMessage } from "../limits.ts";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "../memory.ts";
+import type { AssistantUsage } from "./result-collection.ts";
 import {
   createNestedSubagentTools,
   getMaxSubagentDepth,
@@ -143,7 +144,7 @@ export interface RunOptions {
   onTextDelta?: (delta: string, fullText: string) => void;
   onSessionCreated?: (session: AgentSession) => void;
   onTurnEnd?: (turnCount: number) => void;
-  onAssistantUsage?: (usage: { input: number; output: number; cacheWrite: number }) => void;
+  onAssistantUsage?: (usage: AssistantUsage) => void;
   onCompaction?: (info: {
     reason: "manual" | "threshold" | "overflow";
     tokensBefore: number;
@@ -745,7 +746,10 @@ export async function createAndBindChildSession(
   const sessionManager = options.mainSessionFork
     ? options.mainSessionFork.sessionManager
     : options.resumeSessionFile
-      ? SessionManager.open(options.resumeSessionFile, configuredSessionDir ?? defaultSessionDir)
+      ? SessionManager.open(
+          options.resumeSessionFile,
+          configuredSessionDir ?? defaultSessionDir ?? dirname(resolve(options.resumeSessionFile)),
+        )
       : persistSession
         ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
             parentSession: ctx.sessionManager?.getSessionFile?.(),

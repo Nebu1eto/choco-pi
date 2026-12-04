@@ -160,7 +160,7 @@ function usageForEntry(entry: SessionEntry): SelectedUsage | undefined {
       isAssistant: role === "assistant",
     };
   }
-  if (entry.type === "compaction" || entry.type === "branch_summary") {
+  if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") {
     return { usage: entry.usage, location: "entry", isAssistant: false };
   }
   return undefined;
@@ -247,6 +247,10 @@ export function getUsageTotals(ctx: ExtensionContext): UsageTotals {
   const entries = isCallable(sessionManager.getEntries)
     ? sessionManager.getEntries()
     : sessionManager.getBranch();
+  return usageTotalsForEntries(entries);
+}
+
+export function usageTotalsForEntries(entries: readonly SessionEntry[]): UsageTotals {
   const key = buildUsageFingerprint(entries);
   if (usageTotalsCache?.key === key) return usageTotalsCache.totals;
 

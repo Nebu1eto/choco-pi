@@ -175,6 +175,17 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
         model: "claude-opus-5-5",
         usage: usage(0, 0, 500, 0, 0.05),
       },
+      {
+        type: "usage",
+        id: "s1",
+        parentId: "w1",
+        timestamp: iso(7200),
+        kind: "subagent",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        note: "explore",
+        usage: usage(40, 20, 0, 0, 0.4),
+      },
       toolResult("t2", "b1", 7500, "advisor", { usage: usage(300, 100, 0, 0, 0.3) }),
       assistant("a4", "u1", 8000, { usage: usage(0, 0, 0, 0, 0), stopReason: "error" }),
     ];

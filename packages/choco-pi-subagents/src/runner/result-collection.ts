@@ -1,11 +1,16 @@
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { isJsonRecord } from "@choco-pi/shared/runtime-values";
+import type { Usage } from "@earendil-works/pi-ai";
+import { isJsonRecord, type JsonRecord } from "@choco-pi/shared/runtime-values";
 import { extractText } from "../context.ts";
+import type { ModelUsage } from "../usage.ts";
 import { type HostValue, isFiniteNumber, isString } from "../value-guards.ts";
 
 export interface HostAssistantTrace {
   errorMessage?: HostValue;
   usage?: HostValue;
+  provider?: HostValue;
+  model?: HostValue;
+  responseModel?: HostValue;
 }
 
 export interface HostToolCallTrace {
@@ -18,6 +23,7 @@ export interface AssistantUsage {
   input: number;
   output: number;
   cacheWrite: number;
+  attribution?: ModelUsage;
 }
 
 export function hostString(value: HostValue): string | undefined {
@@ -32,14 +38,41 @@ export function assistantErrorMessage(message: HostAssistantTrace): string | und
   return hostString(message.errorMessage)?.trim();
 }
 
+function hostCount(value: HostValue): number {
+  return hostNumber(value) ?? 0;
+}
+
+function hostUsage(usage: JsonRecord): Usage {
+  const cost: JsonRecord = isJsonRecord(usage.cost) ? usage.cost : {};
+  return {
+    input: hostCount(usage.input),
+    output: hostCount(usage.output),
+    cacheRead: hostCount(usage.cacheRead),
+    cacheWrite: hostCount(usage.cacheWrite),
+    totalTokens: hostCount(usage.totalTokens),
+    cost: {
+      input: hostCount(cost.input),
+      output: hostCount(cost.output),
+      cacheRead: hostCount(cost.cacheRead),
+      cacheWrite: hostCount(cost.cacheWrite),
+      total: hostCount(cost.total),
+      totalFromProvider: cost.totalFromProvider === true,
+    },
+  };
+}
+
 export function assistantUsage(message: HostAssistantTrace): AssistantUsage | undefined {
   const usage = message.usage;
   if (!isJsonRecord(usage)) return undefined;
-  return {
-    input: hostNumber(usage.input) ?? 0,
-    output: hostNumber(usage.output) ?? 0,
-    cacheWrite: hostNumber(usage.cacheWrite) ?? 0,
+  const counts = {
+    input: hostCount(usage.input),
+    output: hostCount(usage.output),
+    cacheWrite: hostCount(usage.cacheWrite),
   };
+  const provider = hostString(message.provider);
+  const model = hostString(message.responseModel) ?? hostString(message.model);
+  if (provider === undefined || model === undefined) return counts;
+  return { ...counts, attribution: { provider, model, usage: hostUsage(usage) } };
 }
 
 export function hostToolCallName(trace: HostToolCallTrace): string {

@@ -109,6 +109,17 @@ reports scheduled/cap and whole-tree counts, and carries the inherited depth
 ceiling plus a nested session's current depth. No `context` handler is registered,
 so provider/tool loops cannot duplicate reminders inside one agent-run start.
 
+Each runner invocation (spawn, foreground or background resume, revival,
+workflow step) sums its own assistant-message usage per provider and model and,
+when the runner settles, `manager/usage-report.ts` appends one `pi.appendUsage`
+record per model with `kind: "subagent"` and the agent's alias as `note` into
+the session that owned the run when it started. A resumed or revived run reports
+only usage produced by that invocation. Nested agents are records of the same
+manager and report themselves, so a parent record never includes grandchild
+usage. A run that settles after its session was replaced writes nothing: a
+different current session id skips the append and a stale extension API error is
+contained.
+
 ### Prompt mentions (`@handle`)
 
 | Module                | Role                                                                                                                      |

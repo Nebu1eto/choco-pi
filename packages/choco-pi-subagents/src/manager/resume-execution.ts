@@ -17,6 +17,7 @@ import {
 } from "@choco-pi/shared/stop-control";
 import type { AgentRecord } from "../types.ts";
 import { addUsage } from "../usage.ts";
+import { beginRunUsage } from "./usage-report.ts";
 import {
   type RevivalContext,
   modelRefOf,
@@ -187,6 +188,7 @@ export async function resume(
   const runBudget = armRunBudgets(mgr, record, runGeneration, options?.budgets, abortController);
   const session = record.session;
   const resumeProviderKey = (session.model?.provider ?? "unknown").toLowerCase();
+  const runUsage = beginRunUsage(mgr, record);
 
   const resumePromise = (async (): Promise<AgentRecord> => {
     try {
@@ -203,6 +205,7 @@ export async function resume(
         onAssistantUsage: (usage) => {
           runBudget.controller?.noteUsage(usage);
           addUsage(record.lifetimeUsage, usage);
+          runUsage.note(usage);
           options?.onAssistantUsage?.(usage);
         },
         onCompaction: (info) => {
@@ -212,6 +215,7 @@ export async function resume(
         },
         signal: abortController.signal,
       });
+      runUsage.report();
       if (isSuspendedGeneration(mgr, record, runGeneration)) {
         finishSuspendedRun(mgr, record, undefined);
         return record;
@@ -290,6 +294,7 @@ export async function resume(
       markTerminalConsumed(mgr, record);
       if (usageDecision !== undefined) notifyUsageLimit(mgr, record);
     } catch (err) {
+      runUsage.report();
       if (record.resultGeneration !== runGeneration) return record;
       if (isSuspendedGeneration(mgr, record, runGeneration)) {
         finishSuspendedRun(mgr, record, undefined);
@@ -363,6 +368,7 @@ export function startResume(
   const runGeneration = record.resultGeneration ?? 1;
   const resumeProviderKey = (record.session.model?.provider ?? "unknown").toLowerCase();
   const runSlot = acquireRunSlot(mgr, id, runGeneration, occupiesPoolSlot(record));
+  const runUsage = beginRunUsage(mgr, record);
   mgr.onStart?.(record);
 
   const abortController = new AbortController();
@@ -448,6 +454,7 @@ export function startResume(
       onAssistantUsage: (usage) => {
         runBudget.controller?.noteUsage(usage);
         addUsage(record.lifetimeUsage, usage);
+        runUsage.note(usage);
         options.onAssistantUsage?.(usage);
       },
       onCompaction: (info) => {
@@ -459,6 +466,7 @@ export function startResume(
     })
     .then(async ({ text, failure, aborted, steered }) => {
       try {
+        runUsage.report();
         if (isSuspendedGeneration(mgr, record, runGeneration)) {
           settleSuspendedResume(mgr, id, runGeneration, runBudget, detach, () => {
             releaseRunPoolSlot();
@@ -555,6 +563,7 @@ export function startResume(
     })
     .catch(async (err) => {
       try {
+        runUsage.report();
         if (isSuspendedGeneration(mgr, record, runGeneration)) {
           settleSuspendedResume(mgr, id, runGeneration, runBudget, detach, () => {
             releaseRunPoolSlot();

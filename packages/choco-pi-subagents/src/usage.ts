@@ -1,3 +1,4 @@
+import type { Usage } from "@earendil-works/pi-ai";
 import { isFiniteNumber, isNonEmptyString } from "./value-guards.ts";
 
 export type LifetimeUsage = { input: number; output: number; cacheWrite: number };
@@ -10,6 +11,40 @@ export function addUsage(into: LifetimeUsage, delta: LifetimeUsage): void {
   into.input += delta.input;
   into.output += delta.output;
   into.cacheWrite += delta.cacheWrite;
+}
+
+export interface ModelUsage {
+  provider: string;
+  model: string;
+  usage: Usage;
+}
+
+export function combineUsage(first: Usage, second: Usage): Usage {
+  return {
+    input: first.input + second.input,
+    output: first.output + second.output,
+    cacheRead: first.cacheRead + second.cacheRead,
+    cacheWrite: first.cacheWrite + second.cacheWrite,
+    totalTokens: first.totalTokens + second.totalTokens,
+    cost: {
+      input: first.cost.input + second.cost.input,
+      output: first.cost.output + second.cost.output,
+      cacheRead: first.cost.cacheRead + second.cost.cacheRead,
+      cacheWrite: first.cost.cacheWrite + second.cost.cacheWrite,
+      total: first.cost.total + second.cost.total,
+      totalFromProvider:
+        first.cost.totalFromProvider === true && second.cost.totalFromProvider === true,
+    },
+  };
+}
+
+export function addModelUsage(into: Map<string, ModelUsage>, entry: ModelUsage): void {
+  const key = JSON.stringify([entry.provider, entry.model]);
+  const current = into.get(key);
+  into.set(
+    key,
+    current === undefined ? entry : { ...current, usage: combineUsage(current.usage, entry.usage) },
+  );
 }
 
 export type SessionStatsLike = {
