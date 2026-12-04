@@ -8,6 +8,7 @@ import { pruneOwnedManagedSessionRestoreSnapshots } from "../extensions/agent-br
 import {
   createManagedSessionRestoreKey,
   getManagedRestoreSessionsDirectory,
+  hasManagedSessionRestoreProjectIdentity,
 } from "../extensions/agent-browser/lib/managed-session-storage.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -29,7 +30,7 @@ test(
       await mkdir(home, { mode: 0o700 });
       await mkdir(join(project, ".git"), { recursive: true, mode: 0o700 });
       const parentEnv = { HOME: home };
-      const restoreKey = createManagedSessionRestoreKey(project);
+      const restoreKey = await createManagedSessionRestoreKey(project);
       const sessions = getManagedRestoreSessionsDirectory(home);
       assert.equal(await pruneOwnedManagedSessionRestoreSnapshots({ cwd: project, parentEnv }), 0);
       const unowned = join(sessions, "piab-r2-unrelated-old.json");
@@ -50,6 +51,30 @@ test(
         remaining,
         ["piab-r2-unrelated-old.json", `${restoreKey}-2.json`, `${restoreKey}-3.json`].sort(),
       );
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  },
+);
+
+test(
+  "concurrent restore key derivation on a fresh checkout agrees on one project generation marker",
+  { skip: process.platform === "win32" },
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "agent-browser-restore-key-")));
+    try {
+      const project = join(root, "project");
+      const gitDirectory = join(project, ".git");
+      await mkdir(gitDirectory, { recursive: true, mode: 0o700 });
+      const keys = await Promise.all(
+        Array.from({ length: 8 }, () => createManagedSessionRestoreKey(project, "scope")),
+      );
+      assert.equal(new Set(keys).size, 1);
+      assert.equal(await hasManagedSessionRestoreProjectIdentity(project), true);
+      assert.equal(await createManagedSessionRestoreKey(project, "scope"), keys[0]);
+      assert.deepEqual(await readdir(gitDirectory), [
+        "pi-agent-browser-project-generation-v1.json",
+      ]);
     } finally {
       await rm(root, { force: true, recursive: true });
     }

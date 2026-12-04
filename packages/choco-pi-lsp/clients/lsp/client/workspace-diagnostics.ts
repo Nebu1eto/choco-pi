@@ -283,23 +283,28 @@ async function pullUntilSettled(
   filePath: string,
   timeoutMs: number,
 ): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
   let outcome = await clientRequestPullDiagnostics(state, filePath, timeoutMs);
-  if (outcome.status === "found") return true;
-  let sawClean = outcome.status === "clean";
-  const strategy = getStrategy(state.serverId, state.launchVariant);
-  const retryBudgetMs =
-    strategy.pullRetryBudgetMs > 0 ? Math.min(timeoutMs, strategy.pullRetryBudgetMs) : 0;
-  const startedAt = Date.now();
-  while (outcome.status !== "found" && Date.now() - startedAt < retryBudgetMs) {
+  const retryWindowEndsAt = Date.now() + pullRetryWindowMs(state, timeoutMs);
+  while (
+    outcome.status === "unavailable" &&
+    Date.now() < retryWindowEndsAt &&
+    canRetryPullBefore(state, deadline)
+  ) {
     await new Promise((resolve) => setTimeout(resolve, PULL_DIAGNOSTICS_RETRY_INTERVAL_MS));
-    outcome = await clientRequestPullDiagnostics(
-      state,
-      filePath,
-      Math.max(0, retryBudgetMs - (Date.now() - startedAt)),
-    );
-    if (outcome.status === "clean") sawClean = true;
+    outcome = await clientRequestPullDiagnostics(state, filePath, deadline - Date.now());
   }
-  return outcome.status === "found" || sawClean;
+  return outcome.status !== "unavailable";
+}
+
+function pullRetryWindowMs(state: LSPClientState, timeoutMs: number): number {
+  const { pullRetryBudgetMs } = getStrategy(state.serverId, state.launchVariant);
+  return pullRetryBudgetMs > 0 ? Math.min(timeoutMs, pullRetryBudgetMs) : 0;
+}
+
+function canRetryPullBefore(state: LSPClientState, deadline: number): boolean {
+  const budgetAfterDelayMs = deadline - Date.now() - PULL_DIAGNOSTICS_RETRY_INTERVAL_MS;
+  return isClientAlive(state) && budgetAfterDelayMs >= PULL_MIN_USABLE_BUDGET_MS;
 }
 
 function waitForPushedDiagnostics(

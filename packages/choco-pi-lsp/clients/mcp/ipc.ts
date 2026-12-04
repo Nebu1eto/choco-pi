@@ -25,6 +25,7 @@ import * as path from "node:path";
 import { writeFileAtomic } from "../atomic-write.ts";
 import type { LSPCodeAction, LSPDiagnostic } from "../lsp/client.ts";
 import type { McpAnalyzeResult } from "./analyze.ts";
+import { diagnosticsIpcPathForCwd, isOwnSocket, workspaceHash } from "./warm-socket-path.ts";
 
 export const WARM_DIAGNOSTICS_SCHEMA_VERSION = 1;
 export const WARM_CODE_ACTION_LOOKUP_LIMIT = 6;
@@ -35,17 +36,6 @@ export function ipcPathForCwd(cwd: string): string {
     return `\\\\.\\pipe\\choco-pi-lsp-mcp-${hash}`;
   }
   return path.join(os.tmpdir(), `choco-pi-lsp-mcp-${hash}.sock`);
-}
-
-function workspaceHash(cwd: string): string {
-  const root = path.resolve(cwd).toLowerCase();
-  return crypto.createHash("sha256").update(root).digest("hex").slice(0, 16);
-}
-
-export function diagnosticsIpcPathForCwd(cwd: string, pid: number): string {
-  const base = ipcPathForCwd(cwd);
-  if (process.platform === "win32") return `${base}-diagnostics-${pid}`;
-  return base.replace(/\.sock$/, `-diagnostics-${pid}.sock`);
 }
 
 export interface WarmDiagnosticsRequest {
@@ -280,11 +270,12 @@ function exchangeWarmIpcLine<TResult>(
   });
 }
 
-function requestOverWarmIpc<TResponse extends LspBoundaryValue>(
+async function requestOverWarmIpc<TResponse extends LspBoundaryValue>(
   endpoint: string,
   timeoutMs: number,
   exchange: WarmIpcExchange<TResponse>,
 ): Promise<WarmIpcOutcome<TResponse>> {
+  if (!(await isOwnSocket(endpoint))) return { available: false, reason: "ipc-error" };
   return exchangeWarmIpcLine<WarmIpcOutcome<TResponse>>(endpoint, timeoutMs, {
     request: exchange.buildRequest,
     decodeReply: (reply, deadlineAt) => settleWarmReply(reply, exchange, deadlineAt),

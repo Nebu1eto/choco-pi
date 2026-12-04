@@ -8,7 +8,8 @@ import {
 import { arr, compile, map, num, unknown } from "@earendil-works/pi-schema";
 import { logExtension } from "./extension-log.ts";
 import { notifyUserDegradation } from "./user-notify.ts";
-import * as fs from "node:fs";
+import type { Stats } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { toPositiveFinite } from "./env-utils.ts";
@@ -23,7 +24,6 @@ import {
   readFlagConfigValue,
 } from "./lsp-flag-registry.ts";
 import { isAtOrAboveHomeDir, walkUpDirs } from "./path-utils.ts";
-import { findPiLensConfigMarkerInDir } from "./workspace-topology.ts";
 
 type ParseRulePolicyListResultContract = { list: string[]; invalid: boolean };
 
@@ -81,47 +81,32 @@ export const EMPTY_PROJECT_CONFIG: PiLensProjectConfig = {
   configPath: undefined,
 };
 
-interface CacheEntry {
+interface ParsedProjectLensConfig {
+  config: PiLensProjectConfig;
+  warnings: readonly string[];
+}
+
+interface ParsedConfigCacheEntry {
   mtimeMs: number;
   size: number;
-  config: PiLensProjectConfig;
+  parsed: ParsedProjectLensConfig;
 }
 
-interface DiscoveryCacheEntry {
+interface DirConfigSnapshot {
   info: PiLensProjectConfigFileInfo | undefined;
-  dirMtimes: Array<{ dir: string; mtimeMs: number }>;
+  parsed: ParsedProjectLensConfig;
 }
 
-const configCache = new Map<string, CacheEntry>();
-const discoveryCache = new Map<string, DiscoveryCacheEntry>();
+export type ProjectLensConfigText = { ok: true; text: string } | { ok: false; reason: string };
+
+const NO_PROJECT_CONFIG: ParsedProjectLensConfig = { config: EMPTY_PROJECT_CONFIG, warnings: [] };
+
+const parsedConfigCache = new Map<string, ParsedConfigCacheEntry>();
+const dirSnapshots = new Map<string, DirConfigSnapshot>();
+const committedLoadSequence = new Map<string, number>();
 const warnedInvalidConfigs = new Set<string>();
-
-export function loadPiLensProjectConfig(
-  startDir: string,
-  preloadedInfo = findPiLensProjectConfig(startDir),
-): PiLensProjectConfig {
-  const configInfo = preloadedInfo;
-  if (!configInfo) return EMPTY_PROJECT_CONFIG;
-
-  const cached = configCache.get(configInfo.path);
-  if (cached && cached.mtimeMs === configInfo.mtimeMs && cached.size === configInfo.size) {
-    return cached.config;
-  }
-
-  const config = parseConfigFile(configInfo.path);
-  configCache.set(configInfo.path, {
-    mtimeMs: configInfo.mtimeMs,
-    size: configInfo.size,
-    config,
-  });
-  return config;
-}
-
-export function resetProjectLensConfigCache(): void {
-  configCache.clear();
-  discoveryCache.clear();
-  warnedInvalidConfigs.clear();
-}
+let loadSequence = 0;
+let cacheEpoch = 0;
 
 export interface PiLensProjectConfigFileInfo {
   path: string;
@@ -130,15 +115,49 @@ export interface PiLensProjectConfigFileInfo {
   size: number;
 }
 
-export function findPiLensConfigInDir(dir: string): PiLensProjectConfigFileInfo | undefined {
-  const marker = findPiLensConfigMarkerInDir(dir);
-  if (!marker) return undefined;
-  return {
-    path: marker.path,
-    dir: marker.dir,
-    mtimeMs: marker.mtimeMs,
-    size: marker.size,
-  };
+/** Loads every project config from `startDir` up to the filesystem root into the snapshot that the synchronous lookups read. */
+export async function loadProjectLensConfig(startDir: string): Promise<PiLensProjectConfig> {
+  const resolved = path.resolve(startDir);
+  await Promise.all(Array.from(walkUpDirs(resolved), (dir) => refreshDirSnapshot(dir)));
+  return loadPiLensProjectConfig(resolved);
+}
+
+export function loadPiLensProjectConfig(startDir: string): PiLensProjectConfig {
+  const info = findPiLensProjectConfig(startDir);
+  return info ? loadPiLensConfigInDir(info.dir) : EMPTY_PROJECT_CONFIG;
+}
+
+export function resetProjectLensConfigCache(): void {
+  cacheEpoch += 1;
+  parsedConfigCache.clear();
+  dirSnapshots.clear();
+  committedLoadSequence.clear();
+  warnedInvalidConfigs.clear();
+}
+
+export function findPiLensProjectConfig(startDir: string): PiLensProjectConfigFileInfo | undefined {
+  for (const dir of walkUpDirs(startDir)) {
+    const info = dirSnapshots.get(dir)?.info;
+    if (info) return info;
+  }
+  return undefined;
+}
+
+export function loadPiLensConfigInDir(dir: string): PiLensProjectConfig {
+  const snapshot = dirSnapshots.get(path.resolve(dir));
+  if (!snapshot?.info) return EMPTY_PROJECT_CONFIG;
+  const configPath = snapshot.info.path;
+  for (const reason of snapshot.parsed.warnings) warnInvalidConfigOnce(configPath, reason);
+  return snapshot.parsed.config;
+}
+
+export function projectLensConfigFromText(
+  configPath: string,
+  text: ProjectLensConfigText,
+): PiLensProjectConfig {
+  const parsed = parseProjectConfigText(configPath, text);
+  for (const reason of parsed.warnings) warnInvalidConfigOnce(configPath, reason);
+  return parsed.config;
 }
 
 export interface NestedProjectMutationValue {
@@ -166,71 +185,60 @@ export function findNestedProjectMutationValue(
   return undefined;
 }
 
-export function loadPiLensConfigInDir(dir: string): PiLensProjectConfig {
-  const info = findPiLensConfigInDir(dir);
-  if (!info) return EMPTY_PROJECT_CONFIG;
-
-  const cached = configCache.get(info.path);
-  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
-    return cached.config;
-  }
-
-  const config = parseConfigFile(info.path);
-  configCache.set(info.path, { mtimeMs: info.mtimeMs, size: info.size, config });
-  return config;
+async function refreshDirSnapshot(dir: string): Promise<void> {
+  loadSequence += 1;
+  const sequence = loadSequence;
+  const epoch = cacheEpoch;
+  const info = await probeConfigFile(dir);
+  if (epoch !== cacheEpoch) return;
+  const parsed = info ? await readParsedConfig(info) : NO_PROJECT_CONFIG;
+  if (epoch !== cacheEpoch) return;
+  if ((committedLoadSequence.get(dir) ?? 0) > sequence) return;
+  committedLoadSequence.set(dir, sequence);
+  dirSnapshots.set(dir, { info, parsed });
 }
 
-export function findPiLensProjectConfig(startDir: string): PiLensProjectConfigFileInfo | undefined {
-  const cacheKey = path.resolve(startDir);
-  const cached = discoveryCache.get(cacheKey);
-  if (cached && discoveryCacheStillFresh(cached)) {
-    if (!cached.info) return undefined;
-    const stat = safeFileStat(cached.info.path);
-    if (stat?.isFile()) return { ...cached.info, mtimeMs: stat.mtimeMs, size: stat.size };
+async function probeConfigFile(dir: string): Promise<PiLensProjectConfigFileInfo | undefined> {
+  for (const name of PROJECT_CONFIG_BASENAMES) {
+    const candidate = path.join(dir, name);
+    const candidateStat = await statOrUndefined(candidate);
+    if (candidateStat?.isFile()) {
+      return { path: candidate, dir, mtimeMs: candidateStat.mtimeMs, size: candidateStat.size };
+    }
   }
-
-  const discovered = discoverPiLensProjectConfig(cacheKey);
-  discoveryCache.set(cacheKey, discovered);
-  return discovered.info;
+  return undefined;
 }
 
-function safeFileStat(filePath: string): fs.Stats | undefined {
+async function statOrUndefined(filePath: string): Promise<Stats | undefined> {
   try {
-    return fs.statSync(filePath);
+    return await stat(filePath);
   } catch {
     return undefined;
   }
 }
 
-function safeDirMtimeMs(dir: string): number {
+async function readParsedConfig(
+  info: PiLensProjectConfigFileInfo,
+): Promise<ParsedProjectLensConfig> {
+  const cached = parsedConfigCache.get(info.path);
+  if (cached?.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.parsed;
+  const epoch = cacheEpoch;
+  const parsed = parseProjectConfigText(info.path, await readConfigText(info.path));
+  if (epoch === cacheEpoch) {
+    parsedConfigCache.set(info.path, { mtimeMs: info.mtimeMs, size: info.size, parsed });
+  }
+  return parsed;
+}
+
+async function readConfigText(configPath: string): Promise<ProjectLensConfigText> {
   try {
-    return fs.statSync(dir).mtimeMs;
-  } catch {
-    return -1;
+    return { ok: true, text: await readFile(configPath, "utf-8") };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "failed to read file" };
   }
 }
 
-function discoveryCacheStillFresh(entry: DiscoveryCacheEntry): boolean {
-  return entry.dirMtimes.every((cached) => safeDirMtimeMs(cached.dir) === cached.mtimeMs);
-}
-
-function discoverPiLensProjectConfig(startDir: string): DiscoveryCacheEntry {
-  const dirMtimes: Array<{ dir: string; mtimeMs: number }> = [];
-  for (const dir of walkUpDirs(startDir)) {
-    dirMtimes.push({ dir, mtimeMs: safeDirMtimeMs(dir) });
-    for (const name of PROJECT_CONFIG_BASENAMES) {
-      const candidate = path.join(dir, name);
-      const stat = safeFileStat(candidate);
-      if (stat?.isFile()) {
-        return {
-          info: { path: candidate, dir, mtimeMs: stat.mtimeMs, size: stat.size },
-          dirMtimes,
-        };
-      }
-    }
-  }
-  return { info: undefined, dirMtimes };
-}
+type WarnConfig = (reason: string) => void;
 
 function warnInvalidConfigOnce(configPath: string, reason: string): void {
   const key = `${configPath}:${reason}`;
@@ -247,14 +255,14 @@ function warnInvalidConfigOnce(configPath: string, reason: string): void {
 }
 
 function parseRulePolicyList(
-  configPath: string,
+  warn: WarnConfig,
   ruleId: string,
   key: "disable" | "select",
 
   value: LspBoundaryValue,
 ): ParseRulePolicyListResultContract {
   if (!isListInput(value)) {
-    warnInvalidConfigOnce(configPath, `rules.${ruleId}.${key} must be an array of strings`);
+    warn(`rules.${ruleId}.${key} must be an array of strings`);
 
     return { list: [], invalid: true };
   }
@@ -266,10 +274,7 @@ function parseRulePolicyList(
   }
   if (list.length === 0) {
     if (value.length > 0) {
-      warnInvalidConfigOnce(
-        configPath,
-        `rules.${ruleId}.${key} must contain at least one non-empty string`,
-      );
+      warn(`rules.${ruleId}.${key} must contain at least one non-empty string`);
 
       return { list: [], invalid: true };
     }
@@ -280,96 +285,76 @@ function parseRulePolicyList(
   return { list, invalid: false };
 }
 
-function readProjectConfigJson(configPath: string): LspBoundaryValue {
-  try {
-    const text = fs.readFileSync(configPath, "utf-8");
-    const parsed: LspBoundaryValue = JSON.parse(text);
-    return parsed;
-  } catch (error) {
-    warnInvalidConfigOnce(
-      configPath,
-      error instanceof Error ? error.message : "failed to parse JSON",
-    );
-    return undefined;
-  }
-}
-
 function parseRulePolicies(
-  configPath: string,
+  warn: WarnConfig,
   ruleId: string,
   r: Record<string, LspBoundaryValue>,
   entry: PiLensProjectRuleConfig,
 ): void {
   if ("disable" in r) {
-    const parsed = parseRulePolicyList(configPath, ruleId, "disable", r.disable);
+    const parsed = parseRulePolicyList(warn, ruleId, "disable", r.disable);
     if (!parsed.invalid && parsed.list.length > 0) entry.disable = parsed.list;
   }
   if ("select" in r) {
-    const parsed = parseRulePolicyList(configPath, ruleId, "select", r.select);
+    const parsed = parseRulePolicyList(warn, ruleId, "select", r.select);
     if (!parsed.invalid && parsed.list.length > 0) entry.select = parsed.list;
   }
 }
 
 function parseProjectRule(
-  configPath: string,
+  warn: WarnConfig,
   ruleId: string,
   ruleCfg: LspBoundaryValue,
 ): PiLensProjectRuleConfig | undefined {
   if (!isConfigSection(ruleCfg)) {
-    warnInvalidConfigOnce(
-      configPath,
-      `rules.${ruleId} must be an object with threshold, disable, or select; ignored`,
-    );
+    warn(`rules.${ruleId} must be an object with threshold, disable, or select; ignored`);
     return undefined;
   }
   const entry: PiLensProjectRuleConfig = {};
   if (isPositiveFinite(ruleCfg.threshold)) {
     entry.threshold = ruleCfg.threshold;
   } else if ("threshold" in ruleCfg) {
-    warnInvalidConfigOnce(configPath, `rules.${ruleId}.threshold must be a positive finite number`);
+    warn(`rules.${ruleId}.threshold must be a positive finite number`);
   }
-  parseRulePolicies(configPath, ruleId, ruleCfg, entry);
+  parseRulePolicies(warn, ruleId, ruleCfg, entry);
   if (entry.threshold !== undefined || entry.disable || entry.select) return entry;
   if (!("threshold" in ruleCfg) && !("disable" in ruleCfg) && !("select" in ruleCfg)) {
-    warnInvalidConfigOnce(
-      configPath,
-      `rules.${ruleId} has no recognized setting (threshold, disable, select); ignored`,
-    );
+    warn(`rules.${ruleId} has no recognized setting (threshold, disable, select); ignored`);
   }
   return undefined;
 }
 
 function parseProjectRules(
-  configPath: string,
+  warn: WarnConfig,
   rulesValue: LspBoundaryValue,
 ): PiLensProjectConfig["rules"] {
   const rules: PiLensProjectConfig["rules"] = {};
   if (!isConfigSection(rulesValue)) return rules;
   for (const [ruleId, ruleCfg] of Object.entries(rulesValue)) {
-    const entry = parseProjectRule(configPath, ruleId, ruleCfg);
+    const entry = parseProjectRule(warn, ruleId, ruleCfg);
     if (entry) rules[ruleId] = entry;
   }
   return rules;
 }
 
 function parseMaxProjectFiles(
-  configPath: string,
+  warn: WarnConfig,
   configured: boolean,
   value: LspBoundaryValue,
 ): number | undefined {
   if (!configured) return undefined;
   if (isPositiveFinite(value)) return value;
-  warnInvalidConfigOnce(configPath, "maxProjectFiles must be a positive finite number");
+  warn("maxProjectFiles must be a positive finite number");
   return undefined;
 }
 
 function parseReviewGraphConfig(
-  configPath: string,
+  warn: WarnConfig,
   value: LspBoundaryValue,
 ): PiLensProjectReviewGraphConfig | undefined {
   if (value === undefined) return undefined;
   if (!isConfigSection(value)) {
-    warnInvalidConfigOnce(configPath, "reviewGraph must be an object");
+    warn("reviewGraph must be an object");
     return undefined;
   }
   if (!("maxFiles" in value)) return undefined;
@@ -382,11 +367,11 @@ function parseReviewGraphConfig(
       ),
     };
   }
-  warnInvalidConfigOnce(configPath, "reviewGraph.maxFiles must be a positive finite number");
+  warn("reviewGraph.maxFiles must be a positive finite number");
   return undefined;
 }
 
-function warnUnrecognizedProjectKeys(configPath: string, keys: readonly string[]): void {
+function warnUnrecognizedProjectKeys(warn: WarnConfig, keys: readonly string[]): void {
   const knownProjectKeys = new Set<string>([
     ...PROJECT_OWN_CONFIG_KEYS,
     ...flagConfigSectionKeys(PROJECT_SCOPED_LENS_FLAGS),
@@ -400,13 +385,11 @@ function warnUnrecognizedProjectKeys(configPath: string, keys: readonly string[]
   for (const key of keys) {
     if (knownProjectKeys.has(key)) continue;
     if (globalScopeOnlyKeys.has(key)) {
-      warnInvalidConfigOnce(
-        configPath,
+      warn(
         `"${key}" is a global-only choco-pi-lsp setting and is not honored in a project .choco-pi-lsp.json (set it in ~/.choco-pi-lsp/config.json or pass the matching CLI flag); ignored`,
       );
     } else {
-      warnInvalidConfigOnce(
-        configPath,
+      warn(
         `unknown key "${key}" is not a recognized choco-pi-lsp setting (check for a typo); ignored`,
       );
     }
@@ -424,13 +407,13 @@ function readMutationSection(section: LspDictionaryValue): PiLensProjectMutation
 }
 
 function parseProjectMutations(
-  configPath: string,
+  warn: WarnConfig,
   raw: Record<string, LspDictionaryValue>,
 ): ProjectMutationSections {
   const sections: Record<string, LspDictionaryValue> = {};
   for (const spec of PROJECT_SCOPED_LENS_FLAGS) {
     assignFlagConfigSection(raw, sections, spec.configKey, (reason) => {
-      warnInvalidConfigOnce(configPath, reason);
+      warn(reason);
     });
   }
   const parsed: ProjectMutationSections = {};
@@ -445,25 +428,50 @@ function parseProjectMutations(
   return parsed;
 }
 
-function parseConfigFile(configPath: string): PiLensProjectConfig {
-  const raw = readProjectConfigJson(configPath);
+function parseProjectConfigText(
+  configPath: string,
+  text: ProjectLensConfigText,
+): ParsedProjectLensConfig {
+  const warnings: string[] = [];
+  const warn: WarnConfig = (reason) => {
+    warnings.push(reason);
+  };
+  return { config: parseProjectConfigBody(configPath, text, warn), warnings };
+}
+
+function parseConfigJson(text: ProjectLensConfigText, warn: WarnConfig): LspBoundaryValue {
+  if (!text.ok) {
+    warn(text.reason);
+    return undefined;
+  }
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(text.text);
+    return parsed;
+  } catch (error) {
+    warn(error instanceof Error ? error.message : "failed to parse JSON");
+    return undefined;
+  }
+}
+
+function parseProjectConfigBody(
+  configPath: string,
+  text: ProjectLensConfigText,
+  warn: WarnConfig,
+): PiLensProjectConfig {
+  const raw = parseConfigJson(text, warn);
   if (raw === undefined) return EMPTY_PROJECT_CONFIG;
   if (!isConfigSection(raw)) {
-    warnInvalidConfigOnce(configPath, "top-level value must be an object");
+    warn("top-level value must be an object");
     return EMPTY_PROJECT_CONFIG;
   }
 
   const obj = raw;
   const ignore = isListInput(obj.ignore) ? obj.ignore.filter((p) => isString(p)) : [];
-  const mutations = parseProjectMutations(configPath, obj);
-  const rules = parseProjectRules(configPath, obj.rules);
-  const maxProjectFiles = parseMaxProjectFiles(
-    configPath,
-    "maxProjectFiles" in obj,
-    obj.maxProjectFiles,
-  );
-  const reviewGraph = parseReviewGraphConfig(configPath, obj.reviewGraph);
-  warnUnrecognizedProjectKeys(configPath, Object.keys(obj));
+  const mutations = parseProjectMutations(warn, obj);
+  const rules = parseProjectRules(warn, obj.rules);
+  const maxProjectFiles = parseMaxProjectFiles(warn, "maxProjectFiles" in obj, obj.maxProjectFiles);
+  const reviewGraph = parseReviewGraphConfig(warn, obj.reviewGraph);
+  warnUnrecognizedProjectKeys(warn, Object.keys(obj));
 
   return {
     ignore,

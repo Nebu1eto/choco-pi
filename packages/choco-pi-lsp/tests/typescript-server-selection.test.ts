@@ -4,12 +4,53 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  detectMuslLibc,
+  type LibcDiagnosticReport,
+  type LinuxLibcProbes,
   resolveTsrsPlatformPackageName,
   resolveTypeScriptProtocolLaunch,
 } from "../clients/lsp/typescript-launch.ts";
 
 const TSRS_VERSION = "7.1.0-beta.tsrs9";
 const EXE_NAME = process.platform === "win32" ? "tsrs.exe" : "tsrs";
+const GLIBC_REPORT: LibcDiagnosticReport = {
+  header: { glibcVersionRuntime: "2.39" },
+  sharedObjects: ["/lib/libc.so.6"],
+};
+const MUSL_REPORT: LibcDiagnosticReport = {
+  header: {},
+  sharedObjects: ["/lib/ld-musl-x86_64.so.1"],
+};
+
+interface LibcProbeScenario {
+  lddScript?: string;
+  report?: LibcDiagnosticReport;
+  lddVersionOutput: string;
+}
+
+interface ScriptedLibcProbes {
+  probes: LinuxLibcProbes;
+  calls: string[];
+}
+
+function scriptedLibcProbes(scenario: LibcProbeScenario): ScriptedLibcProbes {
+  const calls: string[] = [];
+  const probes: LinuxLibcProbes = {
+    readLddScript: () => {
+      calls.push("ldd-script");
+      return Promise.resolve(scenario.lddScript);
+    },
+    readDiagnosticReport: () => {
+      calls.push("report");
+      return scenario.report;
+    },
+    readLddVersionOutput: () => {
+      calls.push("ldd-version");
+      return Promise.resolve(scenario.lddVersionOutput);
+    },
+  };
+  return { probes, calls };
+}
 
 async function makeFixtureRoot(t: test.TestContext): Promise<string> {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "choco-pi-ts-server-")));
@@ -145,4 +186,41 @@ test("a TSRS_BINARY override naming a directory falls through to native TypeScri
 
   assert.equal(launch?.backend, "tsc");
   assert.equal(launch?.command, tsc);
+});
+
+test("a glibc runtime in the Node diagnostic report decides gnu before the ldd --version probe", async () => {
+  const { probes, calls } = scriptedLibcProbes({
+    report: GLIBC_REPORT,
+    lddVersionOutput: "musl libc (x86_64)",
+  });
+
+  assert.equal(await detectMuslLibc(probes), false);
+  assert.deepEqual(calls, ["ldd-script", "report"]);
+});
+
+test("musl shared objects in the Node diagnostic report decide musl when no ldd exists", async () => {
+  const { probes } = scriptedLibcProbes({ report: MUSL_REPORT, lddVersionOutput: "" });
+
+  assert.equal(await detectMuslLibc(probes), true);
+});
+
+test("the /usr/bin/ldd script decides libc before the diagnostic report", async () => {
+  const { probes, calls } = scriptedLibcProbes({
+    lddScript: '#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list "$@"\n',
+    report: GLIBC_REPORT,
+    lddVersionOutput: "",
+  });
+
+  assert.equal(await detectMuslLibc(probes), true);
+  assert.deepEqual(calls, ["ldd-script"]);
+});
+
+test("ldd --version reporting musl decides when the diagnostic report has no libc evidence", async () => {
+  const { probes, calls } = scriptedLibcProbes({
+    report: { header: {}, sharedObjects: [] },
+    lddVersionOutput: "musl libc (x86_64)\nVersion 1.2.5",
+  });
+
+  assert.equal(await detectMuslLibc(probes), true);
+  assert.deepEqual(calls, ["ldd-script", "report", "ldd-version"]);
 });

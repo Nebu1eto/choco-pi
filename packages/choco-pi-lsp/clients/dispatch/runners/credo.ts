@@ -97,7 +97,7 @@ const credoRunner: RunnerDefinition = {
       cwd,
     });
 
-    if (result.status === null || result.status > 1) {
+    if (result.status === null || result.error !== undefined) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 

@@ -13,7 +13,7 @@ import {
   isHarmlessAgentBrowserInspectionCommand,
   looksLikeDirectAgentBrowserBash,
 } from "../bash-guard.ts";
-import { loadAgentBrowserConfigSync } from "../config.ts";
+import { loadAgentBrowserConfig } from "../config.ts";
 import { cleanupManagedSessionRestoreConfig } from "../managed-session-restore.ts";
 import type { AllowedDomainsPolicy } from "../navigation-policy.ts";
 import type { TraceOwner } from "../orchestration/browser-run/index.ts";
@@ -59,34 +59,44 @@ import {
   type ExtensionRuntimeState,
 } from "./state.ts";
 
+async function registerSessionWebSearchTool(
+  state: ExtensionRuntimeState,
+  ctx: ExtensionContext,
+  cwd: string,
+  isCurrentGeneration: () => boolean,
+): Promise<void> {
+  const configState = await loadAgentBrowserConfig({
+    cwd,
+    includeProjectConfig: shouldIncludeProjectConfig(ctx),
+  });
+  if (isCurrentGeneration()) registerWebSearchToolIfAvailable(state, configState);
+}
+
 async function handleSessionStart(
   state: ExtensionRuntimeState,
   ctx: ExtensionContext,
 ): Promise<void> {
   state.branchRestoreGeneration += 1;
   const restoreGeneration = state.branchRestoreGeneration;
+  const isCurrentGeneration = () => restoreGeneration === state.branchRestoreGeneration;
   const snapshot = captureSessionBranch(ctx);
   const restored = restoreBranchBackedState(state, snapshot, { resetRuntimeOwnership: true });
   state.electronChildProcesses = new Map<string, ChildProcess>();
-  registerWebSearchToolIfAvailable(
-    state,
-    loadAgentBrowserConfigSync({
-      cwd: snapshot.cwd,
-      includeProjectConfig: shouldIncludeProjectConfig(ctx),
-    }),
-  );
-  await state.artifactExecutionQueue.run(() =>
-    state.managedSessionExecutionQueue.run(() =>
-      restoreGeneration === state.branchRestoreGeneration
-        ? recoverScriptSessionLeasesWithinQueue(
-            state,
-            restored.branch,
-            restored.cwd,
-            () => restoreGeneration === state.branchRestoreGeneration,
-          )
-        : Promise.resolve(),
+  await Promise.all([
+    registerSessionWebSearchTool(state, ctx, snapshot.cwd, isCurrentGeneration),
+    state.artifactExecutionQueue.run(() =>
+      state.managedSessionExecutionQueue.run(() =>
+        isCurrentGeneration()
+          ? recoverScriptSessionLeasesWithinQueue(
+              state,
+              restored.branch,
+              restored.cwd,
+              isCurrentGeneration,
+            )
+          : Promise.resolve(),
+      ),
     ),
-  );
+  ]);
 }
 
 async function handleSessionTree(
@@ -255,8 +265,8 @@ async function handleSessionShutdown(
   await cleanupSecureTempArtifacts({ preservePaths: preservedElectronProfileDirs });
 }
 
-function buildProjectConfigGuidance(ctx: ExtensionContext): string {
-  const runtimeConfig = loadAgentBrowserConfigSync({
+async function buildProjectConfigGuidance(ctx: ExtensionContext): Promise<string> {
+  const runtimeConfig = await loadAgentBrowserConfig({
     cwd: ctx.cwd,
     includeProjectConfig: shouldIncludeProjectConfig(ctx),
   });
@@ -272,10 +282,10 @@ function buildProjectConfigGuidance(ctx: ExtensionContext): string {
   return `\n\nProject agent_browser config guidance:\n${browserGuidance.map((line) => `- ${line}`).join("\n")}`;
 }
 
-function handleBeforeAgentStart(
+async function handleBeforeAgentStart(
   event: BeforeAgentStartEvent,
   ctx: ExtensionContext,
-): BeforeAgentStartEventResult | undefined {
+): Promise<BeforeAgentStartEventResult | undefined> {
   const prompt =
     event.messageType === "user"
       ? event.prompt
@@ -283,8 +293,10 @@ function handleBeforeAgentStart(
   if (!shouldAppendBrowserSystemPrompt(prompt)) {
     return undefined;
   }
+  const { systemPrompt } = event;
+  const projectConfigGuidance = await buildProjectConfigGuidance(ctx);
   return {
-    systemPrompt: `${event.systemPrompt}\n\n${PROJECT_RULE_PROMPT}${buildProjectConfigGuidance(ctx)}`,
+    systemPrompt: `${systemPrompt}\n\n${PROJECT_RULE_PROMPT}${projectConfigGuidance}`,
   };
 }
 

@@ -63,6 +63,7 @@ import {
 } from "./shared.ts";
 import type { LazyToolRegistration } from "./tool-registrations.ts";
 import { readObjectProperty } from "../clients/runtime-guards.ts";
+import { loadProjectLensConfig } from "../clients/project-lsp-config.ts";
 
 type SessionStartCtx = Parameters<Parameters<ExtensionActivation["pi"]["on"]>[1]>[1];
 
@@ -177,6 +178,8 @@ async function runSessionStartHandler(
   } catch (cfgErr) {
     dbg(`lsp config init failed: ${String(cfgErr)}`);
   }
+  if (!start.isOwner()) return;
+  await loadProjectLensConfig(start.cwd);
   if (!start.isOwner()) return;
 
   const bootstrapClientsStartedAt = Date.now();

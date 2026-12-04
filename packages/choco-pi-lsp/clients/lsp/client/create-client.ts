@@ -38,6 +38,7 @@ import { safeSendNotification, safeSendRequest } from "./transport.ts";
 import type { LSPClientInfo, LSPClientState } from "./types.ts";
 
 const MAX_STDERR_LINES = 100;
+const MAX_STDERR_CHUNK_CHARS = 4096;
 const STARTUP_STDERR_CAPTURE_LIMIT = 4096;
 const FAILED_INITIALIZE_FORCE_KILL_DELAY_MS = 2000;
 
@@ -96,7 +97,10 @@ export async function createLSPClient(options: {
   setupConnectionLifecycle(state, startup.recentStderr);
 
   const rawInitResult = await sendInitialize(state, startup, initialization, initializeTimeoutMs);
-  if (rawInitResult === undefined) throw initializationFailure(state, startup.state);
+  if (rawInitResult === undefined) {
+    startup.stopCapturingStderr();
+    throw initializationFailure(state, startup.state);
+  }
   applyServerCapabilities(state, rawInitResult);
   await announceInitialized(connection, initialization);
 
@@ -124,10 +128,11 @@ function watchStartup(lspProcess: LSPProcess): StartupWatch {
   };
   const stderrRing: string[] = [];
   const onStderr = (chunk: Buffer | string): void => {
-    stderrRing.push(chunk.toString());
+    const text = chunk.toString();
+    stderrRing.push(text.slice(-MAX_STDERR_CHUNK_CHARS));
     if (stderrRing.length > MAX_STDERR_LINES) stderrRing.shift();
     if (startupState.stderr.length < STARTUP_STDERR_CAPTURE_LIMIT) {
-      startupState.stderr += chunk.toString();
+      startupState.stderr += text;
     }
   };
   lspProcess.stderr.on("data", onStderr);
@@ -229,10 +234,9 @@ async function sendInitialize(
       initializeTimeoutMs,
     );
   } catch (err) {
+    startup.stopCapturingStderr();
     abandonUninitializedServer(state.lspProcess);
     throw err;
-  } finally {
-    startup.stopCapturingStderr();
   }
 }
 

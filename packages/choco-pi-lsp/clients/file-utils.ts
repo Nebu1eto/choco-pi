@@ -6,12 +6,13 @@ import { collectTrackedFiles, getTrackedFilesSnapshot } from "./git-tracked-igno
 import { getGlobalIgnorePatterns, getPiLensGlobalConfigPath } from "./lsp-config.ts";
 import { normalizeEphemeralMapKey, normalizeFilePath } from "./path-utils.ts";
 import {
-  findPiLensConfigInDir,
   findPiLensProjectConfig,
-  loadPiLensConfigInDir,
   loadPiLensProjectConfig,
+  projectLensConfigFromText,
+  type ProjectLensConfigText,
 } from "./project-lsp-config.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
+import { findPiLensConfigMarkerInDir } from "./workspace-topology.ts";
 
 export function getProjectDataDir(cwd: string): string {
   const localProjectDir = path.join(cwd, ".choco-pi-lsp");
@@ -220,6 +221,18 @@ export function readGitignorePatterns(
   }
 }
 
+function readNestedLensIgnore(configPath: string): string[] {
+  return projectLensConfigFromText(configPath, readNestedLensConfigText(configPath)).ignore;
+}
+
+function readNestedLensConfigText(configPath: string): ProjectLensConfigText {
+  try {
+    return { ok: true, text: fs.readFileSync(configPath, "utf-8") };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "failed to read file" };
+  }
+}
+
 function ancestorDirsBetween(rootDir: string, targetDir: string): string[] {
   const relative = path.relative(rootDir, targetDir);
   if (relative.startsWith("..") || path.isAbsolute(relative)) return [];
@@ -249,7 +262,7 @@ function nestedPatternLoader(
   return (dir) => {
     if (dir === resolvedRoot) return patterns;
     const gitignoreSig = gitignoreSignature(dir);
-    const pilensInfo = findPiLensConfigInDir(dir);
+    const pilensInfo = findPiLensConfigMarkerInDir(dir);
     const pilensMtime = pilensInfo?.mtimeMs ?? -1;
     const pilensSize = pilensInfo?.size ?? -1;
     const cached = nestedCache.get(dir);
@@ -261,10 +274,10 @@ function nestedPatternLoader(
     ) {
       return cached.patterns;
     }
-    const nestedConfig = loadPiLensConfigInDir(dir);
+    const nestedIgnore = pilensInfo ? readNestedLensIgnore(pilensInfo.path) : [];
     const nextPatterns = [
       ...readGitignorePatterns(dir),
-      ...parseGitignoreContent(nestedConfig.ignore.join("\n"), "pilens"),
+      ...parseGitignoreContent(nestedIgnore.join("\n"), "pilens"),
     ];
     nestedCache.set(dir, {
       gitignoreMtimeMs: gitignoreSig.mtimeMs,
@@ -430,7 +443,7 @@ export function getProjectIgnoreMatcher(rootDir: string): ProjectIgnoreMatcher {
     return cached.matcher;
   }
 
-  const projectConfig = loadPiLensProjectConfig(resolvedRoot, lensConfig.info);
+  const projectConfig = loadPiLensProjectConfig(resolvedRoot);
   const matcher = createProjectIgnoreMatcher(
     resolvedRoot,
     projectConfig.ignore,

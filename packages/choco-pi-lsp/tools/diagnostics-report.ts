@@ -19,7 +19,7 @@ import { applyInlineSuppressions } from "../clients/dispatch/inline-suppressions
 import { gateFindingsByPathFreshness } from "../clients/advisory-provenance.ts";
 import { normalizeRuleId } from "../clients/dispatch/rule-id-normalize.ts";
 import { applyRulePolicy, rulePolicyMapFromConfig } from "../clients/dispatch/rule-policy.ts";
-import { loadPiLensProjectConfig } from "../clients/project-lsp-config.ts";
+import { loadPiLensProjectConfig, loadProjectLensConfig } from "../clients/project-lsp-config.ts";
 import { renderDiagnosticsReportResult } from "./diagnostics-report-render.ts";
 import { combineAbortSignals } from "../clients/deadline-utils.ts";
 import { getProjectIgnoreMatcher } from "../clients/file-utils.ts";
@@ -378,6 +378,7 @@ export function createLensDiagnosticsTool(
 
       await flushPending();
       const staleDropped = await reconcileStaleWidgetFiles();
+      await loadProjectLensConfig(cwd);
 
       if (request.mode === "all") {
         return reportAllMode({

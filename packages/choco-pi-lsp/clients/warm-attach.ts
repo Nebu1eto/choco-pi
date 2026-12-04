@@ -1,5 +1,5 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
 import { type InstanceEntry, readInstanceRegistry } from "./instance-registry.ts";
@@ -10,7 +10,6 @@ import { loadLspService } from "./lsp-lazy.ts";
 import {
   contentHash,
   createWarmIpcLineReader,
-  diagnosticsIpcPathForCwd,
   isWarmLspRequest,
   requestWarmCodeActions,
   requestWarmDiagnostics,
@@ -23,18 +22,20 @@ import {
   WARM_CODE_ACTION_LOOKUP_LIMIT,
   WARM_DIAGNOSTICS_SCHEMA_VERSION,
 } from "./mcp/ipc.ts";
+import { diagnosticsIpcEndpoint, preparePrivateSocketDirectory } from "./mcp/warm-socket-path.ts";
 import { normalizeFilePath } from "./path-utils.ts";
 import type { LspBoundaryValue } from "./runtime-guards.ts";
 
 interface AttachState {
   cwd?: string;
+  generation: number;
   incumbentPid?: number;
   local: boolean;
   server?: net.Server;
   servedDiagnosticHashes: Map<string, string>;
 }
 
-const state: AttachState = { local: true, servedDiagnosticHashes: new Map() };
+const state: AttachState = { generation: 0, local: true, servedDiagnosticHashes: new Map() };
 
 function record(
   event: string,
@@ -177,14 +178,7 @@ async function serveRequest(
   return serveDiagnostics(req);
 }
 
-function startServer(cwd: string): void {
-  state.server?.close();
-  const endpoint = diagnosticsIpcPathForCwd(cwd, process.pid);
-  if (process.platform !== "win32") {
-    try {
-      fs.unlinkSync(endpoint);
-    } catch {}
-  }
+function createWarmServer(cwd: string): net.Server {
   const server = net.createServer((socket) => {
     socket.setEncoding("utf8");
     socket.on(
@@ -207,28 +201,54 @@ function startServer(cwd: string): void {
   server.on("error", (error) => {
     record("listener-error", cwd, String(error));
   });
-  server.listen(endpoint);
+  return server;
+}
+
+async function listenForWarmRequests(cwd: string, generation: number): Promise<void> {
+  state.server?.close();
+  state.server = undefined;
+  const endpoint = diagnosticsIpcEndpoint(cwd, process.pid);
+  if (endpoint.privateDirectory !== undefined) {
+    const trusted = await preparePrivateSocketDirectory(endpoint.privateDirectory);
+    if (generation !== state.generation) return;
+    if (!trusted) {
+      record("listener-error", cwd, "untrusted-socket-directory");
+      return;
+    }
+  }
+  if (process.platform !== "win32") {
+    await fs.unlink(endpoint.path).catch(() => undefined);
+    if (generation !== state.generation) return;
+  }
+  const server = createWarmServer(cwd);
+  server.listen(endpoint.path);
   server.unref();
   state.server = server;
 }
 
 export async function configureWarmAttach(cwd: string): Promise<void> {
-  state.cwd = path.resolve(cwd);
+  state.generation += 1;
+  const generation = state.generation;
+  const resolvedCwd = path.resolve(cwd);
+  state.cwd = resolvedCwd;
   state.incumbentPid = undefined;
   state.local = true;
   if (process.env.CHOCO_PI_LSP_WARM_ATTACH !== "1") {
-    record("disabled", state.cwd, "opt-in-not-enabled");
+    record("disabled", resolvedCwd, "opt-in-not-enabled");
     return;
   }
-  startServer(state.cwd);
-  const incumbent = selectWarmAttachIncumbent(await readInstanceRegistry(), state.cwd);
+  await listenForWarmRequests(resolvedCwd, generation);
+  if (generation !== state.generation) return;
+  const registry = await readInstanceRegistry();
+  if (generation !== state.generation) return;
+  const incumbent = selectWarmAttachIncumbent(registry, resolvedCwd);
   if (!incumbent) {
-    record("local", state.cwd, "no-live-incumbent");
+    record("local", resolvedCwd, "no-live-incumbent");
     return;
   }
   state.incumbentPid = incumbent.pid;
   state.local = false;
-  record("attached", state.cwd, undefined, incumbent.pid);
+  record("attached", resolvedCwd, undefined, incumbent.pid);
 }
 
 export async function tryWarmAttachedDiagnostics(
@@ -295,6 +315,7 @@ function promoteToLocal(reason: string): void {
 }
 
 export function _resetWarmAttachForTests(): void {
+  state.generation += 1;
   state.server?.close();
   state.server = undefined;
   state.cwd = undefined;

@@ -307,9 +307,11 @@ function createPrepareScope(options: BrowserRunOptions): PrepareScope {
   };
 }
 
-function checkRawManagedStateAccess(scope: PrepareScope): PrepareBrowserRunResult | undefined {
+async function checkRawManagedStateAccess(
+  scope: PrepareScope,
+): Promise<PrepareBrowserRunResult | undefined> {
   const { redactedArgs } = scope.fields;
-  const rawManagedStateAccessError = getManagedSessionStateAccessValidationError({
+  const rawManagedStateAccessError = await getManagedSessionStateAccessValidationError({
     args: scope.runtimeToolArgs,
     cwd: scope.options.cwd,
     parentEnv: scope.agentBrowserProcessEnv,
@@ -420,7 +422,7 @@ export async function prepareBrowserRun(
   options: BrowserRunOptions,
 ): Promise<PrepareBrowserRunResult> {
   const scope = createPrepareScope(options);
-  const accessFailure = checkRawManagedStateAccess(scope);
+  const accessFailure = await checkRawManagedStateAccess(scope);
   if (accessFailure) return accessFailure;
   const launchFailure = await launchElectronForRun(scope);
   if (launchFailure) return launchFailure;

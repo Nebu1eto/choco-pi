@@ -670,12 +670,12 @@ export function getManagedSessionResultingPageState(options: {
   return { ...state, pageTargetMayHaveChanged };
 }
 
-export function getCallerOwnedSessionLivePageVerificationRequirement(options: {
+export async function getCallerOwnedSessionLivePageVerificationRequirement(options: {
   args: string[];
   cwd: string;
   stdin?: string;
   trustedFirstBatchTabSelection?: boolean;
-}): string | undefined {
+}): Promise<string | undefined> {
   const descriptor = parseArgvDescriptor(options.args);
   if (!needsManagedSession(descriptor)) return undefined;
   if (
@@ -686,7 +686,7 @@ export function getCallerOwnedSessionLivePageVerificationRequirement(options: {
     )
   )
     return undefined;
-  const validationError = getManagedSessionStateAccessValidationError({
+  const validationError = await getManagedSessionStateAccessValidationError({
     args: options.args,
     cwd: options.cwd,
     env: {},
@@ -790,16 +790,16 @@ function normalizeBatchArgumentError(error: string): string {
   return UNSAFE_BATCH_ARGUMENT_MESSAGE;
 }
 
-function getBatchStepValidationError(
+async function getBatchStepValidationError(
   options: ManagedSessionStateAccessOptions,
   step: string[],
   possibleStates: PossibleBatchPageState[],
   trustedBatchTabSelection: boolean,
-): string | undefined {
+): Promise<string | undefined> {
   let directError: string | undefined;
   let failedNavigationHazard = false;
   for (const state of possibleStates) {
-    const error = getManagedSessionStateAccessValidationError({
+    const error = await getManagedSessionStateAccessValidationError({
       ...options,
       args: step,
       currentPageUrl: state.currentPageUrl,
@@ -848,9 +848,9 @@ function advancePossibleBatchPageStates(
   return nextStates;
 }
 
-function getBatchStateAccessValidationError(
+async function getBatchStateAccessValidationError(
   options: ManagedSessionStateAccessOptions,
-): string | undefined {
+): Promise<string | undefined> {
   const batch = getBatchCommandSteps(options.args, options.stdin);
   if (batch.error) return normalizeBatchArgumentError(batch.error);
   const bailOnFirstError = batchBailsOnFirstError(options.args);
@@ -863,7 +863,7 @@ function getBatchStateAccessValidationError(
   ];
   for (const [index, step] of batch.steps.entries()) {
     const trustedBatchTabSelection = options.trustedFirstBatchTabSelection === true && index === 0;
-    const stepError = getBatchStepValidationError(
+    const stepError = await getBatchStepValidationError(
       options,
       step,
       possibleStates,
@@ -897,11 +897,11 @@ function blocksGlobalStateCommand(descriptor: ArgvDescriptor): boolean {
   );
 }
 
-function getRestoreKeyReferenceValidationError(
+async function getRestoreKeyReferenceValidationError(
   options: ManagedSessionStateAccessOptions,
   effectiveEnv: NodeJS.ProcessEnv,
   descriptor: ArgvDescriptor,
-): string | undefined {
+): Promise<string | undefined> {
   const referencedValues = [
     ...getReferencedValues(options.args, options.cwd, effectiveEnv),
     ...(options.stdin ? [options.stdin] : []),
@@ -911,7 +911,10 @@ function getRestoreKeyReferenceValidationError(
   const { command, subcommand } = descriptor.commandInfo;
   if (command === "state" && ["rename", "save"].includes(subcommand ?? ""))
     return BLOCKED_GLOBAL_STATE_MESSAGE;
-  if (!hasManagedSessionRestoreProjectIdentity(options.cwd) || !options.managedSessionRestoreKey)
+  if (
+    !(await hasManagedSessionRestoreProjectIdentity(options.cwd)) ||
+    !options.managedSessionRestoreKey
+  )
     return BLOCKED_GLOBAL_STATE_MESSAGE;
   const currentKey = options.managedSessionRestoreKey.toLowerCase();
   return referencedKeys.every((key) => key === currentKey)
@@ -919,9 +922,9 @@ function getRestoreKeyReferenceValidationError(
     : BLOCKED_GLOBAL_STATE_MESSAGE;
 }
 
-export function getManagedSessionStateAccessValidationError(
+export async function getManagedSessionStateAccessValidationError(
   options: ManagedSessionStateAccessOptions,
-): string | undefined {
+): Promise<string | undefined> {
   const effectiveEnv = {
     ...(options.parentEnv ?? getAgentBrowserProcessEnvironment()),
     ...options.env,
@@ -936,7 +939,7 @@ export function getManagedSessionStateAccessValidationError(
   )
     return UPSTREAM_CONFIG_MESSAGE;
   const isBatch = command === "batch";
-  const batchError = isBatch ? getBatchStateAccessValidationError(options) : undefined;
+  const batchError = isBatch ? await getBatchStateAccessValidationError(options) : undefined;
   if (batchError) return batchError;
   const browserFileError = getManagedBrowserFileAccessValidationError({
     allowUnverifiedPageTransitions: options.allowUnverifiedPageTransitions,

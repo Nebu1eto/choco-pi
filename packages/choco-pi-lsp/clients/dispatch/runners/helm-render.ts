@@ -5,7 +5,7 @@ import { bool, obj, opt, compile } from "@earendil-works/pi-schema";
 import { logLatency } from "../../latency-logger.ts";
 import { PathKeyedMap } from "../../path-keyed-map.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
-import { loadPiLensProjectConfig } from "../../project-lsp-config.ts";
+import { loadPiLensProjectConfig, loadProjectLensConfig } from "../../project-lsp-config.ts";
 import { getProjectTrustState, projectTrustDenialReason } from "../../project-trust.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { findNearestDirWithMarker } from "../../workspace-topology.ts";
@@ -564,6 +564,7 @@ const helmRenderRunner: RunnerDefinition = {
     const cwd = ctx.cwd || process.cwd();
     const workspaceRoot = path.resolve(ctx.projectRoot ?? cwd);
 
+    await loadProjectLensConfig(workspaceRoot);
     if (!isHelmRenderEnabled(workspaceRoot)) return SKIPPED;
 
     const startDir = path.dirname(path.resolve(ctx.filePath));

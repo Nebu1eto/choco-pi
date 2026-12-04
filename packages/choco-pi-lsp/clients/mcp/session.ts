@@ -22,6 +22,7 @@ import { RuntimeCoordinator } from "../runtime-coordinator.ts";
 import { handleSessionStart } from "../runtime-session.ts";
 import { handleTurnEnd } from "../runtime-turn.ts";
 import { createMcpHost } from "./host-shim.ts";
+import { loadProjectLensConfig } from "../project-lsp-config.ts";
 
 interface McpSessionContext {
   runtime: RuntimeCoordinator;
@@ -76,6 +77,7 @@ export interface SessionStartOutcome {
 
 export async function runSessionStart(cwd: string): Promise<SessionStartOutcome> {
   const ctx = await getMcpSessionContext();
+  await loadProjectLensConfig(cwd);
   const host = createMcpHost(undefined, cwd);
 
   await handleSessionStart({
@@ -203,6 +205,7 @@ async function runTurnEndNow(
   deferredDelivery = false,
 ): Promise<TurnEndTransaction> {
   const ctx = await getMcpSessionContext();
+  await loadProjectLensConfig(cwd);
   const host = createMcpHost(undefined, cwd);
 
   let registered = 0;

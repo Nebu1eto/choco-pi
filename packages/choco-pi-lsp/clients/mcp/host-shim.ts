@@ -7,13 +7,19 @@ export function createMcpHost(
   projectRoot = process.cwd(),
 ): PiAgentAPI {
   const config = loadPiLensGlobalConfig();
-  const projectConfig = loadPiLensProjectConfig(projectRoot);
   return {
     getFlag(name: string, filePath?: string): boolean | string | undefined {
       if (overrides && Object.hasOwn(overrides, name)) {
         return overrides[name];
       }
-      return resolvePiLensFlag(name, undefined, config, projectConfig, filePath, projectRoot);
+      return resolvePiLensFlag(
+        name,
+        undefined,
+        config,
+        loadPiLensProjectConfig(projectRoot),
+        filePath,
+        projectRoot,
+      );
     },
   };
 }

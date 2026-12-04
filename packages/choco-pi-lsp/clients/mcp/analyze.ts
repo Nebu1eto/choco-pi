@@ -27,6 +27,7 @@ import {
 import { logWordIndex } from "../word-index-logger.ts";
 import { idleEvictionTimersSuspended, registerIdleTimerRelease } from "../idle-timer-release.ts";
 import { createMcpHost } from "./host-shim.ts";
+import { loadProjectLensConfig } from "../project-lsp-config.ts";
 
 const warmGraphFacts = new FactStore();
 
@@ -340,6 +341,7 @@ export async function analyzeFile(
   options: AnalyzeFileOptions = {},
 ): Promise<McpAnalyzeResult> {
   const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(cwd, filePath);
+  await Promise.all([loadProjectLensConfig(path.dirname(absPath)), loadProjectLensConfig(cwd)]);
   const host = createMcpHost({ "no-delta": true, ...options.flags }, cwd);
 
   if (options.warmLsp !== false) {

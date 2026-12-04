@@ -143,7 +143,7 @@ async function captureRuntime(pi: ExtensionAPI): Promise<CapturedRuntime> {
     },
   });
   const runtimeExtension = await import("./lib/runtime-extension.ts");
-  runtimeExtension.default(runtimePi);
+  await runtimeExtension.default(runtimePi);
   if (!tool) throw new Error("agent_browser runtime did not register its tool implementation.");
   for (const eventName of RUNTIME_EVENT_NAMES) {
     if (!handlers[eventName])

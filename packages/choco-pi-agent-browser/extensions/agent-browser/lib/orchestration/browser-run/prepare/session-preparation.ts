@@ -153,7 +153,7 @@ async function inspectLivePage(
   if (options.establishAttachedBrowserSession) return { rejection: request.requirement };
   const liveUrl = await readLivePageUrl(prep, sessionName);
   if (liveUrl === undefined) return { rejection: request.requirement };
-  const livePageValidationError = getManagedSessionStateAccessValidationError({
+  const livePageValidationError = await getManagedSessionStateAccessValidationError({
     args: request.args,
     currentPageUrl: liveUrl,
     cwd: options.cwd,
@@ -220,7 +220,7 @@ async function resolveSemanticVisibleRef(
   )
     await verifyLivePage(prep, {
       args: ["snapshot", "-i"],
-      requirement: getCallerOwnedSessionLivePageVerificationRequirement({
+      requirement: await getCallerOwnedSessionLivePageVerificationRequirement({
         args: ["snapshot", "-i"],
         cwd,
       }),
@@ -290,7 +290,7 @@ async function verifyCommandLivePage(
   const eligible = isLivePageAccessEligible(prep, commandTokens, resolvedSemanticActionRefSnapshot);
   const requirement =
     eligible && !prep.livePageVerified
-      ? getCallerOwnedSessionLivePageVerificationRequirement({
+      ? await getCallerOwnedSessionLivePageVerificationRequirement({
           args: prep.executionPlan.effectiveArgs,
           cwd: prep.scope.options.cwd,
           stdin,

@@ -11,7 +11,7 @@ import { resolveLanguageRootForFile } from "../language-profile.ts";
 import { logLatency } from "../latency-logger.ts";
 import { isSpawnableCommand } from "../installer/index.ts";
 import { normalizeMapKey } from "../path-utils.ts";
-import { loadPiLensProjectConfig } from "../project-lsp-config.ts";
+import { loadPiLensProjectConfig, loadProjectLensConfig } from "../project-lsp-config.ts";
 import { RUNTIME_CONFIG, getRunnerTimeoutFloorMs } from "../runtime-config.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 import { classifyDiagnostic } from "./diagnostic-taxonomy.ts";
@@ -238,6 +238,17 @@ export function createDispatchContext(
       });
     },
   };
+}
+
+export async function loadDispatchProjectConfig(
+  filePath: string,
+  cwd: string,
+  projectRoot?: string,
+): Promise<void> {
+  await Promise.all([
+    loadProjectLensConfig(path.dirname(resolveRunnerPath(cwd, filePath))),
+    loadProjectLensConfig(projectRoot ?? cwd),
+  ]);
 }
 
 function filterDelta<T extends { id: string }>(
@@ -997,6 +1008,7 @@ export async function dispatchLint(
   facts: FactStore,
   registry: RunnerRegistryContract,
 ): Promise<string> {
+  await loadDispatchProjectConfig(filePath, cwd);
   const ctx = createDispatchContext(filePath, cwd, pi, facts, true);
 
   if (!ctx.kind) return "";

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type {
   ExtensionContext,
   ToolResultEvent,
@@ -9,6 +10,7 @@ import { codeModeMutationToolResults } from "../clients/code-mode-tool-results.t
 import { handleToolCall } from "../clients/runtime-tool-call.ts";
 import { agentBehaviorCallbacks, handleToolResult } from "../clients/runtime-tool-result.ts";
 import { isString } from "../clients/runtime-guards.ts";
+import { loadProjectLensConfig } from "../clients/project-lsp-config.ts";
 import { setAmbientAbortSignal } from "../clients/safe-spawn.ts";
 import { logLatency } from "../clients/latency-logger.ts";
 import {
@@ -41,6 +43,15 @@ function logEditResultReceived(dispatchEvent: DispatchedToolResult, index: numbe
 }
 
 type ToolResultOutcome = Awaited<ReturnType<typeof handleToolResult>>;
+
+async function loadEditedFileProjectConfig(
+  dispatchEvent: DispatchedToolResult,
+  cwd: string,
+): Promise<void> {
+  const inputPath = dispatchEvent.input?.path;
+  const startDir = isString(inputPath) ? path.dirname(path.resolve(cwd, inputPath)) : cwd;
+  await loadProjectLensConfig(startDir);
+}
 
 interface NestedToolResults {
   outerResult: ToolResultOutcome;
@@ -76,6 +87,7 @@ async function dispatchToolResults(
   };
   for (const [index, dispatchEvent] of dispatchEvents.entries()) {
     logEditResultReceived(dispatchEvent, index);
+    await loadEditedFileProjectConfig(dispatchEvent, ctx.cwd);
     const result = await handleToolResult({
       event: dispatchEvent,
       getFlag: (name: string, filePath?: string) => getLensFlag(name, filePath),

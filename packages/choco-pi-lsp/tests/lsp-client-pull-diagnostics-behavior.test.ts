@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PULL_DIAGNOSTICS_RETRY_INTERVAL_MS } from "../clients/lsp/client/constants.ts";
 import type { LSPDiagnostic } from "../clients/lsp/client/types.ts";
 import { delay, lspError, startFakeSession, type FakeSession } from "./lsp-client-fake-server.ts";
 
@@ -79,13 +80,14 @@ test("related documents in a pull report are stored under their own paths", () =
     assert.deepEqual(messagesOf(session, otherPath), ["related"]);
   }));
 
-test("a clean pull settles without waiting for pushes", () =>
+test("a clean pull settles at once without retrying or waiting for pushes", () =>
   withPullSession(async (session) => {
     const filePath = await session.writeFile("clean.ts", "c\n");
     session.server.respond("textDocument/diagnostic", () => ({ kind: "full", items: [] }));
     const startedAt = Date.now();
     await session.client.waitForDiagnostics(filePath, 5000);
-    assert.ok(Date.now() - startedAt < 2000);
+    assert.ok(Date.now() - startedAt < PULL_DIAGNOSTICS_RETRY_INTERVAL_MS);
+    assert.equal(session.server.requestsFor("textDocument/diagnostic").length, 1);
     assert.deepEqual(failuresOf(session), []);
   }));
 
@@ -161,7 +163,7 @@ test("every registered pull identifier is requested and merged", () =>
     assert.deepEqual(messagesOf(session, filePath), ["from-alpha"]);
   }));
 
-test("a pull answer that arrives after the document changed is discarded without a usable retry", () =>
+test("a pull answer that arrives after the document changed is discarded and retried within the budget", () =>
   withPullSession(async (session) => {
     const filePath = await session.writeFile("race.ts", "r\n");
     await session.client.notify.open(filePath, "r\n", "typescript");
@@ -178,6 +180,6 @@ test("a pull answer that arrives after the document changed is discarded without
     await session.client.notify.change(filePath, "r2\n");
     release?.();
     await waiting;
-    assert.deepEqual(messagesOf(session, filePath), []);
-    assert.equal(session.server.requestsFor("textDocument/diagnostic").length, 1);
+    assert.deepEqual(messagesOf(session, filePath), ["first"]);
+    assert.equal(session.server.requestsFor("textDocument/diagnostic").length, 2);
   }));

@@ -2,7 +2,7 @@ import { parseJsonValue } from "@choco-pi/shared/json";
 import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { hasRuntimeType, type RuntimeValue } from "./parsing.ts";
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { piStateRoot } from "@choco-pi/shared/pi-paths";
@@ -99,11 +99,6 @@ export interface AgentBrowserConfigStateOptions extends WebSearchCredentialSourc
   paths: AgentBrowserConfigPaths;
   projectConfigIncluded?: boolean;
   warnings: string[];
-}
-
-interface ConfigLayerCandidate {
-  path: string;
-  scope: ConfigLayerScope;
 }
 
 const BROWSER_DEFAULT_PROFILE_POLICIES: readonly BrowserDefaultProfilePolicy[] = [
@@ -544,64 +539,6 @@ export function buildAgentBrowserConfigState(
       options.projectConfigIncluded ?? options.layers.some((layer) => layer.scope === "project"),
     warnings: options.warnings,
   };
-}
-
-function readConfigLayerSync(
-  path: string,
-  scope: ConfigLayerScope,
-  errors: string[],
-  warnings: string[],
-): ConfigLayer | undefined {
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch (error) {
-    if (error && hasRuntimeType(error, "object") && "code" in error && error.code === "ENOENT")
-      return undefined;
-    errors.push(
-      `Could not read ${scope} config ${path}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return undefined;
-  }
-  return parseAgentBrowserConfigLayer(raw, path, scope, errors, warnings);
-}
-
-export function loadAgentBrowserConfigStateSync(
-  options: AgentBrowserConfigLoadOptions = {},
-): AgentBrowserConfigState {
-  const env = options.env ?? process.env;
-  const paths = getAgentBrowserConfigPaths({ cwd: options.cwd, env });
-  const includeProjectConfig = options.includeProjectConfig !== false;
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const projectCandidates: ConfigLayerCandidate[] = includeProjectConfig
-    ? [{ path: paths.project, scope: "project" }]
-    : [];
-  const overrideCandidates: ConfigLayerCandidate[] = paths.override
-    ? [{ path: paths.override, scope: "override" }]
-    : [];
-  const layerCandidates: ConfigLayerCandidate[] = [
-    { path: paths.global, scope: "global" },
-    ...projectCandidates,
-    ...overrideCandidates,
-  ];
-  const layers: ConfigLayer[] = [];
-  let mergedConfig: AgentBrowserConfig = {};
-  for (const candidate of layerCandidates) {
-    const layer = readConfigLayerSync(candidate.path, candidate.scope, errors, warnings);
-    if (!layer) continue;
-    layers.push(layer);
-    mergedConfig = mergeAgentBrowserConfig(mergedConfig, layer.config);
-  }
-  return buildAgentBrowserConfigState({
-    env,
-    errors,
-    layers,
-    mergedConfig,
-    paths,
-    projectConfigIncluded: includeProjectConfig,
-    warnings,
-  });
 }
 
 export function resolveEnvInterpolations(

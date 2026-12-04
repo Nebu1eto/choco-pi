@@ -9,7 +9,6 @@ import {
   getAgentBrowserConfigPaths,
   getWebSearchCredentialSource,
   getWebSearchProviderOrder,
-  loadAgentBrowserConfigStateSync,
   mergeAgentBrowserConfig,
   parseAgentBrowserConfigLayer,
   resolveEnvInterpolations,
@@ -55,7 +54,6 @@ export {
   isPlaintextCredentialValue,
   isProjectSafeCredentialValueForProvider,
   isWebSearchProvider,
-  loadAgentBrowserConfigStateSync,
   mergeAgentBrowserConfig,
   parseAgentBrowserConfigLayer,
   resolveEnvInterpolations,
@@ -135,12 +133,6 @@ export async function loadAgentBrowserConfig(
     projectConfigIncluded: includeProjectConfig,
     warnings,
   });
-}
-
-export function loadAgentBrowserConfigSync(
-  options: AgentBrowserConfigLoadOptions = {},
-): AgentBrowserConfigState {
-  return loadAgentBrowserConfigStateSync(options);
 }
 
 async function resolveCommandCredential(

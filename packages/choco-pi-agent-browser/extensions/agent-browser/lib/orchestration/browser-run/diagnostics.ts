@@ -1181,7 +1181,7 @@ export async function collectElectronManagedSessionTarget(options: {
       error: urlResult.error ?? "get url returned no active page URL.",
       sessionName: options.sessionName,
     };
-  const fileAccessError = getManagedSessionStateAccessValidationError({
+  const fileAccessError = await getManagedSessionStateAccessValidationError({
     args: ["get", "title"],
     currentPageUrl: url,
     cwd: options.cwd,
@@ -1516,7 +1516,7 @@ export async function collectElectronHandoff(
 ): Promise<ElectronHandoffSummary> {
   if (options.handoff === "connect") return { handoff: "connect" };
   const url = await readElectronHandoffPageUrl(options);
-  const fileAccessError = getManagedSessionStateAccessValidationError({
+  const fileAccessError = await getManagedSessionStateAccessValidationError({
     args: ["snapshot", "-i"],
     currentPageUrl: url,
     cwd: options.cwd,

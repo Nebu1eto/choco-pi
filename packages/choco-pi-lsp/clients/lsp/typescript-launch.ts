@@ -1,6 +1,6 @@
 import { access, constants, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { compile, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, compile, obj, opt, type Static, str } from "@earendil-works/pi-schema";
 import { isAtOrAboveHomeDir } from "../path-utils.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 
@@ -10,6 +10,16 @@ const TsrsManifestSchema = obj({ name: str(), version: str() }, { open: true });
 const isTsrsManifest = compile(TsrsManifestSchema).check;
 const FsErrorSchema = obj({ code: opt(str()) }, { open: true });
 const isFsError = compile(FsErrorSchema).check;
+const LibcDiagnosticReportSchema = obj(
+  {
+    header: opt(obj({ glibcVersionRuntime: opt(str()) }, { open: true })),
+    sharedObjects: opt(arr(str())),
+  },
+  { open: true },
+);
+const isLibcDiagnosticReport = compile(LibcDiagnosticReportSchema).check;
+
+export type LibcDiagnosticReport = Static<typeof LibcDiagnosticReportSchema>;
 
 const MUSL_PROBE_TIMEOUT_MS = 5000;
 
@@ -35,12 +45,63 @@ interface ProjectTsrs {
 
 let tsrsPlatformPackageName: Promise<string> | undefined;
 
-async function detectMuslLibc(): Promise<boolean> {
+export interface LinuxLibcProbes {
+  readLddScript(): Promise<string | undefined>;
+  readDiagnosticReport(): LibcDiagnosticReport | undefined;
+  readLddVersionOutput(): Promise<string>;
+}
+
+async function readLddScript(): Promise<string | undefined> {
   try {
-    return (await readFile("/usr/bin/ldd", "utf8")).includes("musl");
-  } catch {}
+    return await readFile("/usr/bin/ldd", "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function readNodeDiagnosticReport(): LibcDiagnosticReport | undefined {
+  const report = process.report;
+  const previousExcludeNetwork = "excludeNetwork" in report ? report.excludeNetwork : false;
+  try {
+    Object.assign(report, { excludeNetwork: true });
+    const diagnosticReport = report.getReport();
+    return isLibcDiagnosticReport(diagnosticReport) ? diagnosticReport : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    Object.assign(report, { excludeNetwork: previousExcludeNetwork });
+  }
+}
+
+async function readLddVersionOutput(): Promise<string> {
   const probe = await safeSpawnAsync("ldd", ["--version"], { timeout: MUSL_PROBE_TIMEOUT_MS });
-  return `${probe.stdout}${probe.stderr}`.includes("musl");
+  return `${probe.stdout}${probe.stderr}`;
+}
+
+const hostLibcProbes: LinuxLibcProbes = {
+  readLddScript,
+  readDiagnosticReport: readNodeDiagnosticReport,
+  readLddVersionOutput,
+};
+
+function isMuslSharedObject(file: string): boolean {
+  return file.includes("libc.musl-") || file.includes("ld-musl-");
+}
+
+function muslFromDiagnosticReport(report: LibcDiagnosticReport | undefined): boolean | undefined {
+  if (report === undefined) return undefined;
+  const glibcVersion = report.header?.glibcVersionRuntime;
+  if (glibcVersion !== undefined && glibcVersion !== "") return false;
+  if (report.sharedObjects?.some(isMuslSharedObject) === true) return true;
+  return undefined;
+}
+
+export async function detectMuslLibc(probes: LinuxLibcProbes = hostLibcProbes): Promise<boolean> {
+  const lddScript = await probes.readLddScript();
+  if (lddScript !== undefined) return lddScript.includes("musl");
+  const reportVerdict = muslFromDiagnosticReport(probes.readDiagnosticReport());
+  if (reportVerdict !== undefined) return reportVerdict;
+  return (await probes.readLddVersionOutput()).includes("musl");
 }
 
 async function linuxLibcSuffix(): Promise<string> {

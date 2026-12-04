@@ -83,9 +83,12 @@ function resolveCurrentSessionProbeTarget(
   };
 }
 
-function assertProbePageStateAccessible(options: ElectronHostInputOptions, pageStateKey: string) {
+async function assertProbePageStateAccessible(
+  options: ElectronHostInputOptions,
+  pageStateKey: string,
+): Promise<void> {
   const currentPageState = options.sessionPageState.get(pageStateKey);
-  const fileAccessError = getManagedSessionStateAccessValidationError({
+  const fileAccessError = await getManagedSessionStateAccessValidationError({
     args: ["snapshot", "-i"],
     currentPageUrl: currentPageState.tabTarget?.url,
     cwd: options.cwd,
@@ -189,7 +192,7 @@ async function probeElectronTarget(
   const { launchRecord, namespace } = target;
   const status = launchRecord ? await inspectElectronLaunchStatus(launchRecord) : undefined;
   const pageStateKey = getSessionPageStateKey(target.sessionName, namespace) ?? target.sessionName;
-  assertProbePageStateAccessible(options, pageStateKey);
+  await assertProbePageStateAccessible(options, pageStateKey);
   const policy = getProbeSessionPolicy(options, pageStateKey);
   const probe = await collectProbeUnderSessionPolicy(options, compiledElectron, target, policy);
   const managedSession: ElectronManagedSessionTarget = {

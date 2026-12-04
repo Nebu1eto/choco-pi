@@ -249,14 +249,14 @@ export function agentBrowserExplicitConfigIsPresent(
   return hasExplicitConfigArg(args) || hasUpstreamEnvValue(parentEnv, AGENT_BROWSER_CONFIG_ENV);
 }
 
-export function agentBrowserConfigBlocksManagedRestore(
+export async function agentBrowserConfigBlocksManagedRestore(
   _cwd: string,
   parentEnv: NodeJS.ProcessEnv = getAgentBrowserProcessEnvironment(),
   args: string[] = [],
   platform: NodeJS.Platform = process.platform,
-): boolean {
+): Promise<boolean> {
   return (
-    !resolveManagedSessionRestoreHome(parentEnv, platform) ||
+    !(await resolveManagedSessionRestoreHome(parentEnv, platform)) ||
     agentBrowserExplicitConfigIsPresent(parentEnv, args)
   );
 }
@@ -322,7 +322,9 @@ function managedSessionRestoreOptedOut(options: ManagedSessionRestorePolicyOptio
   return isDisabledEnvFlag(effectiveEnv[MANAGED_SESSION_RESTORE_ENV]);
 }
 
-function isManagedSessionRestoreIncompatible(options: ManagedSessionRestorePolicyOptions): boolean {
+async function isManagedSessionRestoreIncompatible(
+  options: ManagedSessionRestorePolicyOptions,
+): Promise<boolean> {
   if (hasManagedSessionRestoreLaunchConflict(options)) return true;
   if (managedSessionRestoreOptedOut(options)) return false;
   const effectiveEnv = {
@@ -330,14 +332,17 @@ function isManagedSessionRestoreIncompatible(options: ManagedSessionRestorePolic
     ...options.env,
   };
   const args = omitWrapperInjectedUserAgent(options.args, options.wrapperInjectedUserAgent);
-  if (options.cwd && !hasManagedSessionRestoreProjectIdentity(options.cwd)) return true;
-  if (options.cwd && agentBrowserConfigBlocksManagedRestore(options.cwd, effectiveEnv, args))
+  if (options.cwd && !(await hasManagedSessionRestoreProjectIdentity(options.cwd))) return true;
+  if (
+    options.cwd &&
+    (await agentBrowserConfigBlocksManagedRestore(options.cwd, effectiveEnv, args))
+  )
     return true;
-  return !ensureManagedSessionRestoreStorageIsSecure(
+  return !(await ensureManagedSessionRestoreStorageIsSecure(
     effectiveEnv,
     process.platform,
     extractExplicitNamespace(args),
-  );
+  ));
 }
 
 export interface ManagedSessionRestoreEnvOptions {
@@ -501,10 +506,10 @@ export async function getManagedSessionRestoreConfigEnv(
   return path ? { [AGENT_BROWSER_CONFIG_ENV]: path } : undefined;
 }
 
-export function getManagedSessionRestoreProtectedEnv(
+export async function getManagedSessionRestoreProtectedEnv(
   options: ManagedSessionRestoreEnvOptions,
   restoreEnv: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
   const { ownedContext } = resolveManagedSessionRestorePolicy(options);
   if (restoreEnv[AGENT_BROWSER_RESTORE_ENV] === undefined) return {};
   if (ownedContext?.protectedStorageEnv) return { ...ownedContext.protectedStorageEnv };
@@ -515,21 +520,24 @@ export function getManagedSessionRestoreProtectedEnv(
   return getManagedSessionRestoreProtectedStorageEnv(true, effectiveEnv);
 }
 
-export function validateManagedSessionRestoreContextForSpawn(
+async function ownedRestoreIdentityIsCurrent(
+  ownedContext: OwnedManagedSessionContext,
+  ownedCwd: string,
+): Promise<boolean> {
+  if (!ownedContext.restoreKey || !ownedContext.restoreScope) return false;
+  const currentKey = await createManagedSessionRestoreKey(ownedCwd, ownedContext.restoreScope);
+  if (currentKey !== ownedContext.restoreKey) return false;
+  return hasManagedSessionRestoreProjectIdentity(ownedCwd);
+}
+
+export async function validateManagedSessionRestoreContextForSpawn(
   options: ManagedSessionRestoreEnvOptions,
-): boolean {
+): Promise<boolean> {
   const { namespace, ownedContext, parentEnv } = resolveManagedSessionRestorePolicy(options);
   if (closesBrowserSession(options.args) || ownedContext?.restoreDecision !== "enabled")
     return true;
   const ownedCwd = ownedContext.cwd ?? options.cwd;
-  if (
-    !ownedContext.restoreKey ||
-    !ownedContext.restoreScope ||
-    createManagedSessionRestoreKey(ownedCwd, ownedContext.restoreScope) !==
-      ownedContext.restoreKey ||
-    !hasManagedSessionRestoreProjectIdentity(ownedCwd)
-  )
-    return false;
+  if (!(await ownedRestoreIdentityIsCurrent(ownedContext, ownedCwd))) return false;
   const effectiveEnv = { ...parentEnv, ...options.env };
   if (isDisabledEnvFlag(effectiveEnv[MANAGED_SESSION_RESTORE_ENV])) return false;
   if (
@@ -575,44 +583,44 @@ function resolveActiveRestorePolicy(
   return { namespace, ownedContext, parentEnv, restoreState, sessionName };
 }
 
-function isUndecidedRestoreSuppressed(
+async function isUndecidedRestoreSuppressed(
   options: ManagedSessionRestoreEnvOptions,
   policy: ActiveRestorePolicy,
-): boolean {
+): Promise<boolean> {
   const policyOptions = { ...options, parentEnv: policy.parentEnv };
   if (managedSessionRestoreOptedOut(policyOptions)) return true;
   if (policy.ownedContext?.restoreSuppressed) return true;
   return isManagedSessionRestoreIncompatible(policyOptions);
 }
 
-function getDecidedRestoreEnv(
+async function getDecidedRestoreEnv(
   options: ManagedSessionRestoreEnvOptions,
   policy: ActiveRestorePolicy,
   ownedContext: OwnedManagedSessionContext,
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
   const { namespace, restoreState, sessionName } = policy;
   if (
     ownedContext.restoreDecision !== "enabled" ||
     restoreState.isDisabled(sessionName, namespace) ||
     !sessionName ||
     !ownedContext.restoreKey ||
-    !validateManagedSessionRestoreContextForSpawn(options)
+    !(await validateManagedSessionRestoreContextForSpawn(options))
   )
     return {};
   return { [AGENT_BROWSER_RESTORE_ENV]: ownedContext.restoreKey };
 }
 
-export function getManagedSessionRestoreEnv(
+export async function getManagedSessionRestoreEnv(
   options: ManagedSessionRestoreEnvOptions,
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
   const policy = resolveActiveRestorePolicy(options);
   if (!policy) return {};
   const { namespace, ownedContext, restoreState, sessionName } = policy;
   if (ownedContext?.restoreDecision) return getDecidedRestoreEnv(options, policy, ownedContext);
-  if (isUndecidedRestoreSuppressed(options, policy)) return {};
+  if (await isUndecidedRestoreSuppressed(options, policy)) return {};
   if (restoreState.isDisabled(sessionName, namespace) || !sessionName) return {};
   return {
-    [AGENT_BROWSER_RESTORE_ENV]: createManagedSessionRestoreKey(
+    [AGENT_BROWSER_RESTORE_ENV]: await createManagedSessionRestoreKey(
       options.cwd,
       getManagedSessionRestoreScope(sessionName),
     ),
@@ -646,8 +654,17 @@ function commitDecidedRestoreSuppression(
   }
 }
 
+export async function resolveUndecidedManagedSessionRestoreSuppression(
+  options: ManagedSessionRestoreEnvOptions,
+): Promise<boolean> {
+  const policy = resolveActiveRestorePolicy(options);
+  if (!policy || policy.ownedContext?.restoreDecision) return false;
+  return isUndecidedRestoreSuppressed(options, policy);
+}
+
 export function commitManagedSessionRestoreSuppression(
   options: ManagedSessionRestoreEnvOptions,
+  undecidedRestoreSuppressed: boolean,
 ): void {
   const policy = resolveActiveRestorePolicy(options);
   if (!policy) return;
@@ -656,7 +673,7 @@ export function commitManagedSessionRestoreSuppression(
     commitDecidedRestoreSuppression(options, policy, ownedContext);
     return;
   }
-  if (isUndecidedRestoreSuppressed(options, policy)) restoreState.disable(sessionName, namespace);
+  if (undecidedRestoreSuppressed) restoreState.disable(sessionName, namespace);
 }
 
 function getRestoreDecision(
@@ -668,7 +685,7 @@ function getRestoreDecision(
   return "enabled";
 }
 
-export function buildOwnedManagedSessionRestoreContext(options: {
+export async function buildOwnedManagedSessionRestoreContext(options: {
   args: string[];
   compatibilityUserAgent?: string;
   headedManagedAutosaveDisabled?: boolean;
@@ -685,7 +702,7 @@ export function buildOwnedManagedSessionRestoreContext(options: {
   sessionName?: string;
   stdin?: string;
   wrapperInjectedUserAgent?: boolean;
-}): OwnedManagedSessionContext | undefined {
+}): Promise<OwnedManagedSessionContext | undefined> {
   const owned = resolveOwnedManagedSessionContext(options);
   if (!owned) return undefined;
   const ownedCwd = owned.cwd ?? options.cwd;
@@ -697,17 +714,21 @@ export function buildOwnedManagedSessionRestoreContext(options: {
     stdin: options.stdin,
     wrapperInjectedUserAgent: options.wrapperInjectedUserAgent,
   };
-  const optedOut = managedSessionRestoreOptedOut(policyOptions);
-  const projectIdentityAvailable = !optedOut && hasManagedSessionRestoreProjectIdentity(ownedCwd);
-  const incompatible = !optedOut && isManagedSessionRestoreIncompatible(policyOptions);
-  const enabled = !optedOut && !incompatible;
   const effectiveEnv = {
     ...(options.parentEnv ?? getAgentBrowserProcessEnvironment()),
     ...options.env,
   };
+  const optedOut = managedSessionRestoreOptedOut(policyOptions);
+  const projectIdentityAvailable =
+    !optedOut && (await hasManagedSessionRestoreProjectIdentity(ownedCwd));
+  const incompatible = !optedOut && (await isManagedSessionRestoreIncompatible(policyOptions));
+  const enabled = !optedOut && !incompatible;
   const restoreScope = getManagedSessionRestoreScope(owned.sessionName);
   const restoreKey = projectIdentityAvailable
-    ? createManagedSessionRestoreKey(ownedCwd, restoreScope)
+    ? await createManagedSessionRestoreKey(ownedCwd, restoreScope)
+    : undefined;
+  const protectedStorageEnv = enabled
+    ? await getManagedSessionRestoreProtectedStorageEnv(true, effectiveEnv)
     : undefined;
   return {
     ...owned,
@@ -721,9 +742,7 @@ export function buildOwnedManagedSessionRestoreContext(options: {
           owned.sessionName,
           effectiveEnv[AGENT_BROWSER_RESTORE_ENV],
         ),
-    protectedStorageEnv: enabled
-      ? getManagedSessionRestoreProtectedStorageEnv(true, effectiveEnv)
-      : undefined,
+    protectedStorageEnv,
     restoreDecision: getRestoreDecision(optedOut, incompatible),
     restoreKey,
     restoreScope,

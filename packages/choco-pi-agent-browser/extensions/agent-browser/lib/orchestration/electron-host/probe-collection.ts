@@ -121,7 +121,7 @@ async function readAccessibleElectronProbeUrl(
   if (urlResult.error) throw new Error(`get url: ${urlResult.error}`);
   const url = extractProbeStringResult(urlResult.data, "url", 300);
   if (!url) throw new Error("get url returned no active page URL.");
-  const fileAccessError = getManagedSessionStateAccessValidationError({
+  const fileAccessError = await getManagedSessionStateAccessValidationError({
     args: ["snapshot", "-i"],
     currentPageUrl: url,
     cwd: context.cwd,

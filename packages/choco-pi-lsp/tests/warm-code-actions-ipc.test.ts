@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  diagnosticsIpcPathForCwd,
   requestWarmCodeActions,
   WARM_DIAGNOSTICS_SCHEMA_VERSION,
   type WarmCodeActionsResponse,
 } from "../clients/mcp/ipc.ts";
+import { diagnosticsIpcPathForCwd } from "../clients/mcp/warm-socket-path.ts";
 
 const CONTENT_HASH = "content-hash";
 const INCUMBENT_PID = 424242;

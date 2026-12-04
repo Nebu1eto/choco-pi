@@ -167,19 +167,37 @@ test("an initialize rejection that is not a stream failure propagates unchanged"
   assert.deepEqual(pair.child.receivedSignals, ["SIGTERM"]);
 });
 
-test("stderr after startup is not captured and checkAlive reports exits", async () => {
+test("stderr after startup is captured and surfaced when the server exits", async () => {
   const session = await startFakeSession();
   try {
     session.stderr.write("first\n");
     session.stderr.write("second\n");
     await delay(10);
-    assert.equal(session.client.recentStderr(), "");
+    assert.equal(session.client.recentStderr(), "first\nsecond");
     session.child.simulateExit(3, null);
     assert.equal(session.client.processExited(), true);
-    assert.equal(session.client.checkAlive(), "LSP server fake exited with code 3");
+    assert.equal(
+      session.client.checkAlive(),
+      "LSP server fake exited with code 3. stderr: first\nsecond",
+    );
     assert.equal(session.client.isAlive(), false);
     assert.equal(session.client.wasShutdownIntentional(), false);
     assert.ok((session.client.getExitedAt() ?? 0) > 0);
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("stderr captured after startup stays bounded", async () => {
+  const session = await startFakeSession();
+  try {
+    for (let line = 0; line < 150; line++) session.stderr.write(`line ${line}\n`);
+    session.stderr.write("x".repeat(100_000));
+    await delay(10);
+    const captured = session.client.recentStderr(1000);
+    assert.ok(captured.length < 100_000);
+    assert.ok(captured.includes("line 149"));
+    assert.ok(!captured.includes("line 0\n"));
   } finally {
     await session.dispose();
   }

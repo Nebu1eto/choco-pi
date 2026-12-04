@@ -1,19 +1,18 @@
 import { parseJsonValue } from "@choco-pi/shared/json";
 import { hasRuntimeType, isRecord } from "./parsing.ts";
 import { createHash, randomUUID } from "node:crypto";
+import type { BigIntStats, Stats } from "node:fs";
 import {
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-  type BigIntStats,
-  type Stats,
-} from "node:fs";
+  link,
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, win32 } from "node:path";
 
@@ -52,9 +51,9 @@ interface PosixDirectoryTrustContext {
   uid: number;
 }
 
-function lstatIfPresent(path: string): Stats | undefined {
+async function lstatIfPresent(path: string): Promise<Stats | undefined> {
   try {
-    return lstatSync(path);
+    return await lstat(path);
   } catch {
     return undefined;
   }
@@ -96,11 +95,11 @@ function isTrustedPosixAncestor(
   return isAndroidAppDirectory(entry, context);
 }
 
-function isTrustedPosixDirectory(
+async function isTrustedPosixDirectory(
   path: string,
   requireCurrentOwner: boolean,
   platform: NodeJS.Platform = process.platform,
-): boolean {
+): Promise<boolean> {
   const uid = currentUid();
   if (uid === undefined) return false;
   const context: PosixDirectoryTrustContext = { platform, uid };
@@ -108,42 +107,42 @@ function isTrustedPosixDirectory(
   let cursor = root;
   for (const component of path.slice(root.length).split("/").filter(Boolean)) {
     cursor = join(cursor, component);
-    const entry = lstatIfPresent(cursor);
+    const entry = await lstatIfPresent(cursor);
     if (!entry || !isTrustedPosixAncestor(cursor, entry, context)) return false;
   }
-  const leaf = lstatIfPresent(path);
+  const leaf = await lstatIfPresent(path);
   if (!leaf) return false;
   return !requireCurrentOwner || leaf.uid === uid;
 }
 
-export function resolveManagedSessionRestoreHome(
+export async function resolveManagedSessionRestoreHome(
   parentEnv: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
-): string | undefined {
+): Promise<string | undefined> {
   const configuredHome = platform === "win32" ? parentEnv.USERPROFILE : parentEnv.HOME;
   const candidate = configuredHome ?? homedir();
   if (!candidate || candidate.trim() !== candidate || !isAbsoluteHome(candidate, platform))
     return undefined;
   if (platform === "win32") return candidate;
   try {
-    const canonical = realpathSync(candidate);
-    return isTrustedPosixDirectory(canonical, true, platform) ? canonical : undefined;
+    const canonical = await realpath(candidate);
+    return (await isTrustedPosixDirectory(canonical, true, platform)) ? canonical : undefined;
   } catch {
     return undefined;
   }
 }
 
-export function ensureOwnerOnlyDirectory(
+export async function ensureOwnerOnlyDirectory(
   path: string,
   platform: NodeJS.Platform = process.platform,
-): boolean {
+): Promise<boolean> {
   try {
     try {
-      mkdirSync(path, { mode: 0o700 });
+      await mkdir(path, { mode: 0o700 });
     } catch (error: unknown) {
       if (errorCode(error) !== "EEXIST") return false;
     }
-    const entry = lstatSync(path);
+    const entry = await lstat(path);
     if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
     if (platform === "win32") return true;
     const uid = currentUid();
@@ -153,9 +152,10 @@ export function ensureOwnerOnlyDirectory(
   }
 }
 
-export function directoryContainsSymlink(path: string): boolean {
+export async function directoryContainsSymlink(path: string): Promise<boolean> {
   try {
-    return readdirSync(path, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
+    const entries = await readdir(path, { withFileTypes: true });
+    return entries.some((entry) => entry.isSymbolicLink());
   } catch {
     return true;
   }
@@ -173,25 +173,31 @@ function isTrustedGitFile(entry: Stats): boolean {
   return uid !== undefined && entry.uid === uid && (entry.mode & 0o022) === 0;
 }
 
-function readGitCheckoutAt(directory: string, platform: NodeJS.Platform): GitCheckout | undefined {
+async function readGitCheckoutAt(
+  directory: string,
+  platform: NodeJS.Platform,
+): Promise<GitCheckout | undefined> {
   const dotGit = join(directory, ".git");
-  const entry = lstatSync(dotGit);
+  const entry = await lstat(dotGit);
   if (entry.isDirectory() && !entry.isSymbolicLink())
-    return { gitDirectory: realpathSync(dotGit), worktreeDirectory: realpathSync(directory) };
+    return { gitDirectory: await realpath(dotGit), worktreeDirectory: await realpath(directory) };
   if (!entry.isFile() || entry.isSymbolicLink() || entry.size > PROJECT_GENERATION_MARKER_MAX_BYTES)
     return undefined;
   if (platform !== "win32" && !isTrustedGitFile(entry)) return undefined;
-  const match = /^gitdir:\s*(.+)\s*$/i.exec(readFileSync(dotGit, "utf8"));
+  const match = /^gitdir:\s*(.+)\s*$/i.exec(await readFile(dotGit, "utf8"));
   if (!match?.[1]) return undefined;
   return {
-    gitDirectory: realpathSync(resolve(directory, match[1])),
-    worktreeDirectory: realpathSync(directory),
+    gitDirectory: await realpath(resolve(directory, match[1])),
+    worktreeDirectory: await realpath(directory),
   };
 }
 
-function probeGitCheckout(directory: string, platform: NodeJS.Platform): GitCheckoutProbe {
+async function probeGitCheckout(
+  directory: string,
+  platform: NodeJS.Platform,
+): Promise<GitCheckoutProbe> {
   try {
-    return { kind: "settled", checkout: readGitCheckoutAt(directory, platform) };
+    return { kind: "settled", checkout: await readGitCheckoutAt(directory, platform) };
   } catch (error: unknown) {
     return errorCode(error) === "ENOENT"
       ? { kind: "absent" }
@@ -199,10 +205,13 @@ function probeGitCheckout(directory: string, platform: NodeJS.Platform): GitChec
   }
 }
 
-function resolveGitCheckout(cwd: string, platform: NodeJS.Platform): GitCheckout | undefined {
+async function resolveGitCheckout(
+  cwd: string,
+  platform: NodeJS.Platform,
+): Promise<GitCheckout | undefined> {
   let directory = cwd;
   while (true) {
-    const probe = probeGitCheckout(directory, platform);
+    const probe = await probeGitCheckout(directory, platform);
     if (probe.kind === "settled") return probe.checkout;
     const parent = dirname(directory);
     if (parent === directory) return undefined;
@@ -210,9 +219,12 @@ function resolveGitCheckout(cwd: string, platform: NodeJS.Platform): GitCheckout
   }
 }
 
-function readProjectGenerationMarker(path: string, platform: NodeJS.Platform): string | undefined {
+async function readProjectGenerationMarker(
+  path: string,
+  platform: NodeJS.Platform,
+): Promise<string | undefined> {
   try {
-    const entry = lstatSync(path);
+    const entry = await lstat(path);
     if (
       entry.isSymbolicLink() ||
       !entry.isFile() ||
@@ -223,7 +235,7 @@ function readProjectGenerationMarker(path: string, platform: NodeJS.Platform): s
       const uid = currentUid();
       if (uid === undefined || entry.uid !== uid || (entry.mode & 0o177) !== 0) return undefined;
     }
-    const parsed = parseJsonValue(readFileSync(path, "utf8"));
+    const parsed = parseJsonValue(await readFile(path, "utf8"));
     return isRecord(parsed) &&
       parsed.version === 1 &&
       hasRuntimeType(parsed.id, "string") &&
@@ -244,12 +256,12 @@ function formatDirectoryFilesystemIdentity(
   return undefined;
 }
 
-function getDirectoryFilesystemIdentity(
+async function getDirectoryFilesystemIdentity(
   path: string,
   platform: NodeJS.Platform,
-): string | undefined {
+): Promise<string | undefined> {
   try {
-    const entry = statSync(path, { bigint: true });
+    const entry = await stat(path, { bigint: true });
     if (!entry.isDirectory() || entry.dev <= 0n || entry.ino <= 0n) return undefined;
     return formatDirectoryFilesystemIdentity(entry, platform);
   } catch {
@@ -257,87 +269,88 @@ function getDirectoryFilesystemIdentity(
   }
 }
 
-function resolveManagedSessionRestoreProjectCheckout(
+async function resolveManagedSessionRestoreProjectCheckout(
   cwd: string,
   platform: NodeJS.Platform,
-):
+): Promise<
   | {
       canonicalCwd: string;
       gitDirectory: string;
       worktreeDirectory: string;
     }
-  | undefined {
+  | undefined
+> {
   let canonicalCwd: string;
   try {
-    canonicalCwd = realpathSync(cwd);
+    canonicalCwd = await realpath(cwd);
   } catch {
     return undefined;
   }
-  if (platform !== "win32" && !isTrustedPosixDirectory(canonicalCwd, false, platform))
+  if (platform !== "win32" && !(await isTrustedPosixDirectory(canonicalCwd, false, platform)))
     return undefined;
-  const checkout = resolveGitCheckout(canonicalCwd, platform);
+  const checkout = await resolveGitCheckout(canonicalCwd, platform);
   if (!checkout) return undefined;
   if (
     platform !== "win32" &&
-    (!isTrustedPosixDirectory(checkout.worktreeDirectory, true, platform) ||
-      !isTrustedPosixDirectory(checkout.gitDirectory, true, platform))
+    (!(await isTrustedPosixDirectory(checkout.worktreeDirectory, true, platform)) ||
+      !(await isTrustedPosixDirectory(checkout.gitDirectory, true, platform)))
   )
     return undefined;
   return { canonicalCwd, ...checkout };
 }
 
-export function resolveManagedSessionRestoreCheckoutRoot(
+export async function resolveManagedSessionRestoreCheckoutRoot(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
-): string | undefined {
-  return resolveManagedSessionRestoreProjectCheckout(cwd, platform)?.worktreeDirectory;
+): Promise<string | undefined> {
+  return (await resolveManagedSessionRestoreProjectCheckout(cwd, platform))?.worktreeDirectory;
 }
 
-function unlinkQuietly(path: string): void {
+async function unlinkQuietly(path: string): Promise<void> {
   try {
-    unlinkSync(path);
+    await unlink(path);
   } catch {}
 }
 
-function writeMarkerExclusively(markerPath: string, content: string): boolean {
+async function writeMarkerExclusively(markerPath: string, content: string): Promise<boolean> {
   try {
-    writeFileSync(markerPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    await writeFile(markerPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
     return true;
   } catch (error: unknown) {
     return errorCode(error) === "EEXIST";
   }
 }
 
-function linkMarkerCandidate(candidatePath: string, markerPath: string): boolean {
+async function linkMarkerCandidate(candidatePath: string, markerPath: string): Promise<boolean> {
   try {
-    linkSync(candidatePath, markerPath);
+    await link(candidatePath, markerPath);
     return true;
   } catch (error: unknown) {
     return errorCode(error) === "EEXIST";
   }
 }
 
-function linkMarkerExclusively(markerPath: string, content: string): boolean {
+async function linkMarkerExclusively(markerPath: string, content: string): Promise<boolean> {
   const candidatePath = `${markerPath}.candidate-${process.pid}-${randomUUID()}`;
   try {
-    writeFileSync(candidatePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    return linkMarkerCandidate(candidatePath, markerPath);
+    await writeFile(candidatePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    return await linkMarkerCandidate(candidatePath, markerPath);
   } finally {
-    unlinkQuietly(candidatePath);
+    await unlinkQuietly(candidatePath);
   }
 }
 
-function ensureProjectGenerationMarker(
+async function ensureProjectGenerationMarker(
   markerPath: string,
   platform: NodeJS.Platform,
   marker: string | undefined,
-): string | undefined {
+): Promise<string | undefined> {
   if (marker) return marker;
   const content = JSON.stringify({ id: randomUUID(), version: 1 });
   const created =
     platform === "android"
-      ? writeMarkerExclusively(markerPath, content)
-      : linkMarkerExclusively(markerPath, content);
+      ? await writeMarkerExclusively(markerPath, content)
+      : await linkMarkerExclusively(markerPath, content);
   return created ? readProjectGenerationMarker(markerPath, platform) : undefined;
 }
 
@@ -362,15 +375,18 @@ function cachedProjectGenerationIdentity(
   return undefined;
 }
 
-function resolveProjectGenerationIdentity(
+async function resolveProjectGenerationIdentity(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
-): string | undefined {
-  const checkout = resolveManagedSessionRestoreProjectCheckout(cwd, platform);
+): Promise<string | undefined> {
+  const checkout = await resolveManagedSessionRestoreProjectCheckout(cwd, platform);
   if (!checkout) return undefined;
   const { canonicalCwd } = checkout;
-  const gitFilesystemIdentity = getDirectoryFilesystemIdentity(checkout.gitDirectory, platform);
-  const worktreeFilesystemIdentity = getDirectoryFilesystemIdentity(
+  const gitFilesystemIdentity = await getDirectoryFilesystemIdentity(
+    checkout.gitDirectory,
+    platform,
+  );
+  const worktreeFilesystemIdentity = await getDirectoryFilesystemIdentity(
     checkout.worktreeDirectory,
     platform,
   );
@@ -379,7 +395,7 @@ function resolveProjectGenerationIdentity(
   const evidence: ProjectGenerationEvidence = {
     gitDirectory: checkout.gitDirectory,
     gitFilesystemIdentity,
-    marker: readProjectGenerationMarker(markerPath, platform),
+    marker: await readProjectGenerationMarker(markerPath, platform),
     worktreeDirectory: checkout.worktreeDirectory,
     worktreeFilesystemIdentity,
   };
@@ -387,7 +403,7 @@ function resolveProjectGenerationIdentity(
   if (cachedIdentity) return cachedIdentity;
   projectGenerationCache.delete(canonicalCwd);
   try {
-    const marker = ensureProjectGenerationMarker(markerPath, platform, evidence.marker);
+    const marker = await ensureProjectGenerationMarker(markerPath, platform, evidence.marker);
     if (!marker) return undefined;
     const identity = `${platform}:${worktreeFilesystemIdentity}:${gitFilesystemIdentity}:${marker}`;
     projectGenerationCache.set(canonicalCwd, { ...evidence, identity, marker });
@@ -397,24 +413,24 @@ function resolveProjectGenerationIdentity(
   }
 }
 
-export function hasManagedSessionRestoreProjectIdentity(cwd: string): boolean {
-  return resolveProjectGenerationIdentity(cwd) !== undefined;
+export async function hasManagedSessionRestoreProjectIdentity(cwd: string): Promise<boolean> {
+  return (await resolveProjectGenerationIdentity(cwd)) !== undefined;
 }
 
 export function getManagedSessionRestoreScope(sessionName: string): string {
   return sessionName.replace(MANAGED_SESSION_FRESH_SUFFIX_PATTERN, "");
 }
 
-export function createManagedSessionRestoreKey(
+export async function createManagedSessionRestoreKey(
   cwd: string,
   restoreScope = "",
   platform: NodeJS.Platform = process.platform,
-): string {
+): Promise<string> {
   let canonicalCwd = resolve(cwd);
   try {
-    canonicalCwd = realpathSync(canonicalCwd);
+    canonicalCwd = await realpath(canonicalCwd);
   } catch {}
-  const identity = resolveProjectGenerationIdentity(canonicalCwd, platform);
+  const identity = await resolveProjectGenerationIdentity(canonicalCwd, platform);
   const material = identity ?? `unavailable:${canonicalCwd}`;
   const digest = createHash("sha256")
     .update(`restore-v3:${material}:scope:${restoreScope}`)
@@ -435,18 +451,18 @@ export function getManagedRestoreSessionsDirectory(home: string, namespace?: str
     : join(home, ".agent-browser", "sessions");
 }
 
-export function ensureManagedSessionRestoreStorageIsSecure(
+export async function ensureManagedSessionRestoreStorageIsSecure(
   parentEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   namespace?: string,
-): boolean {
+): Promise<boolean> {
   const encryptionKey = parentEnv.AGENT_BROWSER_ENCRYPTION_KEY;
   if (encryptionKey !== undefined && !hasValidEncryptionKey(parentEnv)) return false;
   if (platform === "win32") return hasValidEncryptionKey(parentEnv);
-  const home = resolveManagedSessionRestoreHome(parentEnv, platform);
+  const home = await resolveManagedSessionRestoreHome(parentEnv, platform);
   if (!home) return false;
   const root = join(home, ".agent-browser");
-  if (!ensureOwnerOnlyDirectory(root, platform)) return false;
+  if (!(await ensureOwnerOnlyDirectory(root, platform))) return false;
   const canonicalNamespace = canonicalizeAgentBrowserNamespace(namespace);
   const stateComponents = canonicalNamespace
     ? ["namespaces", canonicalNamespace, "state", "sessions"]
@@ -454,23 +470,23 @@ export function ensureManagedSessionRestoreStorageIsSecure(
   let path = root;
   for (const component of stateComponents) {
     path = join(path, component);
-    if (!ensureOwnerOnlyDirectory(path, platform)) return false;
+    if (!(await ensureOwnerOnlyDirectory(path, platform))) return false;
   }
-  if (directoryContainsSymlink(path)) return false;
+  if (await directoryContainsSymlink(path)) return false;
   const temporaryDirectory = join(path, ".tmp");
   return (
-    ensureOwnerOnlyDirectory(temporaryDirectory, platform) &&
-    !directoryContainsSymlink(temporaryDirectory)
+    (await ensureOwnerOnlyDirectory(temporaryDirectory, platform)) &&
+    !(await directoryContainsSymlink(temporaryDirectory))
   );
 }
 
-export function getManagedSessionRestoreProtectedStorageEnv(
+export async function getManagedSessionRestoreProtectedStorageEnv(
   restoreEnabled: boolean,
   parentEnv: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
   if (!restoreEnabled) return {};
-  const home = resolveManagedSessionRestoreHome(parentEnv, platform);
+  const home = await resolveManagedSessionRestoreHome(parentEnv, platform);
   if (!home) return {};
   return {
     AGENT_BROWSER_ENCRYPTION_KEY: parentEnv.AGENT_BROWSER_ENCRYPTION_KEY,

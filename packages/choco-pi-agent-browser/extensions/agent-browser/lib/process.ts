@@ -30,6 +30,7 @@ import {
   getOwnedManagedSessionCompatibilityEnv,
   getOwnedManagedSessionNamespaceEnv,
   isOwnedManagedSessionTarget,
+  resolveUndecidedManagedSessionRestoreSuppression,
   shouldOmitOwnedManagedSessionRestoreEnv,
   validateManagedSessionRestoreContextForSpawn,
   type ManagedSessionRestoreEnvOptions,
@@ -635,7 +636,7 @@ export function buildAgentBrowserProcessEnv(
   return childEnv;
 }
 
-function getManagedPreSpawnPolicyError(
+async function getManagedPreSpawnPolicyError(
   options: ManagedSessionRestoreEnvOptions,
   effectiveEnv?: NodeJS.ProcessEnv,
   allowManagedSessionTarget = false,
@@ -643,7 +644,7 @@ function getManagedPreSpawnPolicyError(
   pageUrlUnknown = false,
   trustedFirstBatchTabSelection = false,
   trustedPinnedEmptyConfig = false,
-): string | undefined {
+): Promise<string | undefined> {
   const policyEnv = effectiveEnv ?? { ...(options.parentEnv ?? processEnv), ...options.env };
   const managedSessionTargetError = getManagedSessionTargetAccessValidationError(
     options.args,
@@ -653,7 +654,7 @@ function getManagedPreSpawnPolicyError(
     policyEnv,
   );
   if (managedSessionTargetError) return managedSessionTargetError;
-  if (!validateManagedSessionRestoreContextForSpawn(options)) {
+  if (!(await validateManagedSessionRestoreContextForSpawn(options))) {
     return "Managed session restore policy, storage, or checkout identity changed after planning; refusing to start agent-browser.";
   }
   return getManagedSessionStateAccessValidationError({
@@ -729,7 +730,7 @@ function getPreSpawnPolicyError(
   plan: Pick<AgentBrowserSpawnPlan, "managedSessionRestoreOptions" | "options">,
   effectiveEnv?: NodeJS.ProcessEnv,
   trustedPinnedEmptyConfig = false,
-): string | undefined {
+): Promise<string | undefined> {
   const { options } = plan;
   return getManagedPreSpawnPolicyError(
     plan.managedSessionRestoreOptions,
@@ -742,7 +743,7 @@ function getPreSpawnPolicyError(
   );
 }
 
-function buildProcessOverrides(
+async function buildProcessOverrides(
   args: string[],
   options: AgentBrowserProcessOptions,
   parentEnv: NodeJS.ProcessEnv,
@@ -752,13 +753,17 @@ function buildProcessOverrides(
     configEnv: NodeJS.ProcessEnv;
     restoreEnv: NodeJS.ProcessEnv;
   },
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
+  const protectedEnv = await getManagedSessionRestoreProtectedEnv(
+    managedSessionRestoreOptions,
+    restoreEnvs.restoreEnv,
+  );
   return {
     [AGENT_BROWSER_IDLE_TIMEOUT_ENV]: String(getImplicitSessionIdleTimeoutMs()),
     ...restoreEnvs.restoreEnv,
     ...options.env,
     ...restoreEnvs.configEnv,
-    ...getManagedSessionRestoreProtectedEnv(managedSessionRestoreOptions, restoreEnvs.restoreEnv),
+    ...protectedEnv,
     ...getOwnedManagedSessionNamespaceEnv(managedSessionRestoreOptions),
     ...getWindowsExplicitDefaultNamespaceEnv(args, parentEnv.AGENT_BROWSER_NAMESPACE),
     ...restoreEnvs.compatibilityEnv,
@@ -802,7 +807,7 @@ async function resolveSpawnEnvironment(
   | { result: ProcessRunResult }
   | { compatibilityEnv: NodeJS.ProcessEnv; configEnv: NodeJS.ProcessEnv; env: NodeJS.ProcessEnv }
 > {
-  const restoreEnv = getManagedSessionRestoreEnv(managedSessionRestoreOptions);
+  const restoreEnv = await getManagedSessionRestoreEnv(managedSessionRestoreOptions);
   const ownedManagedSessionClose = shouldOmitOwnedManagedSessionRestoreEnv(
     managedSessionRestoreOptions,
   );
@@ -820,7 +825,7 @@ async function resolveSpawnEnvironment(
     };
   }
   const compatibilityEnv = getOwnedManagedSessionCompatibilityEnv(managedSessionRestoreOptions);
-  const processOverrides = buildProcessOverrides(
+  const processOverrides = await buildProcessOverrides(
     args,
     options,
     parentEnv,
@@ -876,7 +881,10 @@ async function planAgentBrowserProcess(
     restoreState: managedSessionRestoreState,
     stdin,
   };
-  const planningPolicyError = getPreSpawnPolicyError({ managedSessionRestoreOptions, options });
+  const planningPolicyError = await getPreSpawnPolicyError({
+    managedSessionRestoreOptions,
+    options,
+  });
   if (planningPolicyError) return { result: refusedBeforeStartResult(planningPolicyError) };
   const spawnEnvironment = await resolveSpawnEnvironment(
     args,
@@ -974,15 +982,18 @@ class AgentBrowserChildRun {
   private readonly stdout = new StdoutCapture();
   private timedOut = false;
   private timeoutTimer: NodeJS.Timeout | undefined;
+  private readonly undecidedRestoreSuppressed: boolean;
 
   constructor(
     plan: AgentBrowserSpawnPlan,
     child: ChildProcessWithoutNullStreams,
     resolve: (result: ProcessRunResult) => void,
+    undecidedRestoreSuppressed: boolean,
   ) {
     this.plan = plan;
     this.child = child;
     this.resolve = resolve;
+    this.undecidedRestoreSuppressed = undecidedRestoreSuppressed;
   }
 
   start(): void {
@@ -990,7 +1001,10 @@ class AgentBrowserChildRun {
     if (processPlatform !== "win32") {
       child.once("spawn", () => {
         this.agentBrowserStarted = true;
-        commitManagedSessionRestoreSuppression(plan.managedSessionRestoreOptions);
+        commitManagedSessionRestoreSuppression(
+          plan.managedSessionRestoreOptions,
+          this.undecidedRestoreSuppressed,
+        );
       });
     }
     child.stdin.on("error", this.recordStdinError);
@@ -1097,7 +1111,10 @@ class AgentBrowserChildRun {
         stderr: this.stderr,
       })
     ) {
-      commitManagedSessionRestoreSuppression(this.plan.managedSessionRestoreOptions);
+      commitManagedSessionRestoreSuppression(
+        this.plan.managedSessionRestoreOptions,
+        this.undecidedRestoreSuppressed,
+      );
     }
   }
 
@@ -1138,18 +1155,21 @@ class AgentBrowserChildRun {
   }
 }
 
-function spawnPlannedAgentBrowserProcess(plan: AgentBrowserSpawnPlan): Promise<ProcessRunResult> {
+async function spawnPlannedAgentBrowserProcess(
+  plan: AgentBrowserSpawnPlan,
+): Promise<ProcessRunResult> {
+  const childEnv = buildAgentBrowserProcessEnv(plan.parentEnv, plan.effectiveEnv);
+  const spawnPolicyError = await getPreSpawnPolicyError(
+    plan,
+    childEnv,
+    plan.managedSessionRestoreConfigEnv.AGENT_BROWSER_CONFIG !== undefined,
+  );
+  if (spawnPolicyError) return refusedBeforeStartResult(spawnPolicyError);
+  const undecidedRestoreSuppressed = await resolveUndecidedManagedSessionRestoreSuppression(
+    plan.managedSessionRestoreOptions,
+  );
+  if (plan.options.signal?.aborted) return abortedBeforeStartResult();
   return new Promise<ProcessRunResult>((resolve) => {
-    const childEnv = buildAgentBrowserProcessEnv(plan.parentEnv, plan.effectiveEnv);
-    const spawnPolicyError = getPreSpawnPolicyError(
-      plan,
-      childEnv,
-      plan.managedSessionRestoreConfigEnv.AGENT_BROWSER_CONFIG !== undefined,
-    );
-    if (spawnPolicyError) {
-      resolve(refusedBeforeStartResult(spawnPolicyError));
-      return;
-    }
     const spawnCommand = buildAgentBrowserSpawnCommand(
       pinAgentBrowserFileAccessDisabled(
         plan.args,
@@ -1164,7 +1184,7 @@ function spawnPlannedAgentBrowserProcess(plan: AgentBrowserSpawnPlan): Promise<P
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    new AgentBrowserChildRun(plan, child, resolve).start();
+    new AgentBrowserChildRun(plan, child, resolve, undecidedRestoreSuppressed).start();
   });
 }
 

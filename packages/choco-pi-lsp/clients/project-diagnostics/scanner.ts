@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createDispatchContext } from "../dispatch/dispatcher.ts";
+import { createDispatchContext, loadDispatchProjectConfig } from "../dispatch/dispatcher.ts";
 import { evaluateRules } from "../dispatch/fact-rule-runner.ts";
 import { runProviders } from "../dispatch/fact-runner.ts";
 import { FactStore } from "../dispatch/fact-store.ts";
@@ -216,6 +216,7 @@ async function scanFactRulesFile(
   const { facts } = session;
   facts.clearFileFactsFor(filePath);
   facts.setFileFact(filePath, "file.content", content);
+  await loadDispatchProjectConfig(filePath, session.cwd);
   const ctx = createDispatchContext(filePath, session.cwd, session.pi, facts, false);
   try {
     await runProviders(ctx);

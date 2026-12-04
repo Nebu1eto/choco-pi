@@ -30,18 +30,18 @@ type ManagedSessionDaemonPolicy = Awaited<
   ReturnType<typeof acquireOwnedManagedSessionDaemonPolicy>
 >;
 type OwnedManagedSessionRestoreContext = NonNullable<
-  ReturnType<typeof buildOwnedManagedSessionRestoreContext>
+  Awaited<ReturnType<typeof buildOwnedManagedSessionRestoreContext>>
 >;
 
-function buildElectronManagedSessionContext(
+async function buildElectronManagedSessionContext(
   options: ElectronManagedSessionPolicyOptions,
-): OwnedManagedSessionRestoreContext {
+): Promise<OwnedManagedSessionRestoreContext> {
   const autosavePolicyChangeError = getRunningHeadedAutosavePolicyChangeError(
     options.headedManagedAutosaveInterval,
   );
   if (autosavePolicyChangeError)
     throw new ElectronManagedSessionPolicyError(autosavePolicyChangeError);
-  const context = buildOwnedManagedSessionRestoreContext({
+  const context = await buildOwnedManagedSessionRestoreContext({
     args: [
       "--namespace",
       options.namespace ?? "",
@@ -94,7 +94,7 @@ export async function withOwnedElectronManagedSessionPolicy<T>(
   options: ElectronManagedSessionPolicyOptions,
   run: () => Promise<T>,
 ): Promise<T> {
-  const context = buildElectronManagedSessionContext(options);
+  const context = await buildElectronManagedSessionContext(options);
   const policy = await acquireElectronManagedSessionPolicy(context, options.signal);
   try {
     assertElectronManagedSessionPolicyHeld(policy, options.signal);

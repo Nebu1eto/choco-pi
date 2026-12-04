@@ -78,18 +78,25 @@ function getManifestDirectory(directory: string, restoreKey: string): string {
 
 async function ensureManifestDirectory(path: string, platform: NodeJS.Platform): Promise<boolean> {
   if (platform !== "win32")
-    return ensureOwnerOnlyDirectory(path, platform) && !directoryContainsSymlink(path);
+    return (
+      (await ensureOwnerOnlyDirectory(path, platform)) && !(await directoryContainsSymlink(path))
+    );
   try {
     await mkdir(path, { recursive: true });
     const entry = await lstat(path);
-    return !entry.isSymbolicLink() && entry.isDirectory() && !directoryContainsSymlink(path);
+    return (
+      !entry.isSymbolicLink() && entry.isDirectory() && !(await directoryContainsSymlink(path))
+    );
   } catch {
     return false;
   }
 }
 
-function getCheckoutLineageHash(cwd: string, platform: NodeJS.Platform): string | undefined {
-  const checkoutRoot = resolveManagedSessionRestoreCheckoutRoot(cwd, platform);
+async function getCheckoutLineageHash(
+  cwd: string,
+  platform: NodeJS.Platform,
+): Promise<string | undefined> {
+  const checkoutRoot = await resolveManagedSessionRestoreCheckoutRoot(cwd, platform);
   if (!checkoutRoot) return undefined;
   const normalizedRoot = platform === "win32" ? checkoutRoot.toLowerCase() : checkoutRoot;
   return createHash("sha256")
@@ -97,12 +104,16 @@ function getCheckoutLineageHash(cwd: string, platform: NodeJS.Platform): string 
     .digest("hex");
 }
 
-function isOwnerOnlyLineageDirectory(
+async function isOwnerOnlyLineageDirectory(
   entry: Stats,
   lineageDirectory: string,
   platform: NodeJS.Platform,
-): boolean {
-  if (entry.isSymbolicLink() || !entry.isDirectory() || directoryContainsSymlink(lineageDirectory))
+): Promise<boolean> {
+  if (
+    entry.isSymbolicLink() ||
+    !entry.isDirectory() ||
+    (await directoryContainsSymlink(lineageDirectory))
+  )
     return false;
   if (platform === "win32") return true;
   const uid = hasRuntimeType(process.getuid, "function") ? process.getuid() : undefined;
@@ -117,7 +128,8 @@ async function manifestHasLineage(
   const lineageDirectory = join(directory, OWNED_RESTORE_SNAPSHOT_LINEAGE_DIRECTORY);
   try {
     const directoryEntry = await lstat(lineageDirectory);
-    if (!isOwnerOnlyLineageDirectory(directoryEntry, lineageDirectory, platform)) return false;
+    if (!(await isOwnerOnlyLineageDirectory(directoryEntry, lineageDirectory, platform)))
+      return false;
     const entry = await lstat(join(lineageDirectory, lineage));
     if (entry.isSymbolicLink() || !entry.isFile() || entry.size !== 0) return false;
     return platform === "win32" || (entry.mode & 0o077) === 0;
@@ -440,12 +452,12 @@ async function scanOwnedSnapshots(options: OwnedSnapshotScanOptions): Promise<Ow
   );
 }
 
-function resolveOwnedRestoreKey(
+async function resolveOwnedRestoreKey(
   cwd: string,
   restoreKey: string | null | undefined,
-): string | undefined {
+): Promise<string | undefined> {
   if (restoreKey === undefined)
-    return hasManagedSessionRestoreProjectIdentity(cwd)
+    return (await hasManagedSessionRestoreProjectIdentity(cwd))
       ? createManagedSessionRestoreKey(cwd)
       : undefined;
   return isManagedSessionRestoreKey(restoreKey) ? restoreKey : undefined;
@@ -520,17 +532,18 @@ export async function pruneOwnedManagedSessionRestoreSnapshots(options: {
 }): Promise<number> {
   const parentEnv = options.parentEnv ?? process.env;
   const platform = options.platform ?? process.platform;
-  const restoreKey = resolveOwnedRestoreKey(options.cwd, options.restoreKey);
+  const restoreKey = await resolveOwnedRestoreKey(options.cwd, options.restoreKey);
   if (!restoreKey) return 0;
-  const home = resolveManagedSessionRestoreHome(parentEnv, platform);
+  const home = await resolveManagedSessionRestoreHome(parentEnv, platform);
   if (!home) return 0;
   const directory = getManagedRestoreSessionsDirectory(home, options.namespace);
   const manifestDirectory = getManifestDirectory(directory, restoreKey);
   const hasCurrentManifest = await pathExistsOrIsUnreadable(manifestDirectory);
-  if (!ensureManagedSessionRestoreStorageIsSecure(parentEnv, platform, options.namespace)) return 0;
+  if (!(await ensureManagedSessionRestoreStorageIsSecure(parentEnv, platform, options.namespace)))
+    return 0;
   const tracksManifest = Boolean(options.statePath) || hasCurrentManifest;
   if (tracksManifest && !(await ensureManifestDirectory(manifestDirectory, platform))) return 0;
-  const lineage = getCheckoutLineageHash(options.cwd, platform);
+  const lineage = await getCheckoutLineageHash(options.cwd, platform);
   if (
     tracksManifest &&
     (!lineage || !(await ensureManifestLineage(manifestDirectory, lineage, platform)))

@@ -67,10 +67,10 @@ function idleTimeoutMismatch(args: string[], configuredValue: string): string | 
   return undefined;
 }
 
-function buildInitialExecutionPlan(
+async function buildInitialExecutionPlan(
   scope: PrepareScope,
   preparedArgs: PreparedAgentBrowserArgs,
-): AgentBrowserExecutionPlan {
+): Promise<AgentBrowserExecutionPlan> {
   const { options } = scope;
   const executionPlan = buildScopedExecutionPlan(scope, preparedArgs.args);
   const idleError = idleTimeoutMismatch(preparedArgs.args, options.implicitSessionIdleTimeoutMs);
@@ -78,7 +78,7 @@ function buildInitialExecutionPlan(
   const plannedSessionPageState = options.state.sessionPageState.get(
     getSessionContextKey(plan.sessionName, plan.namespace),
   );
-  const managedStateAccessError = getManagedSessionStateAccessValidationError({
+  const managedStateAccessError = await getManagedSessionStateAccessValidationError({
     args: plan.effectiveArgs,
     currentPageUrl: plannedSessionPageState.tabTarget?.url,
     pageUrlUnknown: plannedSessionPageState.tabTargetUnknown === true,
@@ -201,7 +201,7 @@ function buildOwnedManagedSession(
   executionPlan: AgentBrowserExecutionPlan,
   ownership: SessionOwnership,
   policies: { autosave: HeadedAutosavePolicy; userAgent: CompatibilityUserAgent },
-): OwnedManagedSessionContext | undefined {
+): Promise<OwnedManagedSessionContext | undefined> {
   const { cwd, state } = scope.options;
   const { autosave, userAgent } = policies;
   return buildOwnedManagedSessionRestoreContext({
@@ -303,13 +303,13 @@ export async function planExecution(
   scope: PrepareScope,
   preparedArgs: PreparedAgentBrowserArgs,
 ): Promise<PlannedExecution> {
-  const initialPlan = buildInitialExecutionPlan(scope, preparedArgs);
+  const initialPlan = await buildInitialExecutionPlan(scope, preparedArgs);
   const ownership = describeSessionOwnership(scope, initialPlan);
   const compatiblePlan = adoptOffCurrentCompatibility(scope, initialPlan, preparedArgs, ownership);
   const autosave = resolveHeadedAutosavePolicy(scope, compatiblePlan, ownership);
   let executionPlan = withPolicyError(compatiblePlan, autosave.policyChangeError);
   const userAgent = resolveCompatibilityUserAgent(executionPlan);
-  const ownedManagedSession = buildOwnedManagedSession(scope, executionPlan, ownership, {
+  const ownedManagedSession = await buildOwnedManagedSession(scope, executionPlan, ownership, {
     autosave,
     userAgent,
   });

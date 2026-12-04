@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { canRegisterWebSearchTool, loadAgentBrowserConfigSync } from "./config.ts";
+import { canRegisterWebSearchTool, loadAgentBrowserConfig } from "./config.ts";
 import { AGENT_BROWSER_HOST_PARAMS } from "./input-modes/params.ts";
 import type { AgentBrowserToolResult } from "./orchestration/browser-run/index.ts";
 import {
@@ -40,11 +40,14 @@ export function resolveInstalledDocsPaths(
   return { readmePath: fileURLToPath(new URL("../../../README.md", runtimeModuleUrl)) };
 }
 
-export default function agentBrowserExtension(pi: ExtensionAPI) {
-  const agentBrowserConfig = loadAgentBrowserConfigSync({
+export default async function agentBrowserExtension(pi: ExtensionAPI): Promise<void> {
+  const eventBusOwner = pi.events;
+  const agentBrowserConfig = await loadAgentBrowserConfig({
     cwd: process.cwd(),
     includeProjectConfig: false,
   });
+  if (pi.events !== eventBusOwner)
+    throw new Error("agent_browser runtime scope changed while loading configuration.");
   const webSearchToolAvailable = canRegisterWebSearchTool(agentBrowserConfig);
   const toolPromptGuidelines = buildToolPromptGuidelines({
     browserDefaultProfile: agentBrowserConfig.trustedBrowserDefaultProfile,

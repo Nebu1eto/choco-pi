@@ -10,6 +10,7 @@ import {
   createDispatchContext,
   type DispatchLatencyReport,
   dispatchForFile,
+  loadDispatchProjectConfig,
   formatLatencyReport,
   getLatencyReports,
   type RunnerLatency,
@@ -191,6 +192,7 @@ function scheduleAstGrepWarningScan(
   const runScan = async (): Promise<void> => {
     astGrepWarnDebounceTimers.delete(filePath);
     try {
+      await loadDispatchProjectConfig(filePath, cwd);
       const ctx = createDispatchContext(filePath, cwd, pi, sessionFacts, false);
       if (ctx.kind !== "jsts") return;
 
@@ -1970,6 +1972,7 @@ export async function dispatchLint(
   modifiedRanges?: ModifiedRange[],
   projectRoot?: string,
 ): Promise<string> {
+  await loadDispatchProjectConfig(filePath, cwd, projectRoot);
   const ctx = createDispatchContext(
     filePath,
     cwd,
@@ -2007,6 +2010,7 @@ export async function dispatchLintWithResult(
     telemetryProvider?: string;
   },
 ): Promise<DispatchResult> {
+  await loadDispatchProjectConfig(filePath, cwd, options?.projectRoot);
   const ctx = createDispatchContext(
     filePath,
     cwd,
@@ -2089,6 +2093,7 @@ export async function dispatchLintDetailed(
     hasBlockers: false,
   };
 
+  await loadDispatchProjectConfig(filePath, cwd, options?.projectRoot);
   const ctx = createDispatchContext(
     filePath,
     cwd,
