@@ -753,7 +753,7 @@ export async function createNestedSubagentTools(
 
   const resultTool = defineTool({
     name: NESTED_TOOL_NAMES[1],
-    label: "Get Nested Agent Result",
+    label: "Get nested agent result",
     renderCall: delegationRenderers.renderCall,
     renderResult: delegationRenderers.renderResult,
     description:
@@ -839,7 +839,7 @@ export async function createNestedSubagentTools(
 
   const stopTool = defineTool({
     name: NESTED_TOOL_NAMES[2],
-    label: "Stop Nested Agent",
+    label: "Stop nested agent",
     description: "Stop a running or queued nested agent owned by this parent.",
     parameters: hostParams(
       obj(
@@ -881,7 +881,7 @@ export async function createNestedSubagentTools(
 
   const fastModeTool = defineTool({
     name: NESTED_TOOL_NAMES[3],
-    label: "Set Descendant Fast Mode",
+    label: "Set descendant fast mode",
     description:
       "Enable or disable fast mode for a running or queued descendant owned by this agent.",
     parameters: hostParams(obj({ agent_id: str(), enabled: bool() }, { open: true })),
@@ -910,7 +910,7 @@ export async function createNestedSubagentTools(
 
   const daybreakTool = defineTool({
     name: NESTED_TOOL_NAMES[4],
-    label: "Set Descendant Daybreak",
+    label: "Set descendant Daybreak",
     description:
       "Enable or disable Daybreak for a running or queued descendant owned by this agent.",
     parameters: hostParams(obj({ agent_id: str(), enabled: bool() }, { open: true })),

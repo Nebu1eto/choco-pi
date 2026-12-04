@@ -302,7 +302,7 @@ const waitForTool = defineTool({
 
 const launchBrowserTool = defineTool({
   name: "launch_browser",
-  label: "Launch Browser Context",
+  label: "Launch browser",
   description:
     "Launch the configured Pi-managed CDP browser and return an observed browser-page state.",
   promptSnippet: "Use for browser work that needs a managed CDP context.",
@@ -313,7 +313,7 @@ const launchBrowserTool = defineTool({
 
 const navigateBrowserTool = defineTool({
   name: "navigate_browser",
-  label: "Navigate Browser",
+  label: "Navigate browser",
   description: "Navigate an observed CDP browser-page state to an HTTP(S) URL.",
   promptSnippet: "Native browser windows use act_ui; this tool is CDP-only.",
   parameters: toolParams({ url: str({ maxLength: 8192 }), state_id: stateId }),
@@ -323,7 +323,7 @@ const navigateBrowserTool = defineTool({
 
 const evaluateBrowserTool = defineTool({
   name: "evaluate_browser",
-  label: "Evaluate Browser",
+  label: "Evaluate browser JavaScript",
   description:
     "Evaluate targeted JavaScript in a CDP browser-page state; returned output is strictly bounded.",
   promptSnippet:

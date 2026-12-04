@@ -287,7 +287,7 @@ function toScopedAgentEntry(entry: SubagentTreeEntry): ScopedSubagentTreeAgent {
 export function createScopedSubagentTreeTool(context: ScopedSubagentTreeContext): ToolDefinition {
   return defineTool({
     name: SUBAGENT_TREE_TOOL_NAME,
-    label: "Subagent Tree",
+    label: "List subagent tree",
     description:
       "Read-only tree of agents under your root session: /root, live peers, and your own position (marked <- you). Never shows results.",
     promptSnippet: "Inspect live peers and your tree position",

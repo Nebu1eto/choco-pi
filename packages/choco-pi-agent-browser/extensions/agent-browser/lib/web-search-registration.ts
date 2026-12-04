@@ -152,7 +152,7 @@ export function createDeferredAgentBrowserWebSearchTool(
   };
   return {
     name: AGENT_BROWSER_WEB_SEARCH_TOOL_NAME,
-    label: "Agent Browser Web Search",
+    label: "Search the web with Agent Browser",
     description: `Search the web with Exa or Brave when configured. Returns up to ${MAX_SEARCH_RESULT_COUNT} concise web results.`,
     promptSnippet: "Search the live web with Exa or Brave for current or external information.",
     promptGuidelines: [

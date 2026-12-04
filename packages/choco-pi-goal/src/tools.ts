@@ -72,7 +72,7 @@ function throwToolError(message: string): never {
 export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: ToolHost): void {
   pi.registerTool({
     name: "get_goal",
-    label: "Get Goal",
+    label: "Get goal",
     description: "Get the current Codex-style goal and usage for this pi session.",
     promptSnippet: "Inspect the current goal and usage.",
     promptGuidelines: TOOL_PROMPT_GUIDELINES,
@@ -85,7 +85,7 @@ export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: 
 
   pi.registerTool({
     name: "create_goal",
-    label: "Create Goal",
+    label: "Create goal",
     description: "Create a Codex-style long-running goal for this pi session.",
     promptSnippet: "Create a long-running goal for this session.",
     promptGuidelines: TOOL_PROMPT_GUIDELINES,
@@ -108,7 +108,7 @@ export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: 
 
   pi.registerTool({
     name: "update_goal",
-    label: "Update Goal",
+    label: "Update goal",
     description: "Mark the current goal complete after its objective is achieved.",
     promptSnippet: "Mark the achieved current goal complete.",
     promptGuidelines: TOOL_PROMPT_GUIDELINES,

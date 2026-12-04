@@ -40,7 +40,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
   pi.registerTool(
     defineTool({
       name: "set_subagent_fast_mode",
-      label: "Set Subagent Fast Mode",
+      label: "Set subagent fast mode",
       description:
         "Enable or disable fast mode for a running or queued descendant. Applies deterministically to the accepted generation.",
       promptSnippet: "Change a descendant subagent's fast-mode request",
@@ -69,7 +69,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
   pi.registerTool(
     defineTool({
       name: "set_subagent_daybreak",
-      label: "Set Subagent Daybreak",
+      label: "Set subagent Daybreak",
       description:
         "Enable or disable Daybreak for a running or queued descendant. Entitlement is checked separately.",
       promptSnippet: "Change a descendant subagent's Daybreak request",
@@ -100,7 +100,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
   pi.registerTool(
     defineTool({
       name: SUBAGENT_TREE_TOOL_NAME,
-      label: "Subagent Tree",
+      label: "List subagent tree",
       description:
         "List every subagent record, nested descendants included, as a read-only tree. Never consumes results.",
       promptSnippet: "Inspect the full subagent tree, including nested descendants",
@@ -144,7 +144,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
   pi.registerTool(
     defineTool({
       name: SUBAGENT_STATUS_TOOL_NAME,
-      label: "Subagent Status",
+      label: "Get subagent status",
       description:
         "Read status lines for subagents (nested included) without their results. Never consumes results.",
       promptSnippet: "Read status lines for subagents without consuming results",
@@ -168,7 +168,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
   pi.registerTool(
     defineTool({
       name: SUBAGENT_TOOL_NAMES.GET_RESULT,
-      label: "Get Agent Result",
+      label: "Get agent result",
       renderCall: delegationRenderers.renderCall,
       renderResult: delegationRenderers.renderResult,
       description: "Retrieve a background agent's status or terminal result.",
@@ -303,7 +303,7 @@ export function installAgentControlTools(pi: ExtensionAPI, rt: SubagentsRuntime)
   pi.registerTool(
     defineTool({
       name: SUBAGENT_TOOL_NAMES.STOP,
-      label: "Stop Agent",
+      label: "Stop agent",
       description: "Stop a running or queued background agent.",
       promptSnippet: "Stop a running or queued agent.",
       parameters: hostParams(

@@ -233,7 +233,7 @@ export default function harnessCheckExtension(host: ExtensionAPI | HarnessCheckR
 
   registration.registerHarnessCheckTool({
     name: "harness_check",
-    label: "Harness Check",
+    label: "Check harness",
     description:
       "Check this active Pi host and repository harness readiness without installs, configuration writes, shell startup, or provider calls.",
     promptSnippet: "Check active-host harness readiness with trustworthy runtime provenance.",

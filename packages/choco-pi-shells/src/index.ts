@@ -521,7 +521,7 @@ export default function shellsExtension(pi: ExtensionAPI): void {
   pi.registerTool(
     defineTool({
       name: "shell_start",
-      label: "Start Shell",
+      label: "Start shell",
       description:
         "Start a managed long-running background process. Exit is delivered as a shell-completion notification; do not poll. Keep stdout and stderr on the process (no `> file` redirection); the manager captures both and the Shells viewer shows them live.",
       promptSnippet: "Start a managed long-running background process.",
@@ -569,7 +569,7 @@ export default function shellsExtension(pi: ExtensionAPI): void {
   pi.registerTool(
     defineTool({
       name: "shell_read",
-      label: "Read Shell",
+      label: "Read shell output",
       description: "Read managed process output from absolute byte cursors.",
       promptSnippet: "Read available output from a managed process.",
       parameters: hostParams(readSchema),
@@ -594,7 +594,7 @@ export default function shellsExtension(pi: ExtensionAPI): void {
   pi.registerTool(
     defineTool({
       name: "shell_stop",
-      label: "Stop Shell",
+      label: "Stop shell",
       description: "Stop a managed shell process.",
       promptSnippet: "Stop a managed shell process.",
       parameters: hostParams(stopSchema),
@@ -616,7 +616,7 @@ export default function shellsExtension(pi: ExtensionAPI): void {
   pi.registerTool(
     defineTool({
       name: "shell_list",
-      label: "List Shells",
+      label: "List shells",
       description: "List managed shell processes visible to this session.",
       promptSnippet: "List managed processes visible to this session.",
       parameters: hostParams(listSchema),

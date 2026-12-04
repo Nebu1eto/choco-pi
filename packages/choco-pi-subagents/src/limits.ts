@@ -114,7 +114,7 @@ export function registerSubagentStatusMessage(
 export function createSubagentLimitsTool(controller: SubagentLimitController): ToolDefinition {
   return defineTool({
     name: "subagent_limits",
-    label: "Subagent Limits",
+    label: "Manage subagent limits",
     description:
       "Read or adjust subagent limits only when the user asks for a different limit. " +
       "Values apply to this session only and are not persisted. " +

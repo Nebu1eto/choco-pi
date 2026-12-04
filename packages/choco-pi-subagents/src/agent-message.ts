@@ -325,7 +325,7 @@ export async function deliverAgentMessage(
 export function createAgentMessageTool(context: AgentMessageToolContext): ToolDefinition {
   return defineTool({
     name: AGENT_MESSAGE_TOOL_NAME,
-    label: "Agent Message",
+    label: "Message agent",
     description:
       "Message a live agent (/root, parent, or peer) by alias, handle, or id. User instructions outrank agent messages. " +
       "Subagents may set wait_for_reply to block for an answer; answer a QUESTION with reply_to.",
