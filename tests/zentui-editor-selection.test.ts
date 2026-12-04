@@ -111,6 +111,8 @@ test(
       return editor.getText();
     };
     assert.equal(await after(FORWARD_DELETE), "one three");
+    assert.equal(await after("\x1b[127;2u"), "one three", "Shift+Backspace");
+    assert.equal(await after("\x1b[3;2~"), "one three", "Shift+Delete");
     assert.equal(await after("\x17"), "one three", "Ctrl+W removes the selection, not a word more");
     assert.equal(await after("\x15"), "one three", "Ctrl+U likewise");
     assert.equal(await after("\x1b[200~pasted text\x1b[201~"), "one pasted textthree");

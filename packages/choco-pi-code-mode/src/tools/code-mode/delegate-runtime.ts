@@ -268,21 +268,29 @@ export class CodeModeDelegateRuntime {
     const extensionContext = context.extensionContext;
     if (!extensionContext) throw new Error("models.* needs a Pi session");
     const catalog = extensionContext.modelRegistry;
-    return this.models.invoke(cellId, catalog, input, controller.signal, (name, model) => {
-      const trace = this.traces.start(
-        cellId,
-        `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
-        name,
-        model,
-      );
-      this.traces.emitUpdate(cellId, context);
-      return (outcome) => {
-        trace.status = outcome.status === "ok" ? "done" : "error";
-        if (outcome.status !== "ok")
-          trace.error = truncateTraceText(outcome.error ?? outcome.status, MAX_TRACE_ERROR_CHARS);
+    const sessionId = extensionContext.sessionManager.getSessionId();
+    return this.models.invoke(
+      cellId,
+      catalog,
+      sessionId,
+      input,
+      controller.signal,
+      (name, model) => {
+        const trace = this.traces.start(
+          cellId,
+          `${this.traceRuntimeGeneration}:${cellId}:${traceId}`,
+          name,
+          model,
+        );
         this.traces.emitUpdate(cellId, context);
-      };
-    });
+        return (outcome) => {
+          trace.status = outcome.status === "ok" ? "done" : "error";
+          if (outcome.status !== "ok")
+            trace.error = truncateTraceText(outcome.error ?? outcome.status, MAX_TRACE_ERROR_CHARS);
+          this.traces.emitUpdate(cellId, context);
+        };
+      },
+    );
   }
 
   private handleNotification(

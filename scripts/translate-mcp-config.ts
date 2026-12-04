@@ -52,10 +52,12 @@ const oauth = obj({
   clientName: optionalString,
   callbackUrl: optionalString,
   callbackPort: opt(int({ minimum: 1, maximum: 65535 })),
-  clientRegistration: opt(oneOf(["dcr", "cimd"])),
+  clientRegistration: opt(oneOf(["auto", "dcr", "cimd"])),
   authServerMetadataUrl: optionalString,
 });
-const exposure = oneOf(["codemode", "deferred", "direct", "hidden"]);
+const exposure = oneOf(["codemode", "deferred", "direct", "hidden", "codemode-deferred"]);
+const STATELESS_PROTOCOL = "2026-07-28";
+const MCP_SCHEMA_URL = "https://pi.dev/schemas/mcp.schema.json";
 const common = {
   command: optionalString,
   args: opt(arr(str())),
@@ -66,10 +68,18 @@ const common = {
   type: opt(oneOf(["stdio", "http", "streamable-http"])),
   enabled: opt(bool()),
   timeout: opt(num({ exclusiveMinimum: 0 })),
+  protocol: opt(oneOf(["auto", STATELESS_PROTOCOL])),
   exposure: opt(exposure),
   toolExposure: opt(map(exposure)),
   description: optionalString,
 };
+const topLevel = {
+  $schema: optionalString,
+  autoEnableCodemode: opt(bool()),
+};
+const stdioOnlyFields = ["command", "args", "env", "cwd"];
+const httpOnlyFields = ["url", "headers", "oauth", "auth"];
+const overrideFields = ["enabled", "exposure", "toolExposure"];
 const builtinServer = obj({
   ...common,
   oauth: opt(oauth),
@@ -120,14 +130,17 @@ const legacyServer = obj({
   ...Object.fromEntries(unsupported.map((field) => [field, opt(unknown())])),
 });
 const legacySchema = obj({
+  ...topLevel,
   mcpServers: patternMap("^[A-Za-z0-9_-]+$", legacyServer),
   settings: opt(map(unknown())),
 });
 const builtinSchema = obj({
+  ...topLevel,
   mcpServers: patternMap("^[A-Za-z0-9_-]+$", builtinServer),
 });
 
 type LegacyConfig = Static<typeof legacySchema>;
+type BuiltinConfig = Static<typeof builtinSchema>;
 const isLegacyConfig = compile(legacySchema).check;
 const isBuiltinConfig = compile(builtinSchema).check;
 
@@ -142,7 +155,7 @@ function legacyCallbackUrl(): string {
 }
 
 export type McpTranslation = Readonly<{
-  config: Static<typeof builtinSchema>;
+  config: BuiltinConfig;
   notices: readonly string[];
 }>;
 
@@ -177,7 +190,7 @@ export function translateMcpConfig(
         const {
           auth,
           bearerToken,
-          protocolVersion: _protocol,
+          protocolVersion,
           disabled,
           requestTimeoutMs,
           oauth: oldOauth,
@@ -185,6 +198,11 @@ export function translateMcpConfig(
         } = server;
         const translated = { ...rest };
         for (const field of unsupported) Reflect.deleteProperty(translated, field);
+        if (protocolVersion === STATELESS_PROTOCOL) {
+          if (rest.protocol !== undefined && rest.protocol !== STATELESS_PROTOCOL)
+            throw new McpTranslationError(`Conflicting protocol and protocolVersion for ${name}`);
+          translated.protocol = STATELESS_PROTOCOL;
+        }
         if (disabled !== undefined) translated.enabled = !disabled;
         if (requestTimeoutMs !== undefined) translated.timeout = requestTimeoutMs / 1000;
         if (auth === "bearer") {
@@ -255,13 +273,28 @@ export function translateMcpConfig(
         return [name, translated];
       }),
   );
-  const result = { mcpServers: servers };
+  const result = {
+    $schema: MCP_SCHEMA_URL,
+    autoEnableCodemode: raw.autoEnableCodemode,
+    mcpServers: servers,
+  };
+  if (result.autoEnableCodemode === undefined) Reflect.deleteProperty(result, "autoEnableCodemode");
   if (!isBuiltinConfig(result))
     throw new McpTranslationError(
       "Translated MCP configuration failed built-in schema validation (values withheld)",
     );
-  for (const [name, server] of Object.entries(result.mcpServers)) {
+  validateBuiltinConfig(result, false);
+  return { config: result, notices };
+}
+
+function validateBuiltinConfig(config: BuiltinConfig, allowOverrides: boolean): void {
+  for (const [name, server] of Object.entries(config.mcpServers)) {
     if (server.url) {
+      const misplaced = stdioOnlyFields.filter((field) => Object.hasOwn(server, field));
+      if (misplaced.length)
+        throw new McpTranslationError(
+          `Stdio-only fields for HTTP server ${name}: ${misplaced.join(", ")}`,
+        );
       if (server.type === "stdio")
         throw new McpTranslationError(`Invalid transport type for ${name}`);
       if (!URL.canParse(server.url) || !["http:", "https:"].includes(new URL(server.url).protocol))
@@ -318,12 +351,18 @@ export function translateMcpConfig(
           throw new McpTranslationError(`Invalid OAuth CIMD callbackUrl for ${name}`);
       }
     } else {
+      if (allowOverrides && Object.keys(server).every((key) => overrideFields.includes(key)))
+        continue;
       if (!server.command) throw new McpTranslationError(`Server ${name} requires command or url`);
+      const misplaced = httpOnlyFields.filter((field) => Object.hasOwn(server, field));
+      if (misplaced.length)
+        throw new McpTranslationError(
+          `HTTP-only fields for stdio server ${name}: ${misplaced.join(", ")}`,
+        );
       if (server.type !== undefined && server.type !== "stdio")
         throw new McpTranslationError(`Invalid transport type for ${name}`);
     }
   }
-  return { config: result, notices };
 }
 
 function redact(value: JsonValue): JsonValue {
@@ -346,6 +385,10 @@ export async function translateMcpFile(
     raw = JSON.parse(source);
   } catch {
     throw new McpTranslationError("Invalid MCP JSON (values withheld)");
+  }
+  if (isJsonRecord(raw) && Object.hasOwn(raw, "$schema") && isBuiltinConfig(raw)) {
+    validateBuiltinConfig(raw, true);
+    return "MCP configuration is already in Pi's built-in format; nothing to translate.";
   }
   if (!isJsonRecord(raw) || !isLegacyConfig(raw))
     throw new McpTranslationError("Invalid legacy MCP configuration shape (values withheld)");

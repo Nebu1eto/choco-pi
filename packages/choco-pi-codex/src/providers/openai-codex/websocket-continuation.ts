@@ -82,10 +82,9 @@ function responsesValuesEqual(a: ProtocolValue, b: ProtocolValue | undefined): b
 }
 
 function requestBodiesMatchExceptInput(a: ResponsesBody, b: ResponsesBody): boolean {
-  return responsesValuesEqual(
-    requestBodyForWebSocketContinuationComparison(a),
-    requestBodyForWebSocketContinuationComparison(b),
-  );
+  const { max_output_tokens: _left, ...left } = requestBodyForWebSocketContinuationComparison(a);
+  const { max_output_tokens: _right, ...right } = requestBodyForWebSocketContinuationComparison(b);
+  return responsesValuesEqual(left, right);
 }
 
 function getFunctionCallId<T>(item: T): string | undefined {

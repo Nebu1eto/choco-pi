@@ -6,7 +6,13 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaultMcpConfigPath, translateMcpFile } from "../scripts/translate-mcp-config.ts";
+import { compile } from "@earendil-works/pi-schema";
+import { isJsonRecord } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  defaultMcpConfigPath,
+  translateMcpConfig,
+  translateMcpFile,
+} from "../scripts/translate-mcp-config.ts";
 
 test("default MCP config is mcp.json in CHOCO_PI_HOME/agent standalone and ~/.pi/agent legacy", () => {
   assert.equal(
@@ -37,6 +43,20 @@ const run = promisify(execFile);
 const translatorPath = fileURLToPath(
   new URL("../scripts/translate-mcp-config.ts", import.meta.url),
 );
+
+async function publishedSchemaCheck() {
+  const schema: unknown = JSON.parse(
+    await readFile(
+      new URL(
+        "../node_modules/@earendil-works/pi-coding-agent/schemas/mcp.schema.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(isJsonRecord(schema));
+  return compile(schema).check;
+}
 
 const fakeConfig = {
   mcpServers: {
@@ -111,6 +131,7 @@ test("apply requires explicit opt-in, translates fields, and creates an exact ti
   assert.equal(output.includes("fake-bearer-token"), false);
   const result: unknown = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(result, {
+    $schema: "https://pi.dev/schemas/mcp.schema.json",
     mcpServers: {
       github: {
         url: fakeConfig.mcpServers.github.url,
@@ -202,6 +223,9 @@ test("input and translated output validation fail without exposing values", asyn
     JSON.stringify({ mcpServers: { test: { url: 3, bearerToken: "fake-token" } } }),
     JSON.stringify({ mcpServers: { test: { url: "fake-invalid-url-secret" } } }),
     JSON.stringify({
+      mcpServers: { test: { url: "https://example.test", command: "fake-command-secret" } },
+    }),
+    JSON.stringify({
       mcpServers: {
         test: {
           url: "https://example.test",
@@ -241,8 +265,58 @@ test("OAuth defaults to an empty configuration and milliseconds become seconds",
   await translateMcpFile(path, true);
   const result: unknown = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(result, {
+    $schema: "https://pi.dev/schemas/mcp.schema.json",
     mcpServers: { test: { url: "https://example.test", timeout: 60, oauth: {} } },
   });
+});
+
+test("translated output satisfies Pi's published schema and keeps only the stateless protocolVersion", async () => {
+  const { config } = translateMcpConfig({
+    mcpServers: {
+      bearer: {
+        url: "https://example.test/mcp",
+        auth: "bearer",
+        bearerToken: "fake-token",
+        protocolVersion: "2025-06-18",
+        requestTimeoutMs: 1500,
+      },
+      registered: { url: "https://example.test", auth: "oauth", oauth: { clientId: "fake-id" } },
+      stateless: { command: "fake-executable", protocolVersion: "2026-07-28" },
+      current: {
+        url: "https://example.test",
+        protocol: "auto",
+        exposure: "codemode-deferred",
+        oauth: { clientRegistration: "auto" },
+      },
+    },
+  });
+  assert.equal(config.mcpServers.stateless.protocol, "2026-07-28");
+  assert.equal(Object.hasOwn(config.mcpServers.bearer, "protocol"), false);
+  assert.equal(config.mcpServers.current.protocol, "auto");
+  assert.equal((await publishedSchemaCheck())(config), true);
+});
+
+test("a Pi built-in configuration with $schema is recognised and never rewritten", async (t) => {
+  const builtin = {
+    $schema: "https://pi.dev/schemas/mcp.schema.json",
+    autoEnableCodemode: false,
+    mcpServers: {
+      remote: {
+        url: "https://example.test/mcp",
+        protocol: "2026-07-28",
+        exposure: "codemode-deferred",
+        oauth: { clientId: "fake-id", clientRegistration: "auto" },
+      },
+      local: { command: "fake-executable", protocol: "auto" },
+      inherited: { enabled: false },
+    },
+  };
+  assert.equal((await publishedSchemaCheck())(builtin), true);
+  const source = JSON.stringify(builtin);
+  const { root, path } = await fixture(t, source);
+  assert.match(await translateMcpFile(path, true), /already in Pi's built-in format/);
+  assert.equal(await readFile(path, "utf8"), source);
+  assert.deepEqual(await readdir(root), ["mcp.json"]);
 });
 
 test("--skip leaves a named server out with a notice and rejects unknown names", async (t) => {

@@ -59,11 +59,13 @@ interface ImagesCall {
   aspectRatio?: string | undefined;
   size?: string | undefined;
   signal?: AbortSignal | undefined;
+  sessionId?: string | undefined;
 }
 
 interface ClassifierCall {
   context: ClassifierContext;
   signal?: AbortSignal | undefined;
+  sessionId?: string | undefined;
 }
 
 function usage(total: number): Usage {
@@ -151,9 +153,9 @@ function fakeRegistry(
     classify: (
       _model: ClassifierModel<ClassifierApi>,
       context: ClassifierContext,
-      options?: { signal?: AbortSignal },
+      options?: Omit<ClassifierCall, "context">,
     ) => {
-      const call: ClassifierCall = { context, signal: options?.signal };
+      const call: ClassifierCall = { context, ...options };
       classifyCalls.push(call);
       return classifyImpl(call);
     },
@@ -179,7 +181,9 @@ async function runCell(
   t.after(() => client.shutdown());
   const extensionContext = createToolContextFixture({
     modelRegistry: registry,
-    sessionManager: reinterpretHostValue<ExtensionToolContext["sessionManager"]>({}),
+    sessionManager: reinterpretHostValue<ExtensionToolContext["sessionManager"]>({
+      getSessionId: () => "session-models",
+    }),
   });
   const response = await client.execute(`// @exec: {"yield_time_ms":20000}\n${source}`, {
     cwd: process.cwd(),
@@ -324,6 +328,7 @@ test("model calls run at most four at once per cell and pass cancellation throug
     calls.invoke(
       "cell",
       registry,
+      undefined,
       request,
       controller.signal,
       () => (outcome) => outcomes.push(outcome.status),
@@ -596,9 +601,16 @@ test("models.classify shares the per-cell concurrency limit and usage accounting
     classifyRequest,
     imageRequest,
   ].map((request) =>
-    calls.invoke("cell-mixed", registry, request, controller.signal, (name, model) => (outcome) => {
-      recorded.push({ name, model, status: outcome.status });
-    }),
+    calls.invoke(
+      "cell-mixed",
+      registry,
+      undefined,
+      request,
+      controller.signal,
+      (name, model) => (outcome) => {
+        recorded.push({ name, model, status: outcome.status });
+      },
+    ),
   );
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(active, MAX_CONCURRENT_MODEL_CALLS);
@@ -634,6 +646,7 @@ test("models.classify preserves own __proto__ keys in state, questions, and choi
   await calls.invoke(
     "cell-proto",
     registry,
+    undefined,
     {
       method: "classify",
       args: [
@@ -654,4 +667,47 @@ test("models.classify preserves own __proto__ keys in state, questions, and choi
   assert.ok(protoQuestion && protoQuestion.type === "choice");
   assert.equal(Object.prototype.hasOwnProperty.call(protoQuestion.criteria, "__proto__"), true);
   assert.equal(protoQuestion.criteria["__proto__"], "proto choice");
+});
+
+test("models.classify and models.generateImages forward the current session id only when one exists", async (t) => {
+  const { registry, calls, classifyCalls } = fakeRegistry(async () => imagesResult());
+  const classifyArgs = {
+    state: { item: "x" },
+    questions: {
+      ok: { type: "bool", instructions: "ok?", criteria: { true: "yes", false: "no" } },
+    },
+  };
+  const response = await runCell(
+    t,
+    registry,
+    [
+      'const shot = await models.generateImages({ provider: "acme", id: "painter" }, { input: [{ type: "text", text: "cat" }] });',
+      "image(shot.output[0]);",
+      `await models.classify({ provider: "acme", id: "judge" }, ${JSON.stringify(classifyArgs)});`,
+    ].join("\n"),
+  );
+  assert.equal(scriptError(response), "");
+  assert.equal(calls[0]?.sessionId, "session-models");
+  assert.equal(classifyCalls[0]?.sessionId, "session-models");
+  const direct = new CodeModeModelCalls();
+  const requests = [
+    {
+      method: "generateImages",
+      args: [{ provider: "acme", id: "painter" }, { input: [{ type: "text", text: "cat" }] }],
+    },
+    { method: "classify", args: [{ provider: "acme", id: "judge" }, classifyArgs] },
+  ];
+  for (const request of requests)
+    await direct.invoke(
+      "cell-anonymous",
+      registry,
+      undefined,
+      request,
+      new AbortController().signal,
+      () => () => {},
+    );
+  assert.equal(calls.length, 2);
+  assert.equal(classifyCalls.length, 2);
+  assert.equal(Object.hasOwn(calls[1] ?? {}, "sessionId"), false);
+  assert.equal(Object.hasOwn(classifyCalls[1] ?? {}, "sessionId"), false);
 });

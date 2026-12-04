@@ -207,6 +207,7 @@ export type TaskLineageSummary = {
 
 export type AuditTaskOptions = {
   projectSessionDirectory: string;
+  sessionFile?: string;
   taskId: string;
   rootSessionId: string;
   updatedAt?: string;

@@ -386,7 +386,7 @@ export function streamGoogleAntigravityWith(
     }
     if (output.stopReason === "error") {
       throw new AntigravityError({
-        kind: "invalid_request",
+        kind: output.rawStopReason === "MALFORMED_RESPONSE" ? "server" : "invalid_request",
         detail: `the model stopped with finish reason ${output.rawStopReason ?? "unknown"}`,
       });
     }

@@ -1,7 +1,7 @@
 import type { AppKeybinding } from "@earendil-works/pi-coding-agent";
 import {
   CURSOR_MARKER,
-  decodeKittyPrintable,
+  decodePrintableKey,
   getKeybindings,
   isKeyRelease,
   type KeyId,
@@ -178,13 +178,6 @@ function cuts(data: string): boolean {
   return matchesKey(data, "ctrl+x") || matchesKey(data, "super+x");
 }
 
-function isModifyOtherKeysPrintable(data: string): boolean {
-  if (!data.startsWith("\x1b[27;") || !data.endsWith("~")) return false;
-  const [modifier, code, ...more] = data.slice(5, -1).split(";");
-  if (more.length > 0 || (modifier !== "1" && modifier !== "2")) return false;
-  return code !== undefined && /^\d+$/.test(code) && Number(code) >= 32;
-}
-
 const DELETING = [
   "tui.editor.deleteCharBackward",
   "tui.editor.deleteCharForward",
@@ -198,8 +191,7 @@ function insertsText(data: string): boolean {
   if (data.includes("\x1b[200~")) return true;
   const keys = getKeybindings();
   if (keys.matches(data, "tui.input.newLine") || keys.matches(data, "tui.editor.yank")) return true;
-  if (matchesKey(data, "shift+space") || decodeKittyPrintable(data) !== undefined) return true;
-  if (isModifyOtherKeysPrintable(data)) return true;
+  if (matchesKey(data, "shift+space") || decodePrintableKey(data) !== undefined) return true;
   const code = data.charCodeAt(0);
   return code >= 32 && code !== 127;
 }

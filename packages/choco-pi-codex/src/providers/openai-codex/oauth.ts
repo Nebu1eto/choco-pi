@@ -232,7 +232,10 @@ function startLocalOAuthServer(state: string): Promise<{
     server
       .listen(1455, getCallbackHost(), () =>
         resolve({
-          close: () => server.close(),
+          close: () => {
+            server.close();
+            server.closeAllConnections();
+          },
           cancelWait: () => settleWait?.(null),
           waitForCode: () => waitForCodePromise,
         }),

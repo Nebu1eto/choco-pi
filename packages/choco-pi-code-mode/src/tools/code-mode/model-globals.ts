@@ -13,6 +13,8 @@ import type {
   JsonValue,
   ModelType,
   ModelTypeMap,
+  ModelsClassifierOptions,
+  ModelsImagesOptions,
   Usage,
 } from "@earendil-works/pi-ai";
 import { getDocsPath, type ModelRegistry } from "@earendil-works/pi-coding-agent";
@@ -118,6 +120,7 @@ export class CodeModeModelCalls {
   async invoke(
     cellId: string,
     catalog: ModelCatalog,
+    sessionId: string | undefined,
     input: BoundaryValue,
     signal: AbortSignal,
     record: ModelCallRecorder,
@@ -149,9 +152,9 @@ export class CodeModeModelCalls {
       return { value: model === undefined ? undefined : toModelInfo(model) };
     }
     if (input.method === "classify")
-      return { value: await classify(state, catalog, args, signal, record) };
+      return { value: await classify(state, catalog, sessionId, args, signal, record) };
     if (input.method === "generateImages")
-      return { value: await generateImages(state, catalog, args, signal, record) };
+      return { value: await generateImages(state, catalog, sessionId, args, signal, record) };
     throw new Error(`models.${input.method} is not available`);
   }
 
@@ -201,6 +204,7 @@ export class CodeModeModelCalls {
 async function classify(
   state: CellModelState,
   catalog: ModelCatalog,
+  sessionId: string | undefined,
   args: BoundaryValue[],
   signal: AbortSignal,
   record: ModelCallRecorder,
@@ -208,14 +212,17 @@ async function classify(
   const [model, context] = args;
   const resolved = resolveModel(catalog, "models.classify", "classifier", model);
   const checkedContext = checkClassifierContext(context);
+  const options: ModelsClassifierOptions = { signal };
+  if (sessionId) options.sessionId = sessionId;
   return runLimitedModelCall(state, "models.classify", resolved, signal, record, () =>
-    catalog.classify(resolved, checkedContext, { signal }),
+    catalog.classify(resolved, checkedContext, options),
   );
 }
 
 async function generateImages(
   state: CellModelState,
   catalog: ModelCatalog,
+  sessionId: string | undefined,
   args: BoundaryValue[],
   signal: AbortSignal,
   record: ModelCallRecorder,
@@ -223,14 +230,15 @@ async function generateImages(
   const [model, context, rawOptions] = args;
   const resolved = resolveModel(catalog, "models.generateImages", "image", model);
   const checkedContext = checkImagesContext(context);
-  const options = checkImagesOptions(rawOptions);
+  const options: ModelsImagesOptions = { ...checkImagesOptions(rawOptions), signal };
+  if (sessionId) options.sessionId = sessionId;
   const result = await runLimitedModelCall(
     state,
     "models.generateImages",
     resolved,
     signal,
     record,
-    () => catalog.generateImages(resolved, checkedContext, { ...options, signal }),
+    () => catalog.generateImages(resolved, checkedContext, options),
   );
   state.generatedImages += result.output.filter((block) => block.type === "image").length;
   return result;

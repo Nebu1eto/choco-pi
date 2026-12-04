@@ -1,6 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
-  decodeKittyPrintable,
+  decodePrintableKey,
   matchesKey,
   truncateToWidth,
   visibleWidth,
@@ -52,8 +52,8 @@ const PICKER_HINTS = {
 } satisfies Record<PickerMode, string>;
 
 function printableKey(data: string): string | undefined {
-  const kitty = decodeKittyPrintable(data);
-  if (kitty) return kitty.toLowerCase();
+  const decoded = decodePrintableKey(data);
+  if (decoded) return decoded.toLowerCase();
   if (data.length !== 1) return undefined;
   const code = data.codePointAt(0) ?? 0;
   return code >= 0x20 && code !== 0x7f ? data.toLowerCase() : undefined;

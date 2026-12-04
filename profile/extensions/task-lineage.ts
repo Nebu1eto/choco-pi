@@ -64,9 +64,14 @@ export type { ParentState } from "./task-lineage/branch-state.ts";
 export type TaskLineageDependencies = {
   now(): string;
   createTaskId(): string;
-  snapshotProjectSessions(directory: string, capturedAt: string): Promise<TaskSessionSnapshot>;
+  snapshotProjectSessions(
+    directory: string,
+    capturedAt: string,
+    sessionFile: string,
+  ): Promise<TaskSessionSnapshot>;
   auditTaskLineage(options: {
     projectSessionDirectory: string;
+    sessionFile: string;
     taskId: string;
     rootSessionId: string;
     updatedAt?: string;
@@ -116,7 +121,13 @@ export function createTaskLineageExtension(
       outcome: TerminalOutcome,
       findings: FindingCounts,
     ):
-      | { taskId: string; rootSessionId: string; directory: string; updatedAt: string }
+      | {
+          taskId: string;
+          rootSessionId: string;
+          directory: string;
+          sessionFile: string;
+          updatedAt: string;
+        }
       | undefined => {
       const active = state.active;
       if (!active || active.terminalized) return undefined;
@@ -147,6 +158,7 @@ export function createTaskLineageExtension(
         taskId: active.taskId,
         rootSessionId: active.rootSessionId,
         directory: state.projectSessionDirectory,
+        sessionFile: state.sessionFile,
         updatedAt: finishedAt,
       };
     };
@@ -156,6 +168,7 @@ export function createTaskLineageExtension(
         taskId: string;
         rootSessionId: string;
         directory: string;
+        sessionFile: string;
         updatedAt: string;
       },
       owner?: HostState,
@@ -181,6 +194,7 @@ export function createTaskLineageExtension(
       try {
         summary = await dependencies.auditTaskLineage({
           projectSessionDirectory: request.directory,
+          sessionFile: request.sessionFile,
           taskId: request.taskId,
           rootSessionId: request.rootSessionId,
           updatedAt: request.updatedAt,
@@ -305,6 +319,7 @@ export function createTaskLineageExtension(
       if (!permitted) return;
       const sessionId = state.sessionId;
       const projectSessionDirectory = state.projectSessionDirectory;
+      const sessionFile = state.sessionFile;
       const parentSessionId = state.parentSessionId;
       const taskId = safeId(dependencies.createTaskId());
       const startedAt = dependencies.now();
@@ -313,6 +328,7 @@ export function createTaskLineageExtension(
       const snapshot = await dependencies.snapshotProjectSessions(
         projectSessionDirectory,
         startedAt,
+        sessionFile,
       );
       if (!isOwner(owner)) return;
       pi.appendEntry(

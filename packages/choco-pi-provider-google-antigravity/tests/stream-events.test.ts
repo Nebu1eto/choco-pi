@@ -306,4 +306,17 @@ describe("stream normalization", () => {
     );
     assert.equal(isRetryableAssistantError(result), false);
   });
+
+  it("reports a MALFORMED_RESPONSE stop as a retryable server error", async () => {
+    const { result } = await replay([
+      sseEvent({
+        candidates: [{ content: { parts: [{ text: "x" }] }, finishReason: "MALFORMED_RESPONSE" }],
+      }),
+    ]);
+    assert.equal(result.stopReason, "error");
+    assert.equal(result.rawStopReason, "MALFORMED_RESPONSE");
+    assert.equal(parseAntigravityErrorMessage(result.errorMessage ?? "")?.kind, "server");
+    assert.match(result.errorMessage ?? "", /MALFORMED_RESPONSE/u);
+    assert.equal(isRetryableAssistantError(result), true);
+  });
 });

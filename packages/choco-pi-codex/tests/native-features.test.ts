@@ -242,6 +242,24 @@ test("new native-steerable responses send full history instead of cached previou
   assert.deepEqual(full.input, [warm, reply, question]);
 });
 
+test("a changed max_output_tokens keeps the cached WebSocket continuation", () => {
+  const first = { role: "user", content: "first" };
+  const reply = { role: "assistant", content: "ready" };
+  const question = { role: "user", content: "next" };
+  const initial = { ...body(), input: [first], max_output_tokens: 4096 };
+  const continuation = {
+    lastRequestBody: initial,
+    lastResponseId: "first-response",
+    lastResponseItems: [reply],
+  };
+  const next = { ...initial, input: [first, reply, question], max_output_tokens: 2048 };
+  const result = buildCachedWebSocketRequestBody(continuation, next);
+  assert.equal(result.decision, "delta");
+  assert.equal(result.body.previous_response_id, "first-response");
+  assert.deepEqual(result.body.input, [question]);
+  assert.equal(result.body.max_output_tokens, 2048);
+});
+
 for (const terminal of ["response.completed", "response.incomplete"]) {
   test(`steering buffers the automatic successor after ${terminal}`, async () => {
     const { socket, connection, events, statuses } = await active(terminal);

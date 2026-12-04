@@ -134,7 +134,9 @@ sent, only its digests.
   does not match the schema fails as `malformed_response`; it is never dropped silently.
 - Stop reason: `STOP` → stop, `MAX_TOKENS` → length, any tool call → toolUse. Every other finish
   reason (SAFETY, RECITATION, MALFORMED_FUNCTION_CALL, …) fails as a non-retryable
-  `invalid_request` naming the reason, with `rawStopReason` kept. pi-ai's `mapStopReason` uses the
+  `invalid_request` naming the reason, with `rawStopReason` kept. The transient
+  `MALFORMED_RESPONSE` stop fails as a retryable `server` error instead, so Pi retries it as it
+  does for its native Google adapters. pi-ai's `mapStopReason` uses the
   same table but takes the @google/genai enum and throws on unknown values, so the table is
   restated here. A body that ends without a finish reason is a retryable `network` error.
 - Abort: `options.signal` reaches fetch, the body reads, and the retry sleep. An abort ends the

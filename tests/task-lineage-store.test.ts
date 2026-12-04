@@ -621,6 +621,71 @@ test("linked parallel spawns preserve roles and review revisions across timestam
   assert.equal(review?.reviewRevision, "refs/heads/review-parallel");
 });
 
+test("audits a root session file outside the not-yet-created session directory", async (context) => {
+  const base = await mkdtemp(path.join(tmpdir(), "task-lineage-outside-"));
+  context.after(() => rm(base, { recursive: true, force: true }));
+  const outside = path.join(base, "outside");
+  const directory = path.join(base, "sessions");
+  await mkdir(outside);
+  const rootFile = path.join(outside, "root.jsonl");
+  const taskId = "task-outside";
+  await writeSession(rootFile, "root-session", undefined, []);
+  const before = await snapshotProjectSessions(directory, START, rootFile);
+  assert.deepEqual(
+    before.sessions.map((entry) => entry.sessionId),
+    ["root-session"],
+  );
+  await appendFile(
+    rootFile,
+    [
+      custom(
+        "task-start",
+        TASK_BOUNDARY_CUSTOM_TYPE,
+        createTaskStartRecord({
+          taskId,
+          rootSessionId: "root-session",
+          parentSessionId: null,
+          role: "root",
+          purpose: "coordination",
+          startedAt: START,
+          snapshot: before,
+        }),
+      ),
+      custom(
+        "spawn-implementation",
+        TASK_PARTICIPANT_CUSTOM_TYPE,
+        createParticipantSpawnRecord({
+          taskId,
+          toolCallId: "spawn-implementation",
+          role: "implementation",
+          purpose: "implementation",
+          linkedSessionId: "child-session",
+          auditWorker: false,
+        }),
+      ),
+    ]
+      .map(jsonLine)
+      .join(""),
+  );
+  await mkdir(directory);
+  await writeSession(path.join(directory, "child.jsonl"), "child-session", rootFile, []);
+
+  const summary = await auditTaskLineage({
+    projectSessionDirectory: directory,
+    sessionFile: rootFile,
+    taskId,
+    rootSessionId: "root-session",
+    updatedAt: END,
+  });
+  assert.deepEqual(
+    summary.participants.map((participant) => [participant.sessionId, participant.role]),
+    [
+      ["child-session", "implementation"],
+      ["root-session", "root"],
+    ],
+  );
+});
+
 test("surfaces rejected oversized headers as unavailable coverage", async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-header-"));
   context.after(() => rm(directory, { recursive: true, force: true }));

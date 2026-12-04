@@ -177,6 +177,9 @@ test("the picker maps its action keys and navigation keys", () => {
   assert.deepEqual(resolvePickerKey("b"), { kind: "act", action: "rollback" });
   assert.deepEqual(resolvePickerKey("f"), { kind: "act", action: "fork" });
   assert.deepEqual(resolvePickerKey("R"), { kind: "act", action: "rewind" });
+  assert.deepEqual(resolvePickerKey("\u001b[27;2;66~"), { kind: "act", action: "rollback" });
+  assert.deepEqual(resolvePickerKey("\u001b[102u"), { kind: "act", action: "fork" });
+  assert.equal(resolvePickerKey("\u001b[27;5;114~"), undefined);
   assert.deepEqual(resolvePickerKey("\r"), { kind: "choose" });
   assert.deepEqual(resolvePickerKey("\u001b"), { kind: "cancel" });
   assert.deepEqual(resolvePickerKey("\u001b[A"), { kind: "move", delta: -1 });

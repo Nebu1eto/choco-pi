@@ -105,6 +105,7 @@ async function collectJsonlFiles(
 export async function listProjectSessionJsonl(
   projectSessionDirectory: string,
   limit = MAX_SESSIONS,
+  sessionFiles: readonly string[] = [],
 ): Promise<{
   sessions: SessionJsonlHeader[];
   unavailable: UnavailableSessionHeader[];
@@ -113,6 +114,13 @@ export async function listProjectSessionJsonl(
   const directory = path.resolve(String(projectSessionDirectory));
   const boundedLimit = Math.max(1, Math.min(MAX_SESSIONS, Math.floor(limit)));
   const listing = await collectJsonlFiles(directory, boundedLimit);
+  const listed = new Set(listing.files);
+  for (const sessionFile of sessionFiles) {
+    const resolved = path.resolve(String(sessionFile));
+    if (listed.has(resolved)) continue;
+    listed.add(resolved);
+    listing.files.push(resolved);
+  }
   const byId = new Map<string, SessionJsonlHeader>();
   const unavailable: UnavailableSessionHeader[] = [];
   for (const filePath of listing.files) {
@@ -159,12 +167,14 @@ export async function listProjectSessionJsonl(
 export async function snapshotProjectSessions(
   projectSessionDirectory: string,
   capturedAt: string,
+  sessionFile?: string,
   limit = MAX_SESSIONS,
 ): Promise<TaskSessionSnapshot> {
   const directory = path.resolve(String(projectSessionDirectory));
   const timestamp = String(capturedAt);
   const boundedLimit = Math.max(1, Math.min(MAX_SESSIONS, Math.floor(limit)));
-  const listing = await listProjectSessionJsonl(directory, boundedLimit);
+  const sessionFiles = sessionFile === undefined ? [] : [String(sessionFile)];
+  const listing = await listProjectSessionJsonl(directory, boundedLimit, sessionFiles);
   return createTaskSessionSnapshot(listing, timestamp);
 }
 
@@ -407,6 +417,7 @@ function addFindings(target: FindingCounts, source: FindingCounts): void {
 
 export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskLineageSummary> {
   const directory = path.resolve(String(options.projectSessionDirectory));
+  const sessionFiles = options.sessionFile === undefined ? [] : [String(options.sessionFile)];
   const taskId = String(options.taskId);
   const rootSessionId = String(options.rootSessionId);
   const requestedUpdatedAt =
@@ -415,7 +426,7 @@ export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskL
   if (!safeIdentifier(taskId) || !safeIdentifier(rootSessionId) || !updatedAt)
     throw new TypeError("invalid audit options");
 
-  const listing = await listProjectSessionJsonl(directory);
+  const listing = await listProjectSessionJsonl(directory, MAX_SESSIONS, sessionFiles);
   if (listing.truncated)
     throw new TaskLineageOperationalError(
       "audit-listing-truncated",
