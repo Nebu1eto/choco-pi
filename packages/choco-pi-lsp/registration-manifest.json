@@ -3,7 +3,7 @@
     {
       "metadata": {
         "name": "diagnostics_report",
-        "label": "Project Diagnostics",
+        "label": "Project diagnostics",
         "description": "Query cached, edited-file, or project-wide diagnostic state.",
         "promptSnippet": "Review cached or project-wide diagnostics.",
         "parameters": {
@@ -60,7 +60,7 @@
     {
       "metadata": {
         "name": "lsp_diagnostics",
-        "label": "LSP Diagnostics",
+        "label": "Get LSP diagnostics",
         "description": "Get language-server diagnostics for files or directories.",
         "promptSnippet": "Check files or directories for language-server diagnostics.",
         "parameters": {
@@ -106,7 +106,7 @@
     {
       "metadata": {
         "name": "symbol_search",
-        "label": "Symbol Search",
+        "label": "Search symbols",
         "description": "Find relevant files with a ranked identifier index.",
         "promptSnippet": "Find relevant files by identifier.",
         "parameters": {
@@ -140,7 +140,7 @@
     {
       "metadata": {
         "name": "project_report",
-        "label": "Project Report",
+        "label": "Project report",
         "description": "Summarize project structure and risks from the review graph.",
         "promptSnippet": "Orient within a project using its review graph.",
         "parameters": {
@@ -167,7 +167,7 @@
     {
       "metadata": {
         "name": "module_report",
-        "label": "Module Report",
+        "label": "Module report",
         "description": "Summarize a module's symbols, relationships, and risks.",
         "promptSnippet": "Inspect a module's symbols and relationships.",
         "parameters": {
@@ -216,7 +216,7 @@
     {
       "metadata": {
         "name": "read_symbol",
-        "label": "Read Symbol",
+        "label": "Read symbol",
         "description": "Read the verbatim source of one named symbol or callback.",
         "promptSnippet": "Read one symbol's body instead of the whole file",
         "parameters": {
@@ -243,7 +243,7 @@
     {
       "metadata": {
         "name": "read_enclosing",
-        "label": "Read Enclosing",
+        "label": "Read enclosing code",
         "description": "Read the smallest useful symbol or callback enclosing a line.",
         "promptSnippet": "Read the enclosing symbol or callback body for a line",
         "parameters": {
@@ -287,7 +287,7 @@
     {
       "metadata": {
         "name": "lsp_activate_tools",
-        "label": "Activate choco-pi-lsp Tools",
+        "label": "Activate choco-pi-lsp tools",
         "description": "Activate one or more situational choco-pi-lsp tools that stay registered but inactive by default, so the default tool list stays lean. Call this ONCE with the tools you need before using them — they become callable starting the NEXT turn. Available:\nast_grep_search — AST-aware structural code search across ~40 languages (ast-grep patterns).\nast_grep_replace — AST-aware structural code rewrite/refactor (ast-grep patterns).\nast_grep_outline — Syntax-only file/dir structure (symbols/imports/exports/members) via ast-grep outline — no index/LSP.\nast_grep_dump — Dump the tree-sitter AST for a source snippet to discover node kinds/field names.\nlsp_navigation — IDE-style LSP navigation: definition, references, implementation, rename, call hierarchy.\ndiagnostic_mark — Record a disposition for a diagnostic: false-positive / suppress (inline ignore comment) / defer (this session) / flagged (to fix).",
         "promptSnippet": "Activate situational ast-grep / lsp_navigation tools before using them",
         "parameters": {
@@ -318,7 +318,7 @@
     {
       "metadata": {
         "name": "ast_grep_search",
-        "label": "AST Search",
+        "label": "Search code patterns",
         "description": "Search code using AST-aware pattern matching. IMPORTANT: Use specific AST patterns, NOT text search.\n\n✅ GOOD patterns (complete AST shapes; $$$ accepts zero or more nodes):\n  - function $NAME($$$ARGS) { $$$BODY } (function declaration)\n  - fetchMetrics($$$ARGS)             (call with any arguments)\n  - import { $$$NAMES } from \"module-name\" (exact string-literal import)\n  - console.log($MSG)                 (method call)\n\n❌ BAD patterns (multiple nodes / raw text):\n  - it\"test name\"                     (missing parens - use it($TEST))\n  - console.log without args           (incomplete code)\n  - arbitrary text without code structure\n\nMetavariables match AST nodes, not text inside quoted string literals: `from \"$PATH\"` matches the literal text $PATH. Use an exact quoted string for a known import, or grep for wildcard text. Use 'paths' to scope to specific files/folders. Use 'node_kind' to find every node of a known AST kind, or 'ast_grep_dump' first when the kind is unknown. Avoid 'selector' unless you know the exact AST node kind; it narrows matching and does not extract fields. If this tool is inactive, call lsp_activate_tools with tools=[\"ast_grep_search\"]; activation takes effect next turn. If zero matches, retry once with a simpler AST pattern, then use ast_grep_dump on a small representative snippet before falling back to grep.",
         "promptSnippet": "AST-aware structural code search",
         "parameters": {
@@ -435,7 +435,7 @@
     {
       "metadata": {
         "name": "ast_grep_replace",
-        "label": "AST Replace",
+        "label": "Replace code patterns",
         "description": "Replace code using AST-aware pattern matching. IMPORTANT: Use specific AST patterns, not text. Dry-run by default (use apply=true to apply).\n\n✅ GOOD patterns (single AST node):\n  - pattern='console.log($MSG)' rewrite='logger.info($MSG)'\n  - pattern='var $X' rewrite='let $X'\n  - pattern='function $NAME() { }' rewrite='' (delete)\n\n❌ BAD patterns (will error):\n  - Raw text without code structure\n  - Missing parentheses: use it($TEST) not it\"text\"\n  - Incomplete code fragments\n\nAlways use 'paths' to scope to specific files/folders. Dry-run first to preview changes.",
         "promptSnippet": "AST-aware structural find-and-replace",
         "parameters": {
@@ -527,7 +527,7 @@
     {
       "metadata": {
         "name": "ast_grep_outline",
-        "label": "AST-Grep Outline",
+        "label": "Outline code structure",
         "description": "Syntax-only code structure (symbols, imports, exports, and members) via `ast-grep outline`. Fast, local, no index/LSP/cross-file semantics — useful for languages or structures where choco-pi-lsp's own extractor is weak, or for a raw second opinion.\n\nPrefer module_report for choco-pi-lsp-aware navigation (who-uses-this, complexity/fanout, recommended_reads, blast radius, callback handles). Use ast_grep_outline when you want the syntax tree's own view of a file or a whole directory.\n\nReturns JSON: per file, `items[]` with name/symbolType/signature/range, `isExported`/`isImport`, nested `members[]` (with `isPublic`), and ready `read` args on every entry. NOTE: structure only — an outline is NOT a read of a symbol's body (use read_symbol/read_enclosing for that).",
         "promptSnippet": "Inspect a syntax-only ast-grep code outline.",
         "parameters": {
@@ -616,7 +616,7 @@
     {
       "metadata": {
         "name": "ast_grep_dump",
-        "label": "AST-Grep Dump",
+        "label": "Dump AST",
         "description": "Dump the tree-sitter AST for a source snippet using ast-grep CLI. Use when ast_grep_search returns zero matches and you need exact node kinds, field names, or nesting. Named nodes only by default; include_anonymous=true shows punctuation/CST nodes too.",
         "promptSnippet": "Inspect AST node kinds before writing ast-grep patterns",
         "parameters": {
@@ -672,7 +672,7 @@
     {
       "metadata": {
         "name": "lsp_navigation",
-        "label": "LSP Navigate",
+        "label": "Navigate code with LSP",
         "description": "Navigate code using LSP (Language Server Protocol). LSP is enabled by default; disable with --no-lsp.\nOperations:\n- definition: Jump to where a symbol is defined\n- type_definition: Jump to the definition of a symbol's TYPE (e.g. the class/interface of a variable)\n- declaration: Jump to a symbol's declaration (e.g. an extern/forward decl, distinct from its definition)\n- references: Find all usages of a symbol\n- hover: Get type/doc info at a position\n- signature_help: Show callable signatures at cursor\n- document_symbol: List all symbols (functions/classes/vars) in a file\n- find_symbol: Search document symbols in a file by name/detail with optional kind/top-level/exact filters\n- workspace_symbol: Search symbols across the whole project (best with path context)\n- code_action: Find available quick fixes/refactors at a range\n- rename: Compute or apply workspace edits for renaming a symbol\n- rename_file: Preview/apply LSP-aware source file rename notifications\n- implementation: Jump to interface implementations\n- prepare_call_hierarchy: Get callable item at position (for incoming/outgoing)\n- incoming_calls: Find all functions/methods that CALL this function\n- outgoing_calls: Find all functions/methods CALLED by this function\n- execute_command: Run a server-advertised command via workspace/executeCommand. HARDENED: allowlisted to commands the server advertised; dry-run by default (reports whether advertised) — set apply:true to actually run. Pass command (+ optional command_arguments).\n- workspace_diagnostics: List all diagnostics tracked by active LSP clients\n- capabilities: Show cached operation support for active LSP servers\n\nLine and character are 1-based (as shown in editors). For position-based operations, prefer passing symbol when you know the line but not the exact character; character can be omitted or -1 and choco-pi-lsp will resolve the symbol column. Use symbol#N for repeated symbols on the same line (1-based occurrence).",
         "promptSnippet": "Find definitions, references, and hover info via LSP",
         "parameters": {
@@ -858,7 +858,7 @@
     {
       "metadata": {
         "name": "diagnostic_mark",
-        "label": "Mark Diagnostic",
+        "label": "Mark diagnostic",
         "description": "Record a disposition for a diagnostics_report finding, using the exact file_path/rule/message/line it was reported with. false-positive/suppress persist across sessions; defer lasts only for the current session (resurfaces next time); flagged marks it for you to come back and fix, and shows up tagged in a later diagnostics_report mode=full. suppress additionally writes a `choco-pi-lsp-ignore: <rule>` comment into the source above the flagged line — rule is required for suppress. The line is verified/reanchored against current diagnostics before writing (#802): if a live diagnostic for this tool/rule/message is now at a different line, that line is used instead of the one you passed. When suppressing several findings in the SAME file in one turn, work bottom-up (highest line number first) — each inserted comment shifts later lines down by one, and reanchoring can't always disambiguate two nearby findings.",
         "promptSnippet": "Record a diagnostic disposition or deferred fix.",
         "parameters": {

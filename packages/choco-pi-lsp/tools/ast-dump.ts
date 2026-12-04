@@ -10,7 +10,7 @@ import { LANGUAGES } from "./shared.ts";
 function createAstDumpToolWithName(astGrepClient: AstGrepClient, name: "ast_grep_dump") {
   return {
     name,
-    label: "AST-Grep Dump",
+    label: "Dump AST",
     description:
       "Dump the tree-sitter AST for a source snippet using ast-grep CLI. Use when ast_grep_search returns zero matches and you need exact node kinds, field names, or nesting. Named nodes only by default; include_anonymous=true shows punctuation/CST nodes too.",
     promptSnippet: "Inspect AST node kinds before writing ast-grep patterns",

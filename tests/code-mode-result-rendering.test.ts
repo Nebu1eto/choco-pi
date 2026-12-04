@@ -129,9 +129,9 @@ test("collapsed nested calls show ordered labels while expansion reveals inputs 
     .render(200)
     .join("\n");
 
-  assert.match(collapsed, /3\. • Ran Exec command/);
+  assert.match(collapsed, /3\. • Exec command · completed/);
   assert.doesNotMatch(collapsed, /npm run test/);
-  assert.match(collapsed, /4\. • Ran Apply patch · src\/example\.ts/);
+  assert.match(collapsed, /4\. • Apply patch · completed · src\/example\.ts/);
   assert.doesNotMatch(collapsed, /--watch=false/);
   assert.doesNotMatch(collapsed, /nested command output/);
   assert.doesNotMatch(collapsed, /new value/);
@@ -186,7 +186,7 @@ test("collapsed exec calls hide every chained command", () => {
     "cd /tmp && wc -c e2e-ro.txt e2e-ro.err; tail -30 e2e-ro.txt",
   ]) {
     const rendered = renderCommand(command);
-    assert.match(rendered, /Ran Exec command/);
+    assert.match(rendered, /Exec command · completed/);
     assert.doesNotMatch(rendered, /cd|rm|nohup|wc|tail/);
   }
 });

@@ -74,7 +74,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_parse_url",
-    label: "Figma Parse URL",
+    label: "Parse Figma URL",
     description: "Parse a Figma URL into file_key and node_id values for the other figma_* tools.",
     promptSnippet: "Parse Figma URLs into file key and node ID.",
     parameters: hostParams(FigmaParseUrlParams),
@@ -85,7 +85,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_design_context",
-    label: "Figma Design Context",
+    label: "Get Figma design context",
     description:
       "Fetch compact LLM-ready Figma context. With node_id returns target node summary, ancestors/page, and sibling names; without node_id returns canvases and top-level frames only.",
     promptSnippet: "Explore compact Figma file and node structure.",
@@ -109,7 +109,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_find_nodes_by_name",
-    label: "Figma Find Nodes By Name",
+    label: "Find Figma nodes by name",
     description:
       "Search Figma layer/node names within a file or scoped subtree. Returns compact path-aware matches with result caps; prefer this before raw JSON exploration.",
     promptSnippet: "Find Figma nodes/layers by name before choosing a target frame.",
@@ -126,7 +126,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_find_nodes_by_text",
-    label: "Figma Find Nodes By Text",
+    label: "Find Figma nodes by text",
     description:
       "Search visible Figma text nodes within a file or scoped subtree and return compact path-aware matches with nearest parent context.",
     promptSnippet: "Find Figma nodes by visible text.",
@@ -143,7 +143,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_node_summary",
-    label: "Figma Node Summary",
+    label: "Get Figma node summary",
     description:
       "Fetch a compact structured summary of a Figma node: dimensions, layout, spacing, styles, visible text, component properties, and shallow child hierarchy. Default depth is 2; hidden nodes, vectors, and component internals are omitted by default.",
     promptSnippet: "Get LLM-ready structured summaries of Figma frames/components.",
@@ -160,7 +160,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_extract_text",
-    label: "Figma Extract Text",
+    label: "Extract Figma text",
     description:
       "Extract visible text nodes from a Figma node without raw JSON. Hidden text is excluded by default and results are capped for LLM readability.",
     promptSnippet: "Extract visible text from Figma designs.",
@@ -177,7 +177,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_explain_node",
-    label: "Figma Explain Node",
+    label: "Explain Figma node",
     description:
       "Explain a Figma node in human-readable Markdown using compact summary, visible text, shallow hierarchy, and optional rendered image asset. Primary tool for questions like 'Explain this component'.",
     promptSnippet: "Explain a Figma component/frame in Markdown without raw JSON.",
@@ -201,7 +201,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_implementation_context",
-    label: "Figma Implementation Context",
+    label: "Get Figma implementation context",
     description:
       "Return concise design-to-code context for a Figma node: purpose, sections, fields/buttons, measurements, typography, colors, spacing, CSS layout/responsive hints, accessibility hints, design tokens, assets, and optional framework starter snippets.",
     promptSnippet: "Get coding-ready Figma implementation context.",
@@ -225,7 +225,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_file",
-    label: "Figma File",
+    label: "Get Figma file",
     description:
       "Fetch a raw Figma file JSON document. Use only when raw Figma JSON is explicitly needed or when debugging the extension; prefer figma_get_node_summary, figma_explain_node, or figma_get_design_context.",
     promptSnippet: "Fetch raw Figma file JSON for debugging.",
@@ -240,7 +240,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_nodes",
-    label: "Figma Nodes",
+    label: "Get Figma nodes",
     description:
       "Fetch raw Figma JSON for one or more nodes/frames/components by node ID. Use only when raw Figma JSON is explicitly needed or when debugging the extension; do not use by default.",
     promptSnippet: "Fetch raw Figma node JSON for debugging.",
@@ -257,7 +257,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_node_metadata",
-    label: "Figma Node Metadata",
+    label: "Get Figma node metadata",
     description: "Fetch compact spatial/layout metadata for one or more Figma nodes.",
     promptSnippet: "Fetch compact Figma node metadata.",
     parameters: hostParams(FigmaGetNodesParams),
@@ -273,7 +273,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_styles",
-    label: "Figma Styles",
+    label: "Get Figma styles",
     description:
       "Fetch named styles from a Figma file, including colors, text, effects, and grids.",
     promptSnippet: "Fetch named Figma styles.",
@@ -288,7 +288,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_variables",
-    label: "Figma Variables",
+    label: "Get Figma variables",
     description: "Fetch local Figma variables and collections for design tokens.",
     promptSnippet: "Fetch Figma variables and design tokens.",
     parameters: hostParams(FigmaSingleFileParams),
@@ -302,7 +302,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_components",
-    label: "Figma Components",
+    label: "Get Figma components",
     description: "Fetch Figma component metadata for a file.",
     promptSnippet: "Fetch Figma component metadata.",
     parameters: hostParams(FigmaSingleFileParams),
@@ -316,7 +316,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_component_sets",
-    label: "Figma Component Sets",
+    label: "Get Figma component sets",
     description: "Fetch Figma component set metadata for a file.",
     promptSnippet: "Fetch Figma component-set metadata.",
     parameters: hostParams(FigmaSingleFileParams),
@@ -330,7 +330,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_search_components",
-    label: "Figma Search Components",
+    label: "Search Figma components",
     description: "Search Figma components in a file by name or description.",
     promptSnippet: "Search Figma components.",
     parameters: hostParams(FigmaSearchComponentsParams),
@@ -346,7 +346,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_render_nodes",
-    label: "Figma Render Nodes",
+    label: "Render Figma nodes",
     description:
       "Render one or more Figma nodes to image URLs and optionally download them as local assets.",
     promptSnippet: "Render Figma nodes to images.",
@@ -369,7 +369,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_extract_assets",
-    label: "Figma Extract Assets",
+    label: "Extract Figma assets",
     description:
       "Extract a compact asset manifest for a Figma subtree, including SVG/icon exports, node renders, image fills, node paths, hashes, sizes, and local file paths when downloaded.",
     promptSnippet: "Extract a Figma asset manifest.",
@@ -393,7 +393,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_find_code_connect_mapping",
-    label: "Figma Find Code Connect Mapping",
+    label: "Find Figma Code Connect mapping",
     description:
       "Scan the local repo for Code Connect files, figma.connect calls, Figma URLs, node IDs, and component keys matching a target. No live Figma request is required.",
     promptSnippet: "Find local Figma component mappings.",
@@ -415,7 +415,7 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "figma_get_component_implementation_hints",
-    label: "Figma Component Implementation Hints",
+    label: "Get Figma component implementation hints",
     description:
       "Combine Figma summary, implementation context, variants/properties, accessibility, token dependencies, assets, optional local Code Connect matches, and starter snippets into compact component implementation guidance.",
     promptSnippet: "Get Figma component implementation hints.",

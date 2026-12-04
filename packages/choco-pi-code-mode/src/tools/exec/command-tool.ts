@@ -245,7 +245,7 @@ export function createExecCommandTool(
   const constrainedSampling = getExperimentalToolSampling("exec_command");
   const tool: Parameters<ExtensionAPI["registerTool"]>[0] = {
     name: "exec_command",
-    label: "exec_command",
+    label: "Run command",
     description: "Run shell commands; may return session_id",
     parameters: EXEC_COMMAND_PARAMETERS,
     prepareArguments: prepareExecCommandArguments,

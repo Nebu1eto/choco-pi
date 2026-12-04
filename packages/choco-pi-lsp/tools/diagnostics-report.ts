@@ -151,7 +151,7 @@ export function createLensDiagnosticsTool(
 ) {
   return {
     name: "diagnostics_report" as const,
-    label: "Project Diagnostics",
+    label: "Project diagnostics",
     description:
       "Query choco-pi-lsp's diagnostic state. mode=delta/all are cache-only and instant; " +
       "mode=full is an expensive active project-wide LSP scan merged with cached runner state.\n\n" +

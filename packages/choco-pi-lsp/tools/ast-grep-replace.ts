@@ -31,7 +31,7 @@ function lineCount(value: string): number {
 export function createAstGrepReplaceTool(astGrepClient: AstGrepClient) {
   return {
     name: "ast_grep_replace" as const,
-    label: "AST Replace",
+    label: "Replace code patterns",
     description:
       "Replace code using AST-aware pattern matching. IMPORTANT: Use specific AST patterns, not text. Dry-run by default (use apply=true to apply).\n\n" +
       "✅ GOOD patterns (single AST node):\n" +

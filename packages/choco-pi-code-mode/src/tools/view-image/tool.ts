@@ -137,7 +137,7 @@ export function createViewImageTool(
 
   const tool: ToolDefinition<ViewImageParameters> = {
     name: "view_image",
-    label: "view_image",
+    label: "View image",
     description: "View image",
     parameters,
     prepareArguments: prepareViewImageArguments,

@@ -189,7 +189,7 @@ function createExecTool(
     renderCall: reinterpretHostValue<
       NonNullable<ToolDefinition<typeof EXEC_PARAMETERS>["renderCall"]>
     >((args: { code?: unknown }, theme: CodeModeRenderTheme, context: CodeModeRenderContext) =>
-      renderExecCall(args, theme, context, tracker),
+      renderExecCall(args, theme, context, tracker, () => runtime.collectRenderTools()),
     ),
     renderResult:
       reinterpretHostValue<NonNullable<ToolDefinition<typeof EXEC_PARAMETERS>["renderResult"]>>(

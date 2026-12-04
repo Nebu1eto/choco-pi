@@ -323,7 +323,7 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
   pi.registerTool(
     defineTool({
       name: "workflow_run",
-      label: "Run Workflow",
+      label: "Run workflow",
       description: "Launch a dependency-aware workflow of subagents.",
       promptSnippet: "Launch a dynamic DAG workflow of subagents",
       parameters: hostParams(WorkflowDefinitionSchema),
@@ -367,7 +367,7 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
   pi.registerTool(
     defineTool({
       name: "workflow_update",
-      label: "Update Workflow",
+      label: "Update workflow",
       description:
         "Add, replace, or finish pending workflow steps; requires steps or finish: true.",
       promptSnippet: "Adjust a running subagent workflow",
@@ -409,7 +409,7 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
   pi.registerTool(
     defineTool({
       name: "get_workflow_result",
-      label: "Get Workflow Result",
+      label: "Get workflow result",
       description: "Retrieve aggregate workflow status and step outputs.",
       promptSnippet: "Get aggregate subagent workflow results",
       parameters: hostParams(
@@ -456,7 +456,7 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
   pi.registerTool(
     defineTool({
       name: "workflow_cancel",
-      label: "Cancel Workflow",
+      label: "Cancel workflow",
       description: "Cancel pending and running workflow steps.",
       promptSnippet: "Cancel a running subagent workflow",
       parameters: hostParams(obj({ workflow_id: str() })),

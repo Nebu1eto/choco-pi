@@ -275,7 +275,7 @@ export function createLspDiagnosticsTool(
 ) {
   return {
     name: "lsp_diagnostics" as const,
-    label: "LSP Diagnostics",
+    label: "Get LSP diagnostics",
     description: "Get language-server diagnostics for files or directories.",
     promptSnippet: "Check files or directories for language-server diagnostics.",
     renderResult: compactRenderResult<{

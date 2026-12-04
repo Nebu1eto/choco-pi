@@ -35,7 +35,7 @@ export function createLensDiagnosticsTool(
 
   return {
     name: "diagnostics_report" as const,
-    label: "Project Diagnostics",
+    label: "Project diagnostics",
     description: "Query cached, edited-file, or project-wide diagnostic state.",
     promptSnippet: "Review cached or project-wide diagnostics.",
     renderResult: compactRenderResult<{

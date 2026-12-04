@@ -15,7 +15,7 @@ function suggestedNext(relPath: string) {
 export function createSymbolSearchTool(getProjectRoot: () => string) {
   return {
     name: "symbol_search" as const,
-    label: "Symbol Search",
+    label: "Search symbols",
     description: "Find relevant files with a ranked identifier index.",
     promptSnippet: "Find relevant files by identifier.",
     renderResult: compactRenderResult<{

@@ -46,7 +46,7 @@ export function createActivateToolsTool(
 
   return {
     name: "lsp_activate_tools" as const,
-    label: "Activate choco-pi-lsp Tools",
+    label: "Activate choco-pi-lsp tools",
     description:
       "Activate one or more situational choco-pi-lsp tools that stay registered but inactive by default, so the default tool list stays lean. " +
       "Call this ONCE with the tools you need before using them — they become callable starting the NEXT turn. " +

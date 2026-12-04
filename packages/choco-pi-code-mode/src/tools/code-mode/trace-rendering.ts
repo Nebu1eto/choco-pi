@@ -68,9 +68,10 @@ function renderTrace(
   context: CodeModeRenderContext | undefined,
   emittedImages: Map<string, Set<string>>,
 ): Component[] {
+  const label = codeModeToolDisplayName(trace.name, tool?.label);
   if (!options.expanded) {
     return [
-      orderedTraceCall(renderCollapsedTraceCall(trace, tool, theme, context), trace, order, theme),
+      orderedTraceCall(renderCollapsedTraceCall(trace, label, theme, context), label, order, theme),
     ];
   }
   const renderedTrace = withoutEmittedImages(trace, emittedImages);
@@ -88,11 +89,11 @@ function renderTrace(
   try {
     call = programmatic?.renderCall
       ? programmatic.renderCall(trace.input, theme, renderContext)
-      : renderGenericTraceCall(trace, theme, options.expanded);
+      : renderGenericTraceCall(trace, label, theme, options.expanded);
   } catch {
-    call = renderGenericTraceCall(trace, theme, options.expanded);
+    call = renderGenericTraceCall(trace, label, theme, options.expanded);
   }
-  const components = [orderedTraceCall(call, trace, order, theme)];
+  const components = [orderedTraceCall(call, label, order, theme)];
   let customResultRendered = false;
   if (renderedTrace.result && programmatic?.renderResult) {
     try {
@@ -120,13 +121,11 @@ function renderTrace(
 
 function renderCollapsedTraceCall(
   trace: RuntimeToolTrace,
-  tool: CodeModeToolDefinition | undefined,
+  label: string,
   theme: CodeModeRenderTheme,
   context: CodeModeRenderContext | undefined,
 ): Component {
-  const verb = trace.status === "running" ? "Running" : trace.status === "error" ? "Failed" : "Ran";
-  const label = codeModeToolDisplayName(trace.name, tool?.label);
-  const title = `${theme.fg("dim", "•")} ${theme.fg("toolTitle", theme.bold(`${verb} ${label}`))}`;
+  const title = traceTitle(trace, label, theme);
   const description = shortExecDescription(trace);
   if (description) return describedTitle(title, description, (text) => theme.fg("muted", text));
   const summary = shortApplyPatchTarget(trace, context?.cwd ?? process.cwd());
@@ -160,9 +159,20 @@ function shortApplyPatchTarget(trace: RuntimeToolTrace, cwd: string): string | u
   return undefined;
 }
 
+const TRACE_STATUS_TEXT = {
+  running: "running",
+  done: "completed",
+  error: "failed",
+} satisfies Record<RuntimeToolTrace["status"], string>;
+
+function traceTitle(trace: RuntimeToolTrace, label: string, theme: CodeModeRenderTheme): string {
+  const status = theme.fg("muted", ` · ${TRACE_STATUS_TEXT[trace.status]}`);
+  return `${theme.fg("dim", "•")} ${theme.fg("toolTitle", theme.bold(label))}${status}`;
+}
+
 function orderedTraceCall(
   component: Component,
-  trace: RuntimeToolTrace,
+  title: string,
   order: number,
   theme: CodeModeRenderTheme,
 ): Component {
@@ -172,7 +182,7 @@ function orderedTraceCall(
   return {
     render(width: number): string[] {
       const lines = component.render(Math.max(1, width - prefixWidth));
-      if (lines.length === 0) return [`${prefix}${theme.fg("toolTitle", theme.bold(trace.name))}`];
+      if (lines.length === 0) return [`${prefix}${theme.fg("toolTitle", theme.bold(title))}`];
       const continuation = " ".repeat(prefixWidth);
       return lines.map((line, index) => `${index === 0 ? prefix : continuation}${line}`);
     },
@@ -205,11 +215,11 @@ function normalizeTraceResult(trace: RuntimeToolTrace): RuntimeToolTrace {
 
 function renderGenericTraceCall(
   trace: RuntimeToolTrace,
+  label: string,
   theme: CodeModeRenderTheme,
   expanded: boolean,
 ): Text {
-  const verb = trace.status === "running" ? "Running" : trace.status === "error" ? "Failed" : "Ran";
-  let text = `${theme.fg("dim", "•")} ${theme.fg("toolTitle", theme.bold(`${verb} ${trace.name}`))}`;
+  let text = traceTitle(trace, label, theme);
   const input = traceInputText(trace.input, expanded);
   if (input) text += `\n${theme.fg("dim", "  └ ")}${theme.fg("accent", input)}`;
   return new Text(text, 0, 0);

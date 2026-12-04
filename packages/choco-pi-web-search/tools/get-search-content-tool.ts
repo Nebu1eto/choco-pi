@@ -35,7 +35,7 @@ export function registerGetSearchContentTool(
   const maxInlineContentChars = getMaxInlineContentChars(initConfig);
   pi.registerTool({
     name: toolNames.getSearchContent,
-    label: "Get Search Content",
+    label: "Get search content",
     description: `Retrieve bounded content slices or find matching passages in a previous ${storedContentSources} call.`,
     promptSnippet: "Retrieve slices or matching passages from stored content.",
     parameters: hostParams(

@@ -232,7 +232,7 @@ function getPatternHint(pattern: string, lang: string, selector?: string): strin
 export function createAstGrepSearchTool(astGrepClient: AstGrepClient) {
   return {
     name: "ast_grep_search" as const,
-    label: "AST Search",
+    label: "Search code patterns",
     description:
       "Search code using AST-aware pattern matching. IMPORTANT: Use specific AST patterns, NOT text search.\n\n" +
       "✅ GOOD patterns (complete AST shapes; $$$ accepts zero or more nodes):\n" +

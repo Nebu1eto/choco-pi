@@ -26,7 +26,7 @@ function errorMessage<T>(err: T): string {
 export function createModuleReportTool(getProjectRoot: () => string) {
   return {
     name: "module_report" as const,
-    label: "Module Report",
+    label: "Module report",
     description: "Summarize a module's symbols, relationships, and risks.",
     promptSnippet: "Inspect a module's symbols and relationships.",
     renderResult: compactRenderResult<{
@@ -200,7 +200,7 @@ function recordReadCoverage(
 export function createReadSymbolTool(getProjectRoot: () => string, recordSymbolRead: ReadRecorder) {
   return {
     name: "read_symbol" as const,
-    label: "Read Symbol",
+    label: "Read symbol",
     description: "Read the verbatim source of one named symbol or callback.",
     promptSnippet: "Read one symbol's body instead of the whole file",
     renderResult: compactRenderResult<{
@@ -326,7 +326,7 @@ export function createReadEnclosingTool(
 ) {
   return {
     name: "read_enclosing" as const,
-    label: "Read Enclosing",
+    label: "Read enclosing code",
     description: "Read the smallest useful symbol or callback enclosing a line.",
     promptSnippet: "Read the enclosing symbol or callback body for a line",
     renderResult: compactRenderResult<{

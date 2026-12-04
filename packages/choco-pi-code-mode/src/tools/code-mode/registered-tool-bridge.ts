@@ -16,6 +16,7 @@ import {
 import { toNestedTool } from "../../adapter/code-mode/nested-tool-adapter.ts";
 import { isString } from "../../value-guards.ts";
 import { enhanceCodeModeNestedToolError } from "./nested-tool-errors.ts";
+import { authoredToolLabel } from "./tool-identity.ts";
 import type { ProgrammaticCodeModeToolDefinition } from "./types.ts";
 
 export const BRIDGE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
@@ -51,6 +52,14 @@ export const UI_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const EDIT_WRITE_TOOLS: ReadonlySet<string> = new Set(["edit", "write"]);
+const PINNED_PI_BUILTIN_LABELS: ReadonlyMap<string, string> = new Map([
+  ["read", "Read file"],
+  ["find", "Find files"],
+  ["ls", "List directory"],
+  ["grep", "Search text"],
+  ["bash", "Run Bash command"],
+  ["powershell", "Run PowerShell command"],
+]);
 const VALID_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FALLBACK_SUMMARY_WORD_LIMIT = 12;
 
@@ -259,6 +268,14 @@ function computeBridgedToolUsage(definition: UsageDefinition): string {
   return "await " + access + "({" + params + "})";
 }
 
+function bridgedToolLabel(name: string, candidates: readonly (string | undefined)[]): string {
+  for (const candidate of candidates) {
+    const authored = authoredToolLabel(name, candidate);
+    if (authored) return authored;
+  }
+  return PINNED_PI_BUILTIN_LABELS.get(name) ?? name;
+}
+
 function wrapBridgedDefinition(
   definition: ToolDefinition,
   outputSchema?: BoundaryValue,
@@ -275,6 +292,7 @@ function wrapBridgedDefinition(
   const toolName = definition.name;
   return {
     ...nested,
+    label: bridgedToolLabel(toolName, [definition.label]),
     ...conditionalProperties(outputSchema !== undefined, { outputSchema }),
     summary: definition.promptSnippet?.trim() || fallbackToolSummary(definition.description ?? ""),
     async invoke(input, context, signal) {
@@ -308,7 +326,9 @@ export function collectBridgedToolsFromPi(
     if (BRIDGE_EXCLUDED_TOOLS.has(info.name)) continue;
     if (excludeEditWrite && EDIT_WRITE_TOOLS.has(info.name)) continue;
     if (!hasUI && UI_TOOL_NAMES.has(info.name)) continue;
-    const backingTool = callableByName.get(info.name) ?? registeredByName.get(info.name);
+    const callableTool = callableByName.get(info.name);
+    const registeredTool = registeredByName.get(info.name);
+    const backingTool = callableTool ?? registeredTool;
     const prepareArguments = backingTool?.prepareArguments;
     const outputSchema =
       info.outputSchema !== undefined
@@ -318,7 +338,7 @@ export function collectBridgedToolsFromPi(
           : undefined;
     const definition: ToolDefinition = {
       name: info.name,
-      label: backingTool?.label ?? info.label ?? info.name,
+      label: bridgedToolLabel(info.name, [callableTool?.label, registeredTool?.label, info.label]),
       description: info.description ?? "",
       parameters: info.parameters,
       exposure,

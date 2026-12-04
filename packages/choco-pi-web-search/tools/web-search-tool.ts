@@ -58,7 +58,7 @@ export function registerWebSearchTool(
   } = runtime;
   pi.registerTool({
     name: toolNames.webSearch,
-    label: "Web Search",
+    label: "Search the web",
     description:
       "Search the web and return a concise cited summary. Full raw results are stored and retrievable via get_search_content.",
     promptSnippet: "Search the web and synthesize cited results.",

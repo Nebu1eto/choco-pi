@@ -30,7 +30,7 @@ export function registerFetchContentTool(
 ): void {
   pi.registerTool({
     name: toolNames.fetchContent,
-    label: "Fetch Content",
+    label: "Fetch content",
     description: `Fetch readable, raw, or question-focused URL content; long or multi-URL output is stored and its footer gives the exact ${toolNames.getSearchContent} response_id/url_index/offset call to continue.`,
     promptSnippet: "Fetch readable or raw content from URLs.",
     parameters: hostParams(

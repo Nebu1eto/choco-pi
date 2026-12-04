@@ -4,15 +4,18 @@ import { type Component, Text } from "@earendil-works/pi-tui";
 import type { CodeModeRenderTracker } from "./render-tracker.ts";
 import { codeModeToolDisplayName } from "./tool-identity.ts";
 import { codeDisplayDescription, describedTitle } from "./display-description.ts";
-import type { CodeModeRenderContext, CodeModeRenderTheme } from "./types.ts";
+import type { CodeModeRenderContext, CodeModeRenderTheme, CodeModeToolMetadata } from "./types.ts";
 
 const EXEC_SUMMARY = "Compose tools with JavaScript";
+
+export type CodeModeToolLabelSource = () => readonly Pick<CodeModeToolMetadata, "name" | "label">[];
 
 export function renderExecCall(
   args: { code?: unknown },
   theme: CodeModeRenderTheme,
   context: CodeModeRenderContext | undefined,
   tracker: CodeModeRenderTracker,
+  labelSource?: CodeModeToolLabelSource,
 ): Component {
   tracker.register(context?.toolCallId, context?.invalidate);
   const code = isStringValue(args.code) ? args.code : "";
@@ -24,7 +27,7 @@ export function renderExecCall(
   const names = customToolNames(code);
   const orchestratesTools = /\btools\s*(?:\.|\[)/.test(code);
   if (!context?.expanded && !description && names.length > 0) {
-    const labels = names.map((name) => codeModeToolDisplayName(name));
+    const labels = calledToolLabels(names, labelSource);
     rest += `\n${theme.fg("dim", "  └ ")}${theme.fg("muted", "Calls ")}${theme.fg("accent", labels.join(" · "))}`;
   }
   if (context?.expanded && code.trim() && !orchestratesTools)
@@ -59,6 +62,19 @@ export function renderWaitCall(
     0,
     0,
   );
+}
+
+function calledToolLabels(
+  names: string[],
+  labelSource: CodeModeToolLabelSource | undefined,
+): string[] {
+  const labels = new Map<string, string | undefined>();
+  try {
+    for (const tool of labelSource?.() ?? []) labels.set(tool.name, tool.label);
+  } catch {
+    labels.clear();
+  }
+  return names.map((name) => codeModeToolDisplayName(name, labels.get(name)));
 }
 
 function customToolNames(code: string): string[] {

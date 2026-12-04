@@ -403,7 +403,7 @@ export function createToolSearchToolDefinition(
 ): ToolDefinition<typeof toolSearchParameters, ToolSearchOutcome> {
   return {
     name: TOOL_SEARCH_TOOL_NAME,
-    label: TOOL_SEARCH_TOOL_NAME,
+    label: "Search tools",
     description: TOOL_SEARCH_DESCRIPTION,
     promptSnippet: "Find tools by name or capability",
     parameters: toolSearchParameters,

@@ -166,7 +166,7 @@ const conditionProperties = {
 
 const findTool = defineTool({
   name: "find_roots",
-  label: "Find Roots",
+  label: "Find UI roots",
   description:
     "Find a bounded, ranked set of controllable UI roots with refs, geometry, and focus state.",
   promptSnippet: "Find a target root before observe_ui when needed.",
@@ -257,7 +257,7 @@ const inspectUiTool = defineTool({
 
 const actTool = defineTool({
   name: "act_ui",
-  label: "Act",
+  label: "Interact with UI",
   description:
     "Perform one or more precisely targeted checked actions and return the successor state.",
   promptSnippet:
@@ -278,7 +278,7 @@ const actTool = defineTool({
 
 const readTextTool = defineTool({
   name: "read_text",
-  label: "Read Text",
+  label: "Read UI text",
   description: "Read a fixed-size page from an @e UI ref or immutable @o truncated-output ref.",
   promptSnippet: "Use @e with its state_id; @o continuation refs don't need state_id.",
   parameters: toolParams({
@@ -292,7 +292,7 @@ const readTextTool = defineTool({
 
 const waitForTool = defineTool({
   name: "wait_for",
-  label: "Wait For",
+  label: "Wait for UI condition",
   description: "Wait for one scoped UI condition and return the successor state.",
   promptSnippet: "Use after asynchronous UI changes instead of polling observe_ui.",
   parameters: toolParams({ ...conditionProperties, state_id: stateId }),

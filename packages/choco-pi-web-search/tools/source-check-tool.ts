@@ -28,7 +28,7 @@ export function registerSourceCheckTool(
 ): void {
   pi.registerTool({
     name: toolNames.sourceCheck,
-    label: "Source Check",
+    label: "Check sources",
     description:
       "Check a claim against web sources and return a bounded machine-readable research artifact with exact passage citations.",
     promptSnippet: "Verify a claim with passage-level source citations.",

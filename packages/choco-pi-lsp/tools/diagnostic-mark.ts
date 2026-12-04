@@ -131,7 +131,7 @@ export function createLensDiagnosticMarkTool(
 ) {
   return {
     name: "diagnostic_mark" as const,
-    label: "Mark Diagnostic",
+    label: "Mark diagnostic",
     description:
       "Record a disposition for a diagnostics_report finding, using the exact file_path/rule/message/line " +
       "it was reported with. false-positive/suppress persist across sessions; defer lasts only for the " +

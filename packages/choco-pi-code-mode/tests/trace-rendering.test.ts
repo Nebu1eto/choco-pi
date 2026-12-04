@@ -54,13 +54,13 @@ test("collapsed exec items keep their description but hide shell command summari
   const rendered = renderCommand("mise run check && git status --short", {
     description: "Validate workspace",
   });
-  assert.match(rendered, /Ran Exec command · Validate workspace$/);
+  assert.match(rendered, /Exec command · completed · Validate workspace$/);
   assert.doesNotMatch(rendered, /mise|git/);
 });
 
 test("collapsed exec items do not show a shell summary without a description", () => {
   const rendered = renderCommand("printf done");
-  assert.equal(rendered, "1. • Ran Exec command");
+  assert.equal(rendered, "1. • Exec command · completed");
 });
 
 test("expanded exec items retain the full shell command and errors", () => {
@@ -70,7 +70,7 @@ test("expanded exec items retain the full shell command and errors", () => {
     status: "error",
     error: "task failed",
   });
-  assert.match(expanded, /Failed exec_command/);
+  assert.match(expanded, /^1\. • Exec command · failed$/m);
   assert.match(expanded, /mise run check -- --fix/);
   assert.match(expanded, /task failed/);
 });
@@ -225,9 +225,9 @@ test("a nested call's description is cut two columns short of the width left aft
     )
       .render(width)
       .map((line) => line.trimEnd());
-  assert.deepEqual(row(240), [`1. • Ran Exec command · ${description}`]);
-  const cut = row(90);
+  assert.deepEqual(row(240), [`1. • Exec command · completed · ${description}`]);
+  const cut = row(98);
   assert.equal(cut.length, 1);
-  assert.equal(cut[0]?.length, 88, "two columns stay free after the ellipsis");
-  assert.equal(cut[0], `1. • Ran Exec command · ${description.slice(0, 63)}…`);
+  assert.equal(cut[0]?.length, 96, "two columns stay free after the ellipsis");
+  assert.equal(cut[0], `1. • Exec command · completed · ${description.slice(0, 63)}…`);
 });

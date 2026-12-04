@@ -140,7 +140,7 @@ export function createApplyPatchTool(
   };
   const tool: ApplyPatchToolDefinition = {
     name: "apply_patch",
-    label: "apply_patch",
+    label: "Apply patch",
     description: "Patch files",
     parameters: APPLY_PATCH_PARAMETERS,
     executionMode: "sequential",

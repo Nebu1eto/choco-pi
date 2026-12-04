@@ -17,7 +17,7 @@ function errorMessage<T>(err: T): string {
 export function createProjectReportTool(getProjectRoot: () => string) {
   return {
     name: "project_report" as const,
-    label: "Project Report",
+    label: "Project report",
     description: "Summarize project structure and risks from the review graph.",
     promptSnippet: "Orient within a project using its review graph.",
     renderResult: compactRenderResult<{

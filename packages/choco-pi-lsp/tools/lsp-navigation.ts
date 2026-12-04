@@ -740,7 +740,7 @@ export function createLspNavigationTool(
 ) {
   return {
     name: "lsp_navigation" as const,
-    label: "LSP Navigate",
+    label: "Navigate code with LSP",
     description:
       "Navigate code using LSP (Language Server Protocol). LSP is enabled by default; disable with --no-lsp.\n" +
       "Operations:\n" +

@@ -45,7 +45,7 @@ function errorResult(text: string) {
 export function createAstGrepOutlineTool(astGrepClient: AstGrepClient) {
   return {
     name: "ast_grep_outline" as const,
-    label: "AST-Grep Outline",
+    label: "Outline code structure",
     description:
       "Syntax-only code structure (symbols, imports, exports, and members) via " +
       "`ast-grep outline`. Fast, local, no index/LSP/cross-file semantics — useful " +

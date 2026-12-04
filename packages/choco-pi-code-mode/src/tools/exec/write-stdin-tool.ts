@@ -107,7 +107,7 @@ export function createWriteStdinTool(
 ) {
   const tool: Parameters<ExtensionAPI["registerTool"]>[0] = {
     name: "write_stdin",
-    label: "write_stdin",
+    label: "Interact with background terminal",
     description: "Write/poll exec session",
     parameters: WRITE_STDIN_PARAMETERS,
     async execute(_toolCallId, params, signal, onUpdate) {
