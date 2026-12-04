@@ -29,6 +29,7 @@ type LeaseMetadata = {
   checkout: string;
   pid: number;
   acquiredAt: string;
+  hostPid?: number;
 };
 
 type LiveSession = {
@@ -68,7 +69,9 @@ function isLeaseMetadata(value: RuntimeValue): value is LeaseMetadata {
     isString(metadata.owner) &&
     isString(metadata.checkout) &&
     isNumber(metadata.pid) &&
-    isString(metadata.acquiredAt)
+    isString(metadata.acquiredAt) &&
+    (metadata.hostPid === undefined ||
+      (Number.isInteger(metadata.hostPid) && isNumber(metadata.hostPid) && metadata.hostPid > 0))
   );
 }
 
@@ -163,13 +166,38 @@ async function resolveOwner(
   return { owner: `pid:${process.pid}`, source: "pid" };
 }
 
-function ownerLiveness(leaseOwner: string, sessions: LiveSession[]): Liveness {
+function ownerSessionId(leaseOwner: string): string {
+  return leaseOwner.startsWith("session:") ? leaseOwner.slice(8) : leaseOwner;
+}
+
+async function resolveHostPid(
+  leaseOwner: string,
+  source: OwnerSource,
+  sessions: LiveSession[],
+): Promise<number | undefined> {
+  if (leaseOwner.startsWith("pid:")) return undefined;
+  const sessionId = ownerSessionId(leaseOwner);
+  const registered = sessions.find(
+    (candidate) => candidate.sessionId === sessionId && isSessionLive(candidate),
+  );
+  if (registered) return registered.pid;
+  if (source !== "session-env") return undefined;
+  for (const pid of await ancestorPids()) {
+    const host = sessions.find((candidate) => candidate.pid === pid && isSessionLive(candidate));
+    if (host) return host.pid;
+  }
+  return undefined;
+}
+
+function ownerLiveness(metadata: LeaseMetadata, sessions: LiveSession[]): Liveness {
+  const leaseOwner = metadata.owner;
   if (leaseOwner.startsWith("pid:")) {
     return isProcessAlive(Number.parseInt(leaseOwner.slice(4), 10)) ? "live" : "dead";
   }
-  const sessionId = leaseOwner.startsWith("session:") ? leaseOwner.slice(8) : leaseOwner;
+  const sessionId = ownerSessionId(leaseOwner);
   const session = sessions.find((candidate) => candidate.sessionId === sessionId);
   if (session) return isSessionLive(session) ? "live" : "dead";
+  if (metadata.hostPid !== undefined) return isProcessAlive(metadata.hostPid) ? "live" : "dead";
   if (!leaseOwner.startsWith("session:")) return "unknown";
   return sessions.some(isSessionLive) ? "dead" : "unknown";
 }
@@ -231,7 +259,7 @@ if (action === "status") {
         leaseDir,
         owner: metadata?.owner,
         acquiredAt: metadata?.acquiredAt,
-        ownerLiveness: metadata ? ownerLiveness(metadata.owner, liveSessions) : undefined,
+        ownerLiveness: metadata ? ownerLiveness(metadata, liveSessions) : undefined,
         caller: owner,
         callerSource: ownerSource,
       },
@@ -253,7 +281,7 @@ if (action === "acquire") {
       );
       process.exit(0);
     }
-    const liveness: Liveness = metadata ? ownerLiveness(metadata.owner, liveSessions) : "unknown";
+    const liveness: Liveness = metadata ? ownerLiveness(metadata, liveSessions) : "unknown";
     if (liveness !== "dead") {
       fail("checkout mutation lease is already held", {
         checkout,
@@ -269,6 +297,7 @@ if (action === "acquire") {
     await rmdir(leaseDir).catch(() => undefined);
   }
 
+  const hostPid = await resolveHostPid(owner, ownerSource, liveSessions);
   try {
     await mkdir(leaseDir);
   } catch (error: unknown) {
@@ -291,6 +320,7 @@ if (action === "acquire") {
       pid: process.pid,
       acquiredAt: new Date().toISOString(),
     };
+    if (hostPid !== undefined) metadata.hostPid = hostPid;
     await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, {
       flag: "wx",
       mode: 0o600,
