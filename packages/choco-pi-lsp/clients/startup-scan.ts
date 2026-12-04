@@ -4,15 +4,10 @@ import * as path from "node:path";
 import { BoundedLruCache } from "./bounded-cache.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import { lazyEnvNumber } from "./env-utils.ts";
-import { getProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
+import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
 import { isAtOrAboveHomeDir } from "./path-utils.ts";
 import { getStartupScanMaxSourceFilesDerived } from "./project-scale.ts";
-import {
-  shouldRecurseIntoDir,
-  walkTreeStackAsync,
-  walkTreeStackSync,
-  type WalkVisitor,
-} from "./source-walker.ts";
+import { shouldRecurseIntoDir, walkTreeStackAsync, type WalkVisitor } from "./source-walker.ts";
 import { getDirectoryMarkers } from "./workspace-topology.ts";
 
 export const PROJECT_ROOT_MARKERS = [
@@ -134,22 +129,6 @@ function makeSourceCountVisitor(
   };
 }
 
-function walkSourceCount(dir: string, limit: number, maxEntries: number): SourceCountResult {
-  const state: SourceCountState = {
-    count: 0,
-    visited: 0,
-    entryBudgetExceeded: false,
-  };
-  const rootDir = path.resolve(dir);
-  const ignoreMatcher = getProjectIgnoreMatcher(rootDir);
-  walkTreeStackSync(rootDir, makeSourceCountVisitor(state, ignoreMatcher, limit, maxEntries));
-  return { count: state.count, entryBudgetExceeded: state.entryBudgetExceeded };
-}
-
-export function countSourceFilesWithinLimit(dir: string, limit: number): number {
-  return walkSourceCount(dir, limit, Number.POSITIVE_INFINITY).count;
-}
-
 const startupScanContextCache = new BoundedLruCache<string, StartupScanContext>(32);
 
 function startupScanCacheKey(cwd: string, options: StartupScanOptions): string {
@@ -163,73 +142,6 @@ function startupScanCacheKey(cwd: string, options: StartupScanOptions): string {
 
 export const __testing = { startupScanCacheKey };
 
-export function resolveStartupScanContext(
-  cwd: string,
-  options: StartupScanOptions = {},
-): StartupScanContext {
-  const cacheKey = startupScanCacheKey(cwd, options);
-  const cached = startupScanContextCache.get(cacheKey);
-  if (cached) return cached;
-  const result = { ...computeStartupScanContext(cwd, options), computedAt: Date.now() };
-  startupScanContextCache.set(cacheKey, result);
-  return result;
-}
-
-function computeStartupScanContext(
-  cwd: string,
-  options: StartupScanOptions = {},
-): StartupScanContext {
-  const resolvedCwd = path.resolve(cwd);
-  const homeDir = path.resolve(options.homeDir ?? os.homedir());
-  const maxSourceFiles = options.maxSourceFiles ?? getStartupScanMaxSourceFilesDerived(resolvedCwd);
-  const maxScanEntries = options.maxScanEntries ?? getStartupScanMaxEntries();
-  const projectRoot = findNearestProjectRoot(resolvedCwd);
-
-  if (!projectRoot) {
-    return {
-      cwd: resolvedCwd,
-      scanRoot: resolvedCwd,
-      projectRoot: null,
-      canWarmCaches: false,
-      reason: isAtOrAboveHomeDir(resolvedCwd, homeDir) ? "home-dir" : "no-project-root",
-    };
-  }
-
-  if (isAtOrAboveHomeDir(projectRoot, homeDir)) {
-    return {
-      cwd: resolvedCwd,
-      scanRoot: projectRoot,
-      projectRoot,
-      canWarmCaches: false,
-      reason: "home-dir",
-    };
-  }
-
-  const { count: sourceFileCount, entryBudgetExceeded } = walkSourceCount(
-    projectRoot,
-    maxSourceFiles,
-    maxScanEntries,
-  );
-  if (sourceFileCount > maxSourceFiles || entryBudgetExceeded) {
-    return {
-      cwd: resolvedCwd,
-      scanRoot: projectRoot,
-      projectRoot,
-      canWarmCaches: false,
-      reason: entryBudgetExceeded ? "too-many-entries" : "too-many-source-files",
-      sourceFileCount,
-    };
-  }
-
-  return {
-    cwd: resolvedCwd,
-    scanRoot: projectRoot,
-    projectRoot,
-    canWarmCaches: true,
-    sourceFileCount,
-  };
-}
-
 async function walkSourceCountAsync(
   dir: string,
   limit: number,
@@ -242,13 +154,17 @@ async function walkSourceCountAsync(
     entryBudgetExceeded: false,
   };
   const rootDir = path.resolve(dir);
-  const ignoreMatcher = getProjectIgnoreMatcher(rootDir);
+  const ignoreMatcher = await loadProjectIgnoreMatcher(rootDir);
   await walkTreeStackAsync(
     rootDir,
     makeSourceCountVisitor(state, ignoreMatcher, limit, maxEntries),
     {
       budgetMs: opts.budgetMs ?? 8,
-      beforeWalk: () => ignoreMatcher.ensureTrackedIndex(),
+      beforeWalk: async () => {
+        await ignoreMatcher.ensureTrackedIndex();
+        await ignoreMatcher.loadPathChain(rootDir);
+      },
+      enterDirectory: ignoreMatcher.loadDirectory,
     },
   );
   return { count: state.count, entryBudgetExceeded: state.entryBudgetExceeded };

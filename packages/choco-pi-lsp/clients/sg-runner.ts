@@ -5,7 +5,7 @@ import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getProjectIgnoreGlobs } from "./file-utils.ts";
+import { loadProjectIgnoreGlobs } from "./file-utils.ts";
 import { findGlobalBinary } from "./package-manager.ts";
 import { safeSpawnAsync, type SpawnResult } from "./safe-spawn.ts";
 import { createSingleFlight } from "./single-flight.ts";
@@ -29,8 +29,8 @@ export function buildBashRunArgs(cmd: string, allArgs: string[]): string[] {
   return ["-c", '"$0" "$@"', cmd, ...allArgs];
 }
 
-function sgExcludeArgsForProject(rootDir: string): string[] {
-  return getProjectIgnoreGlobs(rootDir).flatMap((glob) => ["--globs", `!${glob}`]);
+async function sgExcludeArgsForProject(rootDir: string): Promise<string[]> {
+  return (await loadProjectIgnoreGlobs(rootDir)).flatMap((glob) => ["--globs", `!${glob}`]);
 }
 
 interface SgMetaVarNode {
@@ -693,9 +693,10 @@ export class SgRunner {
     try {
       const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
       const { cmd: sgCmd, args: sgPre } = getSgCommand();
+      const excludeArgs = await sgExcludeArgsForProject(dir);
       const result = await safeSpawnAsync(
         sgCmd,
-        [...sgPre, "scan", "--config", configFile, "--json", ...sgExcludeArgsForProject(dir), dir],
+        [...sgPre, "scan", "--config", configFile, "--json", ...excludeArgs, dir],
         {
           timeout,
           deadlineAt: options.deadlineAt,
@@ -732,15 +733,8 @@ export class SgRunner {
     try {
       const { getSgCommand } = await import("./dispatch/runners/utils/runner-helpers.ts");
       const { cmd: sgCmd, args: sgPre } = getSgCommand();
-      const scanArgs = [
-        ...sgPre,
-        "scan",
-        "--config",
-        configFile,
-        "--json",
-        ...sgExcludeArgsForProject(dir),
-        dir,
-      ];
+      const excludeArgs = await sgExcludeArgsForProject(dir);
+      const scanArgs = [...sgPre, "scan", "--config", configFile, "--json", ...excludeArgs, dir];
       const spawnOptions = {
         timeout,
         deadlineAt: options.deadlineAt,
@@ -761,15 +755,7 @@ export class SgRunner {
       }
       const applyResult = await safeSpawnAsync(
         sgCmd,
-        [
-          ...sgPre,
-          "scan",
-          "--config",
-          configFile,
-          "--update-all",
-          ...sgExcludeArgsForProject(dir),
-          dir,
-        ],
+        [...sgPre, "scan", "--config", configFile, "--update-all", ...excludeArgs, dir],
         spawnOptions,
       );
       if (applyResult.error || applyResult.failure || applyResult.status !== 0) {

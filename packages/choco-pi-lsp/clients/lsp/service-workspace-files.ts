@@ -1,6 +1,6 @@
 import * as nodeFs from "node:fs";
 import path from "node:path";
-import { getProjectIgnoreMatcher, isExcludedDirName } from "../file-utils.ts";
+import { isExcludedDirName, loadProjectIgnoreMatcher } from "../file-utils.ts";
 import { isAtOrAboveHomeDir } from "../path-utils.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getMaxWorkspaceDiagnosticFiles } from "./service-tunables.ts";
@@ -69,8 +69,9 @@ export async function collectWorkspaceDiagnosticFiles(
 ): Promise<string[]> {
   const files: string[] = [];
   if (isAtOrAboveHomeDir(root, homeDir)) return files;
-  const ignoreMatcher = getProjectIgnoreMatcher(root);
+  const ignoreMatcher = await loadProjectIgnoreMatcher(root);
   await ignoreMatcher.ensureTrackedIndex();
+  await ignoreMatcher.loadPathChain(root);
   const shouldDescendInto = (name: string, full: string): boolean =>
     !isExcludedDirName(name) && !ignoreMatcher.isIgnored(full, true);
   const isDiagnosableFile = (entry: nodeFs.Dirent, full: string): boolean =>
@@ -87,6 +88,7 @@ export async function collectWorkspaceDiagnosticFiles(
     } catch {
       return;
     }
+    await ignoreMatcher.loadDirectory(current);
     for (const entry of entries) {
       if (signal?.aborted || files.length >= maxFiles) return;
       if (entry.isSymbolicLink()) continue;

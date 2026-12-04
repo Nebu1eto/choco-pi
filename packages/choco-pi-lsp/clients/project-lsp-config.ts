@@ -151,12 +151,18 @@ export function loadPiLensConfigInDir(dir: string): PiLensProjectConfig {
   return snapshot.parsed.config;
 }
 
-export function projectLensConfigFromText(
-  configPath: string,
-  text: ProjectLensConfigText,
-): PiLensProjectConfig {
-  const parsed = parseProjectConfigText(configPath, text);
-  for (const reason of parsed.warnings) warnInvalidConfigOnce(configPath, reason);
+export function probeProjectLensConfigFile(
+  dir: string,
+  exactEntryNames?: ReadonlySet<string>,
+): Promise<PiLensProjectConfigFileInfo | undefined> {
+  return probeConfigFile(path.resolve(dir), exactEntryNames);
+}
+
+export async function readProjectLensConfigFile(
+  info: PiLensProjectConfigFileInfo,
+): Promise<PiLensProjectConfig> {
+  const parsed = await readParsedConfig(info);
+  for (const reason of parsed.warnings) warnInvalidConfigOnce(info.path, reason);
   return parsed.config;
 }
 
@@ -198,8 +204,12 @@ async function refreshDirSnapshot(dir: string): Promise<void> {
   dirSnapshots.set(dir, { info, parsed });
 }
 
-async function probeConfigFile(dir: string): Promise<PiLensProjectConfigFileInfo | undefined> {
+async function probeConfigFile(
+  dir: string,
+  exactEntryNames?: ReadonlySet<string>,
+): Promise<PiLensProjectConfigFileInfo | undefined> {
   for (const name of PROJECT_CONFIG_BASENAMES) {
+    if (exactEntryNames && !exactEntryNames.has(name)) continue;
     const candidate = path.join(dir, name);
     const candidateStat = await statOrUndefined(candidate);
     if (candidateStat?.isFile()) {

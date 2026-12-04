@@ -113,8 +113,8 @@ export class TodoScanner {
     return this.groupResults(items);
   }
 
-  scanDirectory(dirPath: string): TodoScanResult {
-    const sourceFiles = collectSourceFiles(dirPath);
+  async scanDirectory(dirPath: string): Promise<TodoScanResult> {
+    const sourceFiles = await collectSourceFiles(dirPath);
     return this.scanFiles(sourceFiles);
   }
 

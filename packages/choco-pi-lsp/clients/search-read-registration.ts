@@ -1,4 +1,4 @@
-import * as nodeFs from "node:fs";
+import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import { isPathIgnoredByProject } from "./file-utils.ts";
 import { isExternalOrVendorFile } from "./path-utils.ts";
@@ -16,15 +16,24 @@ interface RegisterOpts {
   turnIndex: number;
   writeIndex: number;
   contextMargin?: number;
+  isCurrent: () => boolean;
 }
 
 const DEFAULT_CONTEXT_MARGIN = 2;
 
-export function registerSearchReads(
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export async function registerSearchReads(
   readGuard: { recordRead: (record: ReadRecord) => void },
   locations: SearchReadLocation[],
   opts: RegisterOpts,
-): number {
+): Promise<number> {
   const margin = opts.contextMargin ?? DEFAULT_CONTEXT_MARGIN;
   const seen = new Set<string>();
   let recorded = 0;
@@ -33,12 +42,9 @@ export function registerSearchReads(
     if (!loc?.file || !Number.isFinite(loc.startLine)) continue;
     const abs = path.isAbsolute(loc.file) ? loc.file : path.resolve(opts.projectRoot, loc.file);
     if (isExternalOrVendorFile(abs, opts.projectRoot)) continue;
-    if (isPathIgnoredByProject(abs, opts.projectRoot, false)) continue;
-    try {
-      if (!nodeFs.statSync(abs).isFile()) continue;
-    } catch {
-      continue;
-    }
+    if (await isPathIgnoredByProject(abs, opts.projectRoot, false)) continue;
+    if (!(await isRegularFile(abs))) continue;
+    if (!opts.isCurrent()) return recorded;
 
     const start = Math.max(1, Math.floor(loc.startLine) - margin);
 

@@ -12,7 +12,11 @@ import {
   type CallGraphEvidenceCoverage,
   type ResolvedCallEdge,
 } from "./call-graph.ts";
-import { resolveImportToFiles } from "./review-graph/import-resolvers.ts";
+import {
+  loadModuleGraphForImports,
+  resolveImportToFiles,
+} from "./review-graph/import-resolvers.ts";
+import type { ModuleGraph } from "./review-graph/workspace-modules.ts";
 import { buildSymbolId } from "./review-graph/symbol-id.ts";
 import type {
   ReviewGraph,
@@ -503,6 +507,7 @@ function coldImports(
   languageId: string,
   absPath: string,
   projectRoot: string,
+  moduleGraph: ModuleGraph | null,
 ): ColdImportsResultContract {
   const external = new Set<string>();
   const internal = new Set<string>();
@@ -510,7 +515,7 @@ function coldImports(
   for (const imp of imports) {
     let files: string[] = [];
     try {
-      files = resolveImportToFiles(projectRoot, absPath, languageId, imp.source);
+      files = resolveImportToFiles(projectRoot, absPath, languageId, imp.source, moduleGraph);
     } catch (err) {
       const message = diagnosticMessage(err);
       warnings.push(`Failed to resolve import "${imp.source}": ${message}`);
@@ -1670,7 +1675,7 @@ interface ImportSource {
   cwd: string;
 }
 
-function resolveReportImports(source: ImportSource): ReportImports {
+async function resolveReportImports(source: ImportSource): Promise<ReportImports> {
   const { graph, languageId, cwd } = source;
   const warmImports = graph
     ? collectImports(graph, source.normalizedPath, cwd)
@@ -1678,7 +1683,12 @@ function resolveReportImports(source: ImportSource): ReportImports {
   if (warmImports.external.length + warmImports.internal.length > 0 || !languageId) {
     return { imports: warmImports, fromSyntax: false, warnings: [] };
   }
-  const cold = coldImports(source.extractedImports, languageId, source.absPath, cwd);
+  const moduleGraph = await loadModuleGraphForImports(
+    cwd,
+    languageId,
+    source.extractedImports.map((entry) => entry.source),
+  );
+  const cold = coldImports(source.extractedImports, languageId, source.absPath, cwd, moduleGraph);
   return {
     imports: { external: cold.external, internal: cold.internal },
     fromSyntax: true,
@@ -1841,7 +1851,7 @@ async function reportExtractedModule(
   const warnings = extractionWarningsFor(extraction, absPath);
   if (graphFileCap !== undefined) warnings.push(reviewGraphFileCapWarning(graphFileCap));
   const extractedImports = extraction.imports;
-  const imports = resolveReportImports({
+  const imports = await resolveReportImports({
     graph,
     extractedImports,
     languageId,

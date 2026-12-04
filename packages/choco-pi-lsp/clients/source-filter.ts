@@ -1,7 +1,7 @@
 import { isFiniteNumber } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProjectIgnoreMatcher } from "./file-utils.ts";
+import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
 import {
   classifyGeneratedOrArtifactDetailed,
   type GeneratedArtifactClassification,
@@ -13,7 +13,7 @@ import { normalizeEphemeralMapKey } from "./path-utils.ts";
 import { isSlowFs, SLOW_FS_REDUCED_MAX_FILES } from "./slow-fs.ts";
 import {
   shouldRecurseIntoDir,
-  walkTreeRecursiveSync,
+  walkTreeRecursiveAsync,
   walkTreeStackAsync,
 } from "./source-walker.ts";
 
@@ -278,7 +278,7 @@ export function filterSourceFiles(
 }
 
 interface ResolvedCollectionConfig {
-  ignoreMatcher: ReturnType<typeof getProjectIgnoreMatcher>;
+  ignoreMatcher: ProjectIgnoreMatcher;
   extraExcludePatterns: string[];
   extensions: Set<string>;
   maxFiles: number;
@@ -290,18 +290,20 @@ function resolveFiniteCap(raw: number | undefined, fallback: number): number {
   return isFiniteNumber(raw) && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
 }
 
-function resolveCollectionConfig(
+async function resolveCollectionConfig(
   rootDir: string,
   options?: SourceCollectionOptions,
   config?: { clampForSlowFsSyncWalk?: boolean },
-): ResolvedCollectionConfig {
+): Promise<ResolvedCollectionConfig> {
   const requestedMax = resolveFiniteCap(options?.maxFiles, DEFAULT_MAX_SOURCE_FILES);
   const maxFiles =
     config?.clampForSlowFsSyncWalk === true && isSlowFs(rootDir)
       ? Math.min(requestedMax, SLOW_FS_REDUCED_MAX_FILES)
       : requestedMax;
+  const ignoreMatcher = await loadProjectIgnoreMatcher(rootDir);
+  await ignoreMatcher.loadPathChain(rootDir);
   return {
-    ignoreMatcher: getProjectIgnoreMatcher(rootDir),
+    ignoreMatcher,
     extraExcludePatterns: options?.excludeDirs ?? [],
     extensions: new Set(options?.extensions ?? ALL_SCANNABLE_EXTENSIONS),
     maxFiles,
@@ -397,12 +399,12 @@ function chargeEntryBudget(budget: EntryBudget): boolean {
   return !budget.exceeded;
 }
 
-export function collectSourceFilesWithBudget(
+export async function collectSourceFilesWithBudget(
   dir: string,
   options?: SourceCollectionOptions,
-): SourceCollectionResult {
+): Promise<SourceCollectionResult> {
   const rootDir = path.resolve(dir);
-  const cfg = resolveCollectionConfig(rootDir, options, {
+  const cfg = await resolveCollectionConfig(rootDir, options, {
     clampForSlowFsSyncWalk: true,
   });
   const kept = createKeptFilesAccumulator(cfg.maxFiles, options?.prioritizeCodeKinds === true);
@@ -410,14 +412,24 @@ export function collectSourceFilesWithBudget(
   const budget = createEntryBudget(cfg.maxScanEntries);
   const skipCounters = createSourceWalkSkipCounters();
 
-  walkTreeRecursiveSync(rootDir, (entry, fullPath) => {
-    if (kept.isFull()) return "stop";
-    if (!chargeEntryBudget(budget)) return "stop";
-    const { recurseInto, keepFile } = classifyEntry(entry, fullPath, cfg, probeCache, skipCounters);
-    if (recurseInto) return "recurse";
-    if (keepFile) kept.push(keepFile);
-    return "skip";
-  });
+  await walkTreeRecursiveAsync(
+    rootDir,
+    (entry, fullPath) => {
+      if (kept.isFull()) return "stop";
+      if (!chargeEntryBudget(budget)) return "stop";
+      const { recurseInto, keepFile } = classifyEntry(
+        entry,
+        fullPath,
+        cfg,
+        probeCache,
+        skipCounters,
+      );
+      if (recurseInto) return "recurse";
+      if (keepFile) kept.push(keepFile);
+      return "skip";
+    },
+    cfg.ignoreMatcher.loadDirectory,
+  );
   logSourceWalkSkipsIfAny(rootDir, skipCounters);
   return {
     files: kept.list(),
@@ -430,8 +442,11 @@ export function collectSourceFilesWithBudget(
   };
 }
 
-export function collectSourceFiles(dir: string, options?: SourceCollectionOptions): string[] {
-  return collectSourceFilesWithBudget(dir, options).files;
+export async function collectSourceFiles(
+  dir: string,
+  options?: SourceCollectionOptions,
+): Promise<string[]> {
+  return (await collectSourceFilesWithBudget(dir, options)).files;
 }
 
 export async function collectSourceFilesAsync(
@@ -446,7 +461,7 @@ export async function collectSourceFilesWithBudgetAsync(
   options?: SourceCollectionOptions & { budgetMs?: number },
 ): Promise<SourceCollectionResult> {
   const rootDir = path.resolve(dir);
-  const cfg = resolveCollectionConfig(rootDir, options);
+  const cfg = await resolveCollectionConfig(rootDir, options);
   const kept = createKeptFilesAccumulator(cfg.maxFiles, options?.prioritizeCodeKinds === true);
   const probeCache = createArtifactProbeCache();
   const budget = createEntryBudget(cfg.maxScanEntries);
@@ -474,6 +489,7 @@ export async function collectSourceFilesWithBudgetAsync(
     {
       budgetMs: Math.max(1, options?.budgetMs ?? 8),
       beforeWalk: () => cfg.ignoreMatcher.ensureTrackedIndex(),
+      enterDirectory: cfg.ignoreMatcher.loadDirectory,
     },
   );
 

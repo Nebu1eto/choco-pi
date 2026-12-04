@@ -455,11 +455,24 @@ function resolveResultTarget(deps: ToolResultDeps): ResultTarget | undefined {
   return { filePath, resolutionBasis, workspaceRoot };
 }
 
-function isProjectPath(filePath: string, workspaceRoot: string): boolean {
-  return (
-    !isExternalOrVendorFile(filePath, workspaceRoot) &&
-    !isPathIgnoredByProject(filePath, workspaceRoot, false)
-  );
+async function isProjectPath(filePath: string, workspaceRoot: string): Promise<boolean> {
+  if (isExternalOrVendorFile(filePath, workspaceRoot)) return false;
+  return !(await isPathIgnoredByProject(filePath, workspaceRoot, false));
+}
+
+const pendingMutationIgnoreChecks = new Map<string, Promise<boolean>>();
+
+function sharedMutationIgnoreCheck(filePath: string, workspaceRoot: string): Promise<boolean> {
+  const key = `${workspaceRoot}\0${filePath}`;
+  const pending = pendingMutationIgnoreChecks.get(key);
+  if (pending) return pending;
+  const check = isPathIgnoredByProject(filePath, workspaceRoot, false);
+  pendingMutationIgnoreChecks.set(key, check);
+  const release = () => {
+    pendingMutationIgnoreChecks.delete(key);
+  };
+  check.then(release, release);
+  return check;
 }
 
 function appendSyntheticBlocks(
@@ -501,10 +514,17 @@ function degradeOversizedAttachment(writtenPath: string, bytes: number): ToolRes
   };
 }
 
-function shellWrittenPaths(deps: ToolResultDeps, command: string, workspaceRoot: string) {
-  return extractWrittenPathsFromCommand(command, workspaceRoot).filter(
-    (writtenPath) => deps.event.isError !== true && isProjectPath(writtenPath, workspaceRoot),
-  );
+async function shellWrittenPaths(
+  deps: ToolResultDeps,
+  command: string,
+  workspaceRoot: string,
+): Promise<string[]> {
+  if (deps.event.isError === true) return [];
+  const projectPaths: string[] = [];
+  for (const writtenPath of extractWrittenPathsFromCommand(command, workspaceRoot)) {
+    if (await isProjectPath(writtenPath, workspaceRoot)) projectPaths.push(writtenPath);
+  }
+  return projectPaths;
 }
 
 async function analyzeShellWrites(
@@ -534,11 +554,17 @@ async function analyzeShellWrites(
   return content;
 }
 
-function recordShellReads(deps: ToolResultDeps, command: string, workspaceRoot: string): void {
+async function recordShellReads(
+  deps: ToolResultDeps,
+  command: string,
+  workspaceRoot: string,
+): Promise<void> {
   const { runtime } = deps;
   if (deps.event.isError === true || deps.getFlag("no-read-guard")) return;
+  const generation = runtime.sessionGeneration;
   for (const span of extractReadPathsFromCommand(command, workspaceRoot)) {
-    if (!isProjectPath(span.filePath, workspaceRoot)) continue;
+    if (!(await isProjectPath(span.filePath, workspaceRoot))) continue;
+    if (!runtime.isCurrentSession(generation)) return;
     deps.readGuard?.recordRead({
       filePath: span.filePath,
       requestedOffset: span.offset,
@@ -553,15 +579,17 @@ function recordShellReads(deps: ToolResultDeps, command: string, workspaceRoot: 
   }
 }
 
-function forgetShellDeletedPaths(
+async function forgetShellDeletedPaths(
   deps: ToolResultDeps,
   command: string,
   workspaceRoot: string,
-): void {
-  const { event, getFlag, readGuard } = deps;
+): Promise<void> {
+  const { event, getFlag, readGuard, runtime } = deps;
   if (event.isError === true || getFlag("no-lsp") || getFlag("no-read-guard")) return;
+  const generation = runtime.sessionGeneration;
   for (const deletedPath of extractDeletedPathsFromCommand(command, workspaceRoot)) {
-    if (!isProjectPath(deletedPath, workspaceRoot)) continue;
+    if (!(await isProjectPath(deletedPath, workspaceRoot))) continue;
+    if (!runtime.isCurrentSession(generation)) return;
     if (!readGuard || !readGuard.hasKnownPath(deletedPath)) continue;
     if (nodeFs.existsSync(deletedPath)) continue;
     readGuard.forgetPath(deletedPath);
@@ -571,9 +599,13 @@ function forgetShellDeletedPaths(
   }
 }
 
-function recordShellAccess(deps: ToolResultDeps, command: string, workspaceRoot: string): void {
-  recordShellReads(deps, command, workspaceRoot);
-  forgetShellDeletedPaths(deps, command, workspaceRoot);
+async function recordShellAccess(
+  deps: ToolResultDeps,
+  command: string,
+  workspaceRoot: string,
+): Promise<void> {
+  await recordShellReads(deps, command, workspaceRoot);
+  await forgetShellDeletedPaths(deps, command, workspaceRoot);
 }
 
 function textOutput(event: ToolResultEvent): string {
@@ -598,15 +630,20 @@ function collectSearchReads(event: ToolResultEvent, workspaceRoot: string): Sear
   return searchReads;
 }
 
-function registerResultSearchReads(deps: ToolResultDeps, workspaceRoot: string): void {
+async function registerResultSearchReads(
+  deps: ToolResultDeps,
+  workspaceRoot: string,
+): Promise<void> {
   const { readGuard, runtime } = deps;
   if (!readGuard || deps.event.isError === true || deps.getFlag("no-read-guard")) return;
   const searchReads = collectSearchReads(deps.event, workspaceRoot);
   if (searchReads.length === 0) return;
-  registerSearchReads(readGuard, searchReads, {
+  const generation = runtime.sessionGeneration;
+  await registerSearchReads(readGuard, searchReads, {
     projectRoot: workspaceRoot,
     turnIndex: runtime.turnIndex,
     writeIndex: runtime.peekWriteIndex(),
+    isCurrent: () => runtime.isCurrentSession(generation),
   });
 }
 
@@ -699,6 +736,7 @@ function beginAnalysis(
   run: MutationRun,
   autofixMode: AutofixMode,
   initialStateHash: string,
+  ignoredByProject: boolean,
 ): MutationAnalysis | undefined {
   const { deps, filePath, workspaceRoot } = run;
   const { runtime, dbg } = deps;
@@ -707,7 +745,7 @@ function beginAnalysis(
   if (!deps.getFlag("no-read-guard")) runtime.readGuard.recordWritten(filePath);
   const toolResultStart = Date.now();
   dbg(`tool_result: tracking turn state for ${run.event.toolName} on ${filePath}`);
-  if (isPathIgnoredByProject(filePath, workspaceRoot, false)) {
+  if (ignoredByProject) {
     dbg(`tool_result: skipping gitignored file ${filePath}`);
     return undefined;
   }
@@ -1267,6 +1305,9 @@ async function analyzeMutation(
   behaviorWarnings: BehaviorWarning[],
 ): Promise<ToolResultReturn> {
   if (isHostToolResultFailure(run.event)) return reportHostFailure(run);
+  const generation = run.deps.runtime.sessionGeneration;
+  const ignoredByProject = await sharedMutationIgnoreCheck(run.filePath, run.workspaceRoot);
+  if (!run.deps.runtime.isCurrentSession(generation)) return;
   const autofixMode = resolveAutofixMode(run);
   const debounced = debounceMutation(run, autofixMode);
   if (debounced) return debounced;
@@ -1281,7 +1322,7 @@ async function analyzeMutation(
   }
   if (wasAnalyzedThisTurn(run, initialStateHash)) return;
 
-  const analysis = beginAnalysis(run, autofixMode, initialStateHash);
+  const analysis = beginAnalysis(run, autofixMode, initialStateHash, ignoredByProject);
   if (!analysis) return;
   const modifiedRanges = trackModifiedRanges(run, analysis.turnStateCwd);
   recordTurnStateTracking(run, analysis, modifiedRanges);
@@ -1299,11 +1340,11 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
   const behaviorWarnings = deps.agentBehaviorRecord(event.toolName, filePath);
   const shellCommand = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
   const writtenPaths =
-    shellCommand === undefined ? [] : shellWrittenPaths(deps, shellCommand, workspaceRoot);
+    shellCommand === undefined ? [] : await shellWrittenPaths(deps, shellCommand, workspaceRoot);
   const syntheticWriteContent =
     writtenPaths.length > 0 ? await analyzeShellWrites(deps, writtenPaths) : [];
-  if (shellCommand !== undefined) recordShellAccess(deps, shellCommand, workspaceRoot);
-  registerResultSearchReads(deps, workspaceRoot);
+  if (shellCommand !== undefined) await recordShellAccess(deps, shellCommand, workspaceRoot);
+  await registerResultSearchReads(deps, workspaceRoot);
 
   const tool = mutationToolName(event.toolName);
   if (!tool) {

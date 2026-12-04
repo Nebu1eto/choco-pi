@@ -198,6 +198,6 @@ test("a degraded test runner reports cascade neighbors without test suggestions"
   });
 });
 
-test("a degraded todo scanner yields no items from the directory fallback", () => {
-  assert.deepEqual(scanTodoDirectory(degradedClient(LOAD_FAILURE), tmpdir()), []);
+test("a degraded todo scanner yields no items from the directory fallback", async () => {
+  assert.deepEqual(await scanTodoDirectory(degradedClient(LOAD_FAILURE), tmpdir()), []);
 });

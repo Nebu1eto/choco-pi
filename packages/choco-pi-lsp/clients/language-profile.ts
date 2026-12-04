@@ -12,11 +12,11 @@ import {
   TERRAGRUNT_FILENAMES,
   type FileKind,
 } from "./file-kinds.ts";
-import { getProjectIgnoreMatcher } from "./file-utils.ts";
+import { loadProjectIgnoreMatcher, type ProjectIgnoreMatcher } from "./file-utils.ts";
 import { direntsHaveMarkerGlobMatch, normalizeMapKey } from "./path-utils.ts";
 import { LANGUAGE_POLICY, type ProjectLanguageProfile } from "./language-policy.ts";
 import { getSourceFiles } from "./scan-utils.ts";
-import { readDirEntriesSafe, shouldRecurseIntoDir } from "./source-walker.ts";
+import { readDirEntriesSafeAsync, shouldRecurseIntoDir } from "./source-walker.ts";
 import { findNearestDirWithAnyBasename } from "./workspace-topology.ts";
 import { BoundedLruCache } from "./bounded-cache.ts";
 
@@ -110,24 +110,30 @@ function hasProjectMarker(projectRoot: string, marker: string): boolean {
 
 const languageProfileCache = new BoundedLruCache<string, ProjectLanguageProfile>(32);
 
-export function detectProjectLanguageProfile(
+async function collectProfileSourceFiles(projectRoot: string): Promise<string[]> {
+  try {
+    return await getSourceFiles(projectRoot, true);
+  } catch {
+    return [];
+  }
+}
+
+export async function detectProjectLanguageProfile(
   projectRoot: string,
   sourceFiles?: string[],
-): ProjectLanguageProfile {
-  if (sourceFiles === undefined) {
-    const cached = languageProfileCache.get(normalizeMapKey(projectRoot));
-    if (cached) return cached;
-  }
-  const result = computeProjectLanguageProfile(projectRoot, sourceFiles);
-  if (sourceFiles === undefined) {
-    languageProfileCache.set(normalizeMapKey(projectRoot), result);
-  }
+): Promise<ProjectLanguageProfile> {
+  if (sourceFiles !== undefined) return computeProjectLanguageProfile(projectRoot, sourceFiles);
+  const cached = languageProfileCache.get(normalizeMapKey(projectRoot));
+  if (cached) return cached;
+  const files = await collectProfileSourceFiles(projectRoot);
+  const result = computeProjectLanguageProfile(projectRoot, files);
+  languageProfileCache.set(normalizeMapKey(projectRoot), result);
   return result;
 }
 
 function computeProjectLanguageProfile(
   projectRoot: string,
-  sourceFiles?: string[],
+  files: readonly string[],
 ): ProjectLanguageProfile {
   const present = fileKindFlags(() => false);
   const counts: Partial<Record<FileKind, number>> = {};
@@ -141,15 +147,6 @@ function computeProjectLanguageProfile(
         configured[kind] = true;
         break;
       }
-    }
-  }
-
-  let files = sourceFiles;
-  if (!files) {
-    try {
-      files = getSourceFiles(projectRoot, true);
-    } catch {
-      files = [];
     }
   }
 
@@ -244,11 +241,11 @@ interface WarmupCollection {
   readonly codeOut: string[];
   readonly nonCodeOut: string[];
   readonly stack: string[];
-  readonly ignoreMatcher: ReturnType<typeof getProjectIgnoreMatcher>;
+  readonly ignoreMatcher: ProjectIgnoreMatcher;
   matchedSeen: number;
 }
 
-type WarmupDirEntry = ReturnType<typeof readDirEntriesSafe>[number];
+type WarmupDirEntry = Awaited<ReturnType<typeof readDirEntriesSafeAsync>>[number];
 
 type WarmupVisit = "skipped" | "visited" | "full";
 
@@ -296,8 +293,9 @@ export async function collectSourceFilesForWarmup(
   yieldEvery = 100,
 ): Promise<string[]> {
   const root = path.resolve(rootDir);
-  const ignoreMatcher = getProjectIgnoreMatcher(root);
+  const ignoreMatcher = await loadProjectIgnoreMatcher(root);
   await ignoreMatcher.ensureTrackedIndex();
+  await ignoreMatcher.loadPathChain(root);
   const collection: WarmupCollection = {
     maxFiles,
     codeOut: [],
@@ -311,7 +309,8 @@ export async function collectSourceFilesForWarmup(
   while (collection.stack.length > 0) {
     const current = collection.stack.pop();
     if (!current) continue;
-    for (const entry of readDirEntriesSafe(current)) {
+    await ignoreMatcher.loadDirectory(current);
+    for (const entry of await readDirEntriesSafeAsync(current)) {
       const visit = visitWarmupEntry(collection, current, entry);
       if (visit === "full") return [...collection.codeOut, ...collection.nonCodeOut];
       if (visit === "visited" && ++processedSinceYield % yieldEvery === 0) {
@@ -328,7 +327,7 @@ export async function detectProjectLanguageProfileAsync(
   const cached = languageProfileCache.get(normalizeMapKey(projectRoot));
   if (cached) return cached;
   const files = await collectSourceFilesForWarmup(projectRoot);
-  const result = detectProjectLanguageProfile(projectRoot, files);
+  const result = computeProjectLanguageProfile(projectRoot, files);
   languageProfileCache.set(normalizeMapKey(projectRoot), result);
   return result;
 }

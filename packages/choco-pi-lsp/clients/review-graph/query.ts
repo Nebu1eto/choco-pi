@@ -242,17 +242,18 @@ function linkedImportFiles(
   );
 }
 
-function downstreamModuleFilesFor(
+async function downstreamModuleFilesFor(
   moduleGraph: ModuleGraph | null | undefined,
   normalizedFile: string,
-): string[] {
+): Promise<string[]> {
   if (!moduleGraph) return [];
   const changedModule = findModuleForPath(moduleGraph, normalizedFile);
   if (!changedModule) return [];
   const files: string[] = [];
   for (const depName of getDownstreamModules(moduleGraph, changedModule.name)) {
     const depMod = moduleGraph.modules.get(depName);
-    if (depMod) files.push(...getModuleSourceFiles(depMod.root));
+    if (!depMod) continue;
+    for (const file of await getModuleSourceFiles(depMod.root)) files.push(file);
   }
   return files;
 }
@@ -289,11 +290,11 @@ function cascadeRiskFlags(
   return riskFlagList;
 }
 
-export function computeImpactCascade(
+export async function computeImpactCascade(
   graph: ReviewGraph,
   changedFile: string,
   moduleGraph?: ModuleGraph | null,
-): ImpactCascadeResult {
+): Promise<ImpactCascadeResult> {
   const normalizedFile = normalizeMapKey(changedFile);
   const fileNodeId = graph.fileNodes.get(normalizedFile);
   if (!fileNodeId) return unmappedFileCascade(graph, normalizedFile);
@@ -311,12 +312,11 @@ export function computeImpactCascade(
   let neighborFiles = dedupe([...importerFiles, ...callerFiles, ...referenceFiles]).filter(
     (candidate) => normalizeMapKey(candidate) !== normalizedFile,
   );
-  const downstreamModuleFiles = downstreamModuleFilesFor(moduleGraph, normalizedFile);
+  const directImports = linkedImportFiles(graph.edgesByFrom.get(fileNodeId), graph, "to");
+  const downstreamModuleFiles = await downstreamModuleFilesFor(moduleGraph, normalizedFile);
   if (downstreamModuleFiles.length > 0) {
     neighborFiles = dedupe([...neighborFiles, ...downstreamModuleFiles]);
   }
-  const directImports = linkedImportFiles(graph.edgesByFrom.get(fileNodeId), graph, "to");
-
   return {
     filePath: normalizedFile,
     changedSymbols,

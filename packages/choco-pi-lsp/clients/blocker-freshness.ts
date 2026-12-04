@@ -1,5 +1,8 @@
 import * as fs from "node:fs";
-import { resolveImportToFiles } from "./review-graph/import-resolvers.ts";
+import {
+  loadModuleGraphForImports,
+  resolveImportToFiles,
+} from "./review-graph/import-resolvers.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { getSharedTreeSitterClient, resolveTreeSitterLanguage } from "./tree-sitter-shared.ts";
 import { TreeSitterSymbolExtractor } from "./tree-sitter-symbol-extractor.ts";
@@ -107,8 +110,13 @@ export async function extractForwardImportPaths(cwd: string, filePath: string): 
   if (!outcome.parsed) return [];
 
   const resolved = new Set<string>();
+  const moduleGraph = await loadModuleGraphForImports(
+    cwd,
+    languageId,
+    outcome.value.map((ref) => ref.source),
+  );
   for (const ref of outcome.value) {
-    for (const target of resolveImportToFiles(cwd, filePath, languageId, ref.source)) {
+    for (const target of resolveImportToFiles(cwd, filePath, languageId, ref.source, moduleGraph)) {
       resolved.add(target);
     }
   }

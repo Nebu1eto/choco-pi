@@ -6,7 +6,21 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { normalizeMapKey } from "../path-utils.ts";
 import { aliasedImportTargets, referencedProjectImportTarget } from "./tsconfig-paths.ts";
-import { buildModuleGraph, type WorkspaceModule } from "./workspace-modules.ts";
+import { loadModuleGraph, type ModuleGraph, type WorkspaceModule } from "./workspace-modules.ts";
+
+const JS_TS_IMPORT_LANGUAGES = new Set(["typescript", "tsx", "javascript", "jsts"]);
+
+export function loadModuleGraphForImports(
+  cwd: string,
+  languageId: string,
+  sources: Iterable<string>,
+): Promise<ModuleGraph | null> {
+  if (!JS_TS_IMPORT_LANGUAGES.has(languageId)) return Promise.resolve(null);
+  for (const source of sources) {
+    if (!source.startsWith(".")) return loadModuleGraph(cwd);
+  }
+  return Promise.resolve(null);
+}
 
 function isWithin(cwd: string, p: string): boolean {
   const root = path.resolve(cwd);
@@ -200,11 +214,14 @@ export function resolveProjectReferenceImport(
   return target ? firstExistingFile(cwd, [target]) : [];
 }
 
-export function resolveWorkspacePackageImport(cwd: string, source: string): string[] {
+export function resolveWorkspacePackageImport(
+  cwd: string,
+  source: string,
+  moduleGraph: ModuleGraph | null,
+): string[] {
   if (source.startsWith(".")) return [];
-  const graph = buildModuleGraph(cwd);
-  if (!graph) return [];
-  const match = findWorkspaceModuleForSpecifier(graph.modules.values(), source);
+  if (!moduleGraph) return [];
+  const match = findWorkspaceModuleForSpecifier(moduleGraph.modules.values(), source);
   if (!match) return [];
   const candidates = match.subpath
     ? workspaceSubpathCandidates(match.mod.root, match.subpath)
@@ -212,12 +229,17 @@ export function resolveWorkspacePackageImport(cwd: string, source: string): stri
   return firstExistingFile(cwd, candidates);
 }
 
-function resolveJsTs(cwd: string, filePath: string, source: string): string[] {
+function resolveJsTs(
+  cwd: string,
+  filePath: string,
+  source: string,
+  moduleGraph: ModuleGraph | null,
+): string[] {
   if (!source.startsWith(".")) {
     const aliased = resolveAliasedImport(cwd, source, path.dirname(filePath));
     if (aliased.length) return aliased;
     const referenced = resolveProjectReferenceImport(cwd, source, path.dirname(filePath));
-    return referenced.length ? referenced : resolveWorkspacePackageImport(cwd, source);
+    return referenced.length ? referenced : resolveWorkspacePackageImport(cwd, source, moduleGraph);
   }
   return firstExistingFile(cwd, jsTsCandidatePaths(filePath, source));
 }
@@ -333,13 +355,14 @@ export function resolveImportToFiles(
   filePath: string,
   languageId: string,
   source: string,
+  moduleGraph: ModuleGraph | null,
 ): string[] {
   switch (languageId) {
     case "typescript":
     case "tsx":
     case "javascript":
     case "jsts":
-      return resolveJsTs(cwd, filePath, source);
+      return resolveJsTs(cwd, filePath, source, moduleGraph);
     case "c":
     case "cpp":
       return resolveCxx(cwd, filePath, source);

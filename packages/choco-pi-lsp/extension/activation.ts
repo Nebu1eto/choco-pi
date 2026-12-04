@@ -12,7 +12,7 @@ import { type PersistedWidgetState, setRenderCallback } from "../clients/widget-
 import type { PersistedReadGuardState } from "../clients/read-guard.ts";
 import { registerReadBridge } from "../clients/read-bridge.ts";
 import { isExternalOrVendorFile } from "../clients/path-utils.ts";
-import { isPathIgnoredByProject } from "../clients/file-utils.ts";
+import { isPathIgnoredByLoadedProject } from "../clients/file-utils.ts";
 import {
   loadPiLensGlobalConfig,
   resolvePiLensFlag,
@@ -166,7 +166,7 @@ function registerReadBridgeOnce(
     peekWriteIndex: () => runtime.peekWriteIndex(),
     isRecordable(filePath: string): boolean {
       if (processState.readBridgeGetFlag?.("no-read-guard")) return false;
-      if (isPathIgnoredByProject(filePath, runtime.projectRoot, false)) return false;
+      if (isPathIgnoredByLoadedProject(filePath, runtime.projectRoot, false)) return false;
       if (isExternalOrVendorFile(filePath, runtime.projectRoot)) return false;
       return true;
     },

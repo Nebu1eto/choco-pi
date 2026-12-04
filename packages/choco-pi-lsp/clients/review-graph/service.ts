@@ -6,7 +6,7 @@ import {
 } from "./query.ts";
 import { buildOrUpdateGraph as buildOrUpdateGraphImpl, type GraphSeqHint } from "./builder.ts";
 import { formatImpactCascade as formatImpactCascadeImpl } from "./format.ts";
-import { buildModuleGraph } from "./workspace-modules.ts";
+import { loadModuleGraph } from "./workspace-modules.ts";
 import type { ImpactCascadeResult, ReviewGraph } from "./types.ts";
 
 const CHANGED_SYMBOLS_PREFIX = "session.reviewGraph.changedSymbols:";
@@ -21,12 +21,12 @@ export async function buildOrUpdateGraph(
   return buildOrUpdateGraphImpl(cwd, changedFiles, facts, seqHint);
 }
 
-export function computeImpactCascade(
+export async function computeImpactCascade(
   graph: ReviewGraph,
   changedFile: string,
   cwd?: string,
-): ImpactCascadeResult {
-  const moduleGraph = cwd ? buildModuleGraph(cwd) : null;
+): Promise<ImpactCascadeResult> {
+  const moduleGraph = cwd ? await loadModuleGraph(cwd) : null;
   return computeImpactCascadeImpl(graph, changedFile, moduleGraph);
 }
 

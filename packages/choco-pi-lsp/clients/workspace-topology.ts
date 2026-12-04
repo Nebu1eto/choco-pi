@@ -279,32 +279,6 @@ export function findNearestDirWithAnyBasename(
   );
 }
 
-export interface PiLensConfigMarker {
-  path: string;
-  dir: string;
-  mtimeMs: number;
-  size: number;
-}
-
-export function findPiLensConfigMarkerInDir(dir: string): PiLensConfigMarker | undefined {
-  const markers = getDirectoryMarkers(dir);
-  if (!markers.piLensConfigPath) return undefined;
-  const stat = (() => {
-    try {
-      return fs.statSync(markers.piLensConfigPath);
-    } catch {
-      return undefined;
-    }
-  })();
-  if (!stat?.isFile()) return undefined;
-  return {
-    path: markers.piLensConfigPath,
-    dir: markers.dir,
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
-  };
-}
-
 export function findGoverningTsconfigDir(
   startDir: string,
   homeDir: string = os.homedir(),

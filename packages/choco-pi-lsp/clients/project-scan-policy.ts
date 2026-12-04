@@ -1,8 +1,8 @@
-import * as fs from "node:fs";
+import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import {
-  getProjectIgnoreMatcher,
   isExcludedDirName,
+  loadProjectIgnoreMatcher,
   type ProjectIgnoreMatcher,
 } from "./file-utils.ts";
 import { isGeneratedArtifactDirectoryName, isGeneratedOrArtifact } from "./generated-artifacts.ts";
@@ -30,13 +30,13 @@ export interface ProjectSourceFilePolicyOptions extends Omit<
 
 export interface ProjectSourceCollectionOptions extends SourceCollectionOptions {}
 
-export function shouldSkipProjectPath(
+export async function shouldSkipProjectPath(
   filePath: string,
   options: ProjectPathPolicyOptions,
-): boolean {
+): Promise<boolean> {
   const isDirectory = options.isDirectory === true;
-  const matcher = options.ignoreMatcher ?? getProjectIgnoreMatcher(options.rootDir);
-  if (matcher.isIgnored(filePath, isDirectory)) return true;
+  const matcher = options.ignoreMatcher ?? (await loadProjectIgnoreMatcher(options.rootDir));
+  if (await matcher.checkIgnored(filePath, isDirectory)) return true;
 
   const name = path.basename(filePath);
   if (isDirectory) {
@@ -53,25 +53,25 @@ export function shouldSkipProjectPath(
   );
 }
 
-export function shouldScanProjectSourceFile(
+export async function shouldScanProjectSourceFile(
   filePath: string,
   options: ProjectSourceFilePolicyOptions,
-): boolean {
+): Promise<boolean> {
   try {
-    if (!fs.statSync(filePath).isFile()) return false;
+    if (!(await stat(filePath)).isFile()) return false;
   } catch {
     return false;
   }
-  return !shouldSkipProjectPath(filePath, {
+  return !(await shouldSkipProjectPath(filePath, {
     ...options,
     isDirectory: false,
-  });
+  }));
 }
 
 export function collectProjectSourceFiles(
   rootDir: string,
   options?: ProjectSourceCollectionOptions,
-): string[] {
+): Promise<string[]> {
   return collectSourceFiles(rootDir, options);
 }
 

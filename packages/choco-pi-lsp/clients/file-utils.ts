@@ -1,18 +1,19 @@
 import * as fs from "node:fs";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { minimatch } from "./deps/minimatch.ts";
 import { collectTrackedFiles, getTrackedFilesSnapshot } from "./git-tracked-ignore.ts";
-import { getGlobalIgnorePatterns, getPiLensGlobalConfigPath } from "./lsp-config.ts";
+import { getPiLensGlobalConfigPath, loadGlobalIgnorePatterns } from "./lsp-config.ts";
 import { normalizeEphemeralMapKey, normalizeFilePath } from "./path-utils.ts";
 import {
   findPiLensProjectConfig,
   loadPiLensProjectConfig,
-  projectLensConfigFromText,
-  type ProjectLensConfigText,
+  probeProjectLensConfigFile,
+  readProjectLensConfigFile,
+  type PiLensProjectConfigFileInfo,
 } from "./project-lsp-config.ts";
 import { safeSpawnAsync } from "./safe-spawn.ts";
-import { findPiLensConfigMarkerInDir } from "./workspace-topology.ts";
 
 export function getProjectDataDir(cwd: string): string {
   const localProjectDir = path.join(cwd, ".choco-pi-lsp");
@@ -94,15 +95,28 @@ export interface GitignorePattern {
 export interface ProjectIgnoreMatcher {
   rootDir: string;
   patterns: GitignorePattern[];
-  isIgnored(filePath: string, isDirectory?: boolean): boolean;
   ensureTrackedIndex(): Promise<void>;
+  loadDirectory: (dir: string) => Promise<void>;
+  loadPathChain: (filePath: string) => Promise<void>;
+  loadPathChains: (filePaths: readonly string[]) => Promise<void>;
+  isIgnored(filePath: string, isDirectory?: boolean): boolean;
+  checkIgnored(filePath: string, isDirectory?: boolean): Promise<boolean>;
 }
 
-function resolveGitIgnoreRoot(startDir: string): string {
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveGitIgnoreRoot(startDir: string): Promise<string> {
   const fallback = path.resolve(startDir);
   let current = fallback;
   while (true) {
-    if (fs.existsSync(path.join(current, ".git"))) return current;
+    if (await pathExists(path.join(current, ".git"))) return current;
     const parent = path.dirname(current);
     if (parent === current) return fallback;
     current = parent;
@@ -209,28 +223,20 @@ function matchesGitignorePattern(
   });
 }
 
-export function readGitignorePatterns(
+async function readGitignorePatterns(
   rootDir: string,
   layer: GitignorePatternLayer = "gitignore",
-): GitignorePattern[] {
-  const gitignorePath = path.join(rootDir, ".gitignore");
+): Promise<GitignorePattern[]> {
   try {
-    return parseGitignoreContent(fs.readFileSync(gitignorePath, "utf-8"), layer);
+    return parseGitignoreContent(await readFile(path.join(rootDir, ".gitignore"), "utf-8"), layer);
   } catch {
     return [];
   }
 }
 
-function readNestedLensIgnore(configPath: string): string[] {
-  return projectLensConfigFromText(configPath, readNestedLensConfigText(configPath)).ignore;
-}
-
-function readNestedLensConfigText(configPath: string): ProjectLensConfigText {
-  try {
-    return { ok: true, text: fs.readFileSync(configPath, "utf-8") };
-  } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : "failed to read file" };
-  }
+function isWithinRoot(rootDir: string, target: string): boolean {
+  const relative = path.relative(rootDir, target);
+  return !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
 function ancestorDirsBetween(rootDir: string, targetDir: string): string[] {
@@ -246,53 +252,181 @@ function ancestorDirsBetween(rootDir: string, targetDir: string): string[] {
   return dirs;
 }
 
-interface NestedPatternCacheEntry {
-  gitignoreMtimeMs: number;
-  gitignoreSize: number;
-  pilensMtimeMs: number;
-  pilensSize: number;
+interface FreshnessSignature {
+  mtimeMs: number;
+  size: number;
+}
+
+const MISSING_SIGNATURE: FreshnessSignature = { mtimeMs: -1, size: -1 };
+
+const DIRECTORY_LOAD_CONCURRENCY = 8;
+
+async function fileFreshnessSignature(filePath: string): Promise<FreshnessSignature> {
+  try {
+    const fileStat = await stat(filePath);
+    return { mtimeMs: fileStat.mtimeMs, size: fileStat.size };
+  } catch {
+    return MISSING_SIGNATURE;
+  }
+}
+
+function sameSignature(left: FreshnessSignature, right: FreshnessSignature): boolean {
+  return left.mtimeMs === right.mtimeMs && left.size === right.size;
+}
+
+function globalConfigSignature(): Promise<FreshnessSignature> {
+  return fileFreshnessSignature(getPiLensGlobalConfigPath());
+}
+
+function gitignoreSignature(rootDir: string): Promise<FreshnessSignature> {
+  return fileFreshnessSignature(path.join(rootDir, ".gitignore"));
+}
+
+interface DirectoryListing {
+  signature: FreshnessSignature;
+  names: ReadonlySet<string>;
+}
+
+interface DirectoryIgnoreLayer {
+  gitignore: FreshnessSignature;
+  pilens: FreshnessSignature;
+  listing: DirectoryListing | undefined;
   patterns: GitignorePattern[];
 }
 
-function nestedPatternLoader(
-  resolvedRoot: string,
-  patterns: GitignorePattern[],
-): (dir: string) => GitignorePattern[] {
-  const nestedCache = new Map<string, NestedPatternCacheEntry>();
-  return (dir) => {
-    if (dir === resolvedRoot) return patterns;
-    const gitignoreSig = gitignoreSignature(dir);
-    const pilensInfo = findPiLensConfigMarkerInDir(dir);
-    const pilensMtime = pilensInfo?.mtimeMs ?? -1;
-    const pilensSize = pilensInfo?.size ?? -1;
-    const cached = nestedCache.get(dir);
-    if (
-      cached?.gitignoreMtimeMs === gitignoreSig.mtimeMs &&
-      cached?.gitignoreSize === gitignoreSig.size &&
-      cached?.pilensMtimeMs === pilensMtime &&
-      cached?.pilensSize === pilensSize
-    ) {
-      return cached.patterns;
+async function readDirectoryNames(dir: string): Promise<ReadonlySet<string>> {
+  try {
+    return new Set(await readdir(dir));
+  } catch {
+    return new Set();
+  }
+}
+
+async function currentDirectoryListing(
+  dir: string,
+  previous: DirectoryListing | undefined,
+): Promise<DirectoryListing> {
+  const signature = await fileFreshnessSignature(dir);
+  if (previous && sameSignature(previous.signature, signature)) return previous;
+  return { signature, names: await readDirectoryNames(dir) };
+}
+
+interface NestedLensConfigProbe {
+  info: PiLensProjectConfigFileInfo | undefined;
+  listing: DirectoryListing | undefined;
+}
+
+async function probeNestedLensConfig(
+  dir: string,
+  previousListing: DirectoryListing | undefined,
+): Promise<NestedLensConfigProbe> {
+  if (!(await probeProjectLensConfigFile(dir))) return { info: undefined, listing: undefined };
+  const listing = await currentDirectoryListing(dir, previousListing);
+  return { info: await probeProjectLensConfigFile(dir, listing.names), listing };
+}
+
+async function loadDirectoryIgnoreLayer(
+  dir: string,
+  previous: DirectoryIgnoreLayer | undefined,
+): Promise<DirectoryIgnoreLayer> {
+  const [gitignore, pilensProbe] = await Promise.all([
+    gitignoreSignature(dir),
+    probeNestedLensConfig(dir, previous?.listing),
+  ]);
+  const pilensInfo = pilensProbe.info;
+  const pilens = pilensInfo
+    ? { mtimeMs: pilensInfo.mtimeMs, size: pilensInfo.size }
+    : MISSING_SIGNATURE;
+  if (
+    previous &&
+    sameSignature(previous.gitignore, gitignore) &&
+    sameSignature(previous.pilens, pilens)
+  ) {
+    return { ...previous, listing: pilensProbe.listing };
+  }
+  const [gitignorePatterns, pilensConfig] = await Promise.all([
+    readGitignorePatterns(dir),
+    pilensInfo ? readProjectLensConfigFile(pilensInfo) : undefined,
+  ]);
+  const pilensIgnore = pilensConfig?.ignore ?? [];
+  return {
+    gitignore,
+    pilens,
+    listing: pilensProbe.listing,
+    patterns: [...gitignorePatterns, ...parseGitignoreContent(pilensIgnore.join("\n"), "pilens")],
+  };
+}
+
+async function runWithConcurrency(
+  items: readonly string[],
+  limit: number,
+  task: (item: string) => Promise<void>,
+): Promise<void> {
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    for (let index = nextIndex++; index < items.length; index = nextIndex++) {
+      await task(items[index]);
     }
-    const nestedIgnore = pilensInfo ? readNestedLensIgnore(pilensInfo.path) : [];
-    const nextPatterns = [
-      ...readGitignorePatterns(dir),
-      ...parseGitignoreContent(nestedIgnore.join("\n"), "pilens"),
-    ];
-    nestedCache.set(dir, {
-      gitignoreMtimeMs: gitignoreSig.mtimeMs,
-      gitignoreSize: gitignoreSig.size,
-      pilensMtimeMs: pilensMtime,
-      pilensSize: pilensSize,
-      patterns: nextPatterns,
-    });
-    return nextPatterns;
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+interface DirectoryLayerStore {
+  patternsForDir: (dir: string) => readonly GitignorePattern[] | undefined;
+  loadDirectory: (dir: string) => Promise<void>;
+  loadPathChains: (filePaths: readonly string[]) => Promise<void>;
+}
+
+function createDirectoryLayerStore(
+  resolvedRoot: string,
+  rootPatterns: readonly GitignorePattern[],
+): DirectoryLayerStore {
+  const layers = new Map<string, DirectoryIgnoreLayer>();
+  const pendingLoads = new Map<string, Promise<void>>();
+
+  function loadDirectory(dir: string): Promise<void> {
+    const resolvedDir = path.resolve(dir);
+    if (resolvedDir === resolvedRoot || !isWithinRoot(resolvedRoot, resolvedDir)) {
+      return Promise.resolve();
+    }
+    const pending = pendingLoads.get(resolvedDir);
+    if (pending) return pending;
+    const load = loadDirectoryIgnoreLayer(resolvedDir, layers.get(resolvedDir))
+      .then((layer) => {
+        layers.set(resolvedDir, layer);
+      })
+      .finally(() => {
+        pendingLoads.delete(resolvedDir);
+      });
+    pendingLoads.set(resolvedDir, load);
+    return load;
+  }
+
+  function loadPathChains(filePaths: readonly string[]): Promise<void> {
+    const dirs = new Set<string>();
+    for (const filePath of filePaths) {
+      for (const dir of ancestorDirsBetween(resolvedRoot, path.dirname(path.resolve(filePath)))) {
+        dirs.add(dir);
+      }
+    }
+    return runWithConcurrency([...dirs], DIRECTORY_LOAD_CONCURRENCY, loadDirectory);
+  }
+
+  return {
+    patternsForDir: (dir) => (dir === resolvedRoot ? rootPatterns : layers.get(dir)?.patterns),
+    loadDirectory,
+    loadPathChains,
   };
 }
 
 interface IgnoreVerdict {
   ignored: boolean;
   layer: GitignorePatternLayer | undefined;
+}
+
+interface ChainVerdict {
+  verdict: IgnoreVerdict;
+  complete: boolean;
 }
 
 function applyIgnorePatterns(
@@ -314,27 +448,36 @@ function gitignoreVerdict(
   resolvedRoot: string,
   resolved: string,
   isDirectory: boolean,
-  patternsForDir: (dir: string) => GitignorePattern[],
-): IgnoreVerdict {
+  patternsForDir: (dir: string) => readonly GitignorePattern[] | undefined,
+): ChainVerdict {
   const rootRelative = path.relative(resolvedRoot, resolved);
   let verdict: IgnoreVerdict = { ignored: false, layer: undefined };
   if (!rootRelative || rootRelative.startsWith("..") || path.isAbsolute(rootRelative)) {
-    return verdict;
+    return { verdict, complete: true };
   }
+  let complete = true;
   for (const dir of ancestorDirsBetween(resolvedRoot, path.dirname(resolved))) {
     const dirPatterns = patternsForDir(dir);
+    if (dirPatterns === undefined) {
+      complete = false;
+      continue;
+    }
     if (dirPatterns.length === 0) continue;
     const normalized = normalizeIgnorePath(path.relative(dir, resolved));
     verdict = applyIgnorePatterns(verdict, dirPatterns, normalized, isDirectory);
   }
-  return verdict;
+  return { verdict, complete };
+}
+
+function ignoreMemoKey(resolved: string, isDirectory: boolean): string {
+  return (isDirectory ? "D:" : "F:") + resolved;
 }
 
 function buildProjectIgnoreMatcher(
   resolvedRoot: string,
   patterns: GitignorePattern[],
 ): ProjectIgnoreMatcher {
-  const patternsForDir = nestedPatternLoader(resolvedRoot, patterns);
+  const layerStore = createDirectoryLayerStore(resolvedRoot, patterns);
   const patternMemo = new Map<string, IgnoreVerdict>();
 
   function isTrackedAndRescued(resolved: string): boolean {
@@ -343,163 +486,156 @@ function buildProjectIgnoreMatcher(
     return snapshot.has(normalizeEphemeralMapKey(resolved));
   }
 
+  function isIgnored(filePath: string, isDirectory = false): boolean {
+    const resolved = path.resolve(filePath);
+    const memoKey = ignoreMemoKey(resolved, isDirectory);
+    let verdict = patternMemo.get(memoKey);
+    if (verdict === undefined) {
+      const chain = gitignoreVerdict(
+        resolvedRoot,
+        resolved,
+        isDirectory,
+        layerStore.patternsForDir,
+      );
+      verdict = chain.verdict;
+      if (chain.complete) patternMemo.set(memoKey, verdict);
+    }
+    if (!verdict.ignored) return false;
+    return isDirectory || verdict.layer === "pilens" || !isTrackedAndRescued(resolved);
+  }
+
   return {
     rootDir: resolvedRoot,
     patterns,
     ensureTrackedIndex(): Promise<void> {
       return collectTrackedFiles(resolvedRoot).then(() => undefined);
     },
-    isIgnored(filePath: string, isDirectory = false): boolean {
-      const resolved = path.resolve(filePath);
-      const memoKey = (isDirectory ? "D:" : "F:") + resolved;
-      let verdict = patternMemo.get(memoKey);
-      if (verdict === undefined) {
-        verdict = gitignoreVerdict(resolvedRoot, resolved, isDirectory, patternsForDir);
-        patternMemo.set(memoKey, verdict);
+    loadDirectory: layerStore.loadDirectory,
+    loadPathChain: (filePath) => layerStore.loadPathChains([filePath]),
+    loadPathChains: layerStore.loadPathChains,
+    isIgnored,
+    async checkIgnored(filePath: string, isDirectory = false): Promise<boolean> {
+      if (!patternMemo.has(ignoreMemoKey(path.resolve(filePath), isDirectory))) {
+        await layerStore.loadPathChains([filePath]);
       }
-      if (!verdict.ignored) return false;
-      return isDirectory || verdict.layer === "pilens" || !isTrackedAndRescued(resolved);
+      return isIgnored(filePath, isDirectory);
     },
   };
 }
 
-export function createProjectIgnoreMatcher(
-  rootDir: string,
-  extraPatterns: string[] = [],
-  globalPatterns: string[] = [],
-): ProjectIgnoreMatcher {
-  const resolvedRoot = resolveGitIgnoreRoot(rootDir);
+async function createProjectIgnoreMatcher(
+  resolvedRoot: string,
+  extraPatterns: string[],
+  globalPatterns: string[],
+): Promise<ProjectIgnoreMatcher> {
+  const gitignorePatterns = await readGitignorePatterns(resolvedRoot, "gitignore");
   const patterns = [
     ...parseGitignoreContent(globalPatterns.join("\n"), "global"),
-    ...readGitignorePatterns(resolvedRoot, "gitignore"),
+    ...gitignorePatterns,
     ...parseGitignoreContent(extraPatterns.join("\n"), "pilens"),
   ];
   return buildProjectIgnoreMatcher(resolvedRoot, patterns);
 }
 
-const projectIgnoreMatcherCache = new Map<
-  string,
-  {
-    gitignoreMtimeMs: number;
-    gitignoreSize: number;
-    lensConfigPath: string | undefined;
-    lensConfigMtimeMs: number;
-    lensConfigSize: number;
-    globalConfigMtimeMs: number;
-    globalConfigSize: number;
-    matcher: ProjectIgnoreMatcher;
-  }
->();
-
-interface FreshnessSignature {
-  mtimeMs: number;
-  size: number;
-}
-
-function fileFreshnessSignature(filePath: string): FreshnessSignature {
-  try {
-    const stat = fs.statSync(filePath);
-    return { mtimeMs: stat.mtimeMs, size: stat.size };
-  } catch {
-    return { mtimeMs: -1, size: -1 };
-  }
-}
-
-function globalConfigSignature(): FreshnessSignature {
-  return fileFreshnessSignature(getPiLensGlobalConfigPath());
-}
-
-function gitignoreSignature(rootDir: string): FreshnessSignature {
-  return fileFreshnessSignature(path.join(rootDir, ".gitignore"));
-}
-
-function lensConfigInfo(rootDir: string): {
-  info: ReturnType<typeof findPiLensProjectConfig>;
+interface LensConfigSignature {
   path: string | undefined;
-  mtimeMs: number;
-  size: number;
-} {
+  signature: FreshnessSignature;
+}
+
+interface ProjectIgnoreMatcherCacheEntry {
+  gitignore: FreshnessSignature;
+  lensConfig: LensConfigSignature;
+  globalConfig: FreshnessSignature;
+  matcher: ProjectIgnoreMatcher;
+}
+
+const projectIgnoreMatcherCache = new Map<string, ProjectIgnoreMatcherCacheEntry>();
+const ignoreRootByStartDir = new Map<string, string>();
+
+function lensConfigSignature(rootDir: string): LensConfigSignature {
   const info = findPiLensProjectConfig(rootDir);
   return info
-    ? { info, path: info.path, mtimeMs: info.mtimeMs, size: info.size }
-    : { info, path: undefined, mtimeMs: -1, size: -1 };
+    ? { path: info.path, signature: { mtimeMs: info.mtimeMs, size: info.size } }
+    : { path: undefined, signature: MISSING_SIGNATURE };
 }
 
-export function getProjectIgnoreMatcher(rootDir: string): ProjectIgnoreMatcher {
-  const resolvedRoot = resolveGitIgnoreRoot(rootDir);
-  const gitignoreSig = gitignoreSignature(resolvedRoot);
-  const lensConfig = lensConfigInfo(resolvedRoot);
-  const globalSig = globalConfigSignature();
-  const cached = projectIgnoreMatcherCache.get(resolvedRoot);
-  if (
-    cached?.gitignoreMtimeMs === gitignoreSig.mtimeMs &&
-    cached?.gitignoreSize === gitignoreSig.size &&
-    cached?.lensConfigPath === lensConfig.path &&
-    cached?.lensConfigMtimeMs === lensConfig.mtimeMs &&
-    cached?.lensConfigSize === lensConfig.size &&
-    cached?.globalConfigMtimeMs === globalSig.mtimeMs &&
-    cached?.globalConfigSize === globalSig.size
-  ) {
-    return cached.matcher;
-  }
-
-  const projectConfig = loadPiLensProjectConfig(resolvedRoot);
-  const matcher = createProjectIgnoreMatcher(
-    resolvedRoot,
-    projectConfig.ignore,
-    getGlobalIgnorePatterns(),
+function isFreshMatcherEntry(
+  entry: ProjectIgnoreMatcherCacheEntry,
+  current: Omit<ProjectIgnoreMatcherCacheEntry, "matcher">,
+): boolean {
+  return (
+    sameSignature(entry.gitignore, current.gitignore) &&
+    entry.lensConfig.path === current.lensConfig.path &&
+    sameSignature(entry.lensConfig.signature, current.lensConfig.signature) &&
+    sameSignature(entry.globalConfig, current.globalConfig)
   );
-  projectIgnoreMatcherCache.set(resolvedRoot, {
-    gitignoreMtimeMs: gitignoreSig.mtimeMs,
-    gitignoreSize: gitignoreSig.size,
-    lensConfigPath: lensConfig.path,
-    lensConfigMtimeMs: lensConfig.mtimeMs,
-    lensConfigSize: lensConfig.size,
-    globalConfigMtimeMs: globalSig.mtimeMs,
-    globalConfigSize: globalSig.size,
-    matcher,
-  });
+}
+
+export async function loadProjectIgnoreMatcher(rootDir: string): Promise<ProjectIgnoreMatcher> {
+  const startDir = path.resolve(rootDir);
+  const resolvedRoot = await resolveGitIgnoreRoot(startDir);
+  ignoreRootByStartDir.set(startDir, resolvedRoot);
+  const [gitignore, globalConfig] = await Promise.all([
+    gitignoreSignature(resolvedRoot),
+    globalConfigSignature(),
+  ]);
+  const current = { gitignore, lensConfig: lensConfigSignature(resolvedRoot), globalConfig };
+  const cached = projectIgnoreMatcherCache.get(resolvedRoot);
+  if (cached && isFreshMatcherEntry(cached, current)) return cached.matcher;
+  const projectIgnore = loadPiLensProjectConfig(resolvedRoot).ignore;
+  const matcher = await createProjectIgnoreMatcher(
+    resolvedRoot,
+    projectIgnore,
+    await loadGlobalIgnorePatterns(),
+  );
+  projectIgnoreMatcherCache.set(resolvedRoot, { ...current, matcher });
   return matcher;
 }
 
-export function isPathIgnoredByProject(
+export function isPathIgnoredByLoadedProject(
   filePath: string,
   rootDir: string,
   isDirectory = false,
 ): boolean {
-  return getProjectIgnoreMatcher(rootDir).isIgnored(filePath, isDirectory);
+  const resolvedRoot = ignoreRootByStartDir.get(path.resolve(rootDir));
+  if (resolvedRoot === undefined) return false;
+  const matcher = projectIgnoreMatcherCache.get(resolvedRoot)?.matcher;
+  return matcher?.isIgnored(filePath, isDirectory) === true;
+}
+
+export async function isPathIgnoredByProject(
+  filePath: string,
+  rootDir: string,
+  isDirectory = false,
+): Promise<boolean> {
+  const matcher = await loadProjectIgnoreMatcher(rootDir);
+  return matcher.checkIgnored(filePath, isDirectory);
+}
+
+export async function findIgnoredProjectFiles(
+  filePaths: readonly string[],
+  rootDir: string,
+): Promise<Set<string>> {
+  const matcher = await loadProjectIgnoreMatcher(rootDir);
+  await matcher.loadPathChains(filePaths);
+  return new Set(filePaths.filter((filePath) => matcher.isIgnored(filePath, false)));
 }
 
 const projectIgnoreGlobsCache = new Map<
   string,
-  { mtimeMs: number; size: number; globs: string[] }
+  { signature: FreshnessSignature; globs: string[] }
 >();
 
-export function getProjectIgnoreGlobs(rootDir: string): string[] {
+export async function loadProjectIgnoreGlobs(rootDir: string): Promise<string[]> {
   const resolvedRoot = path.resolve(rootDir);
-  const signature = gitignoreSignature(resolvedRoot);
+  const signature = await gitignoreSignature(resolvedRoot);
   const cached = projectIgnoreGlobsCache.get(resolvedRoot);
-  if (cached && cached.mtimeMs === signature.mtimeMs && cached.size === signature.size) {
-    return cached.globs;
-  }
-  const globs = readGitignorePatterns(resolvedRoot)
+  if (cached && sameSignature(cached.signature, signature)) return cached.globs;
+  const globs = (await readGitignorePatterns(resolvedRoot))
     .filter((pattern) => !pattern.negated)
     .flatMap((pattern) => expandGitignorePattern(pattern));
-  projectIgnoreGlobsCache.set(resolvedRoot, { ...signature, globs });
+  projectIgnoreGlobsCache.set(resolvedRoot, { signature, globs });
   return globs;
-}
-
-export function readGitignoreDirs(rootDir: string): string[] {
-  return readGitignorePatterns(rootDir)
-    .filter(
-      (entry) =>
-        !entry.negated &&
-        !entry.pattern.includes("*") &&
-        !entry.pattern.includes("?") &&
-        !entry.pattern.includes("[") &&
-        !entry.pattern.includes("/"),
-    )
-    .map((entry) => entry.pattern);
 }
 
 function globToRegExp(glob: string): RegExp {
@@ -562,7 +698,7 @@ export async function detectFileChangedAfterCommand(
 ): Promise<number> {
   let before = "";
   try {
-    before = fs.readFileSync(filePath, "utf-8");
+    before = await readFile(filePath, "utf-8");
   } catch {
     return 0;
   }
@@ -577,7 +713,7 @@ export async function detectFileChangedAfterCommand(
   }
 
   try {
-    const after = fs.readFileSync(filePath, "utf-8");
+    const after = await readFile(filePath, "utf-8");
     return before !== after ? 1 : 0;
   } catch {
     return 0;

@@ -14,7 +14,7 @@ import type { RuffClient } from "./ruff-client.ts";
 import { publishAutofixStart, publishFormatStart } from "./format-events-publish.ts";
 import type { FormatService } from "./format-service.ts";
 import { logLatency } from "./latency-logger.ts";
-import { isPathIgnoredByProject } from "./file-utils.ts";
+import { findIgnoredProjectFiles } from "./file-utils.ts";
 import { admitBounded, emitBounded } from "./bounded-telemetry.ts";
 import { newLspMutationCorrelationId, type LspMutationContext } from "./lsp-mutation.ts";
 import { getGlobalActionableWarningMaxFixes, type PiLensFlagSource } from "./lsp-config.ts";
@@ -698,8 +698,12 @@ function explainMissingActionableReport(deps: AgentEndDeps, actionCwd: string): 
   deps.dbg(missingActionableReportMessage(inspection));
 }
 
-function isActionableAutofixEnabled(deps: AgentEndDeps, filePath: string): boolean {
-  if (isPathIgnoredByProject(filePath, agentEndCwd(deps))) {
+function isActionableAutofixEnabled(
+  deps: AgentEndDeps,
+  filePath: string,
+  ignoredByProject: boolean,
+): boolean {
+  if (ignoredByProject) {
     deps.dbg(`agent_end actionable_warnings_autofix: skipped ${filePath} (ignored by project)`);
     return false;
   }
@@ -724,12 +728,18 @@ function hasEligibleAction(file: ActionableReportFile): boolean {
   return file.warnings.some((warning) => eligibleActionCount(warning) > 0);
 }
 
-function buildEligibleReport(
+async function buildEligibleReport(
   deps: AgentEndDeps,
   report: ActionableWarningsReport,
-): ActionableWarningsReport {
+): Promise<ActionableWarningsReport | undefined> {
+  const generation = deps.runtime.sessionGeneration;
+  const ignored = await findIgnoredProjectFiles(
+    report.files.map((file) => file.filePath),
+    agentEndCwd(deps),
+  );
+  if (!deps.runtime.isCurrentSession(generation)) return undefined;
   const enabledFiles = report.files.filter((file) =>
-    isActionableAutofixEnabled(deps, file.filePath),
+    isActionableAutofixEnabled(deps, file.filePath, ignored.has(file.filePath)),
   );
   let eligibleCount = 0;
   for (const file of enabledFiles) {
@@ -821,7 +831,7 @@ async function applyEligibleActionableFixes(
   );
 }
 
-function startActionableWarningFixes(deps: AgentEndDeps): Promise<void> | undefined {
+async function runActionableWarningFixes(deps: AgentEndDeps): Promise<void> {
   const actionCwd = agentEndCwd(deps);
   const actionReport = deps.cacheManager.readCache(
     "actionable-warnings",
@@ -831,9 +841,10 @@ function startActionableWarningFixes(deps: AgentEndDeps): Promise<void> | undefi
   );
   if (!actionReport?.data) {
     explainMissingActionableReport(deps, actionCwd);
-    return undefined;
+    return;
   }
-  const eligibleReport = buildEligibleReport(deps, actionReport.data);
+  const eligibleReport = await buildEligibleReport(deps, actionReport.data);
+  if (!eligibleReport) return;
   const freshness = checkActionableWarningsReportFresh({
     report: eligibleReport,
     currentProjectSeq: deps.runtime.projectSeq,
@@ -841,15 +852,15 @@ function startActionableWarningFixes(deps: AgentEndDeps): Promise<void> | undefi
   });
   if (!freshness.fresh) {
     deps.dbg(describeStaleActionableReport(freshness));
-    return undefined;
+    return;
   }
   if (eligibleReport.summary.autoFixEligible <= 0) {
     deps.dbg(
       "agent_end actionable_warnings_autofix: fresh report, 0 autofix-eligible warnings, skipping",
     );
-    return undefined;
+    return;
   }
-  return applyEligibleActionableFixes(deps, eligibleReport);
+  await applyEligibleActionableFixes(deps, eligibleReport);
 }
 
 function logDrainCompletion(
@@ -939,8 +950,7 @@ export async function handleAgentEnd(
   const formatRecords = selectFormatRecords(drain, records);
   if (formatRecords.length > 0) await runDeferredFormat(drain, formatRecords);
   if (autofixChanged.size > 0) await resyncAutofixedFiles(deps, autofixChanged);
-  const actionableFixes = inspectActionableReport ? startActionableWarningFixes(deps) : undefined;
-  if (actionableFixes) await actionableFixes;
+  if (inspectActionableReport) await runActionableWarningFixes(deps);
 
   logDrainCompletion(drain, {
     autofixRecords: autofixRecords.length,

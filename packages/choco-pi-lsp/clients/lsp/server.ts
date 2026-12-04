@@ -7,8 +7,8 @@ import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 import {
   getGlobalPiLensDir,
-  getProjectIgnoreGlobs,
   isPathIgnoredByProject,
+  loadProjectIgnoreGlobs,
 } from "../file-utils.ts";
 import { STAGE_TMP_PATTERN } from "../atomic-write-staging.ts";
 import {
@@ -166,7 +166,7 @@ async function isExcludedLspRoot(dir: string): Promise<boolean> {
   if (hasFixtureConvention(candidate) || hasAtomicStageSegment(candidate)) return true;
   const gitRoot = await findGitBoundary(candidate);
   if (!gitRoot || gitRoot === candidate) return false;
-  if (getProjectIgnoreGlobs(gitRoot).length === 0) return false;
+  if ((await loadProjectIgnoreGlobs(gitRoot)).length === 0) return false;
   return isPathIgnoredByProject(candidate, gitRoot, true);
 }
 

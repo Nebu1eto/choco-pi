@@ -3,7 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Query, QueryCapture, QueryMatch } from "../deps/web-tree-sitter.ts";
 import { recordDegradationOnce } from "../degradation-ledger.ts";
-import { getProjectIgnoreMatcher, isExcludedDirName } from "../file-utils.ts";
+import {
+  isExcludedDirName,
+  loadProjectIgnoreMatcher,
+  type ProjectIgnoreMatcher,
+} from "../file-utils.ts";
 import { logTreeSitterDiagnostic } from "../tree-sitter-logger.ts";
 import type { TreeSitterQuery } from "../tree-sitter-query-loader.ts";
 import type { TreeSitterClientInternals } from "./internals.ts";
@@ -49,7 +53,7 @@ export async function structuralSearch(
   }
   dbg(core, `Pattern compiled, metavars: ${compiled.metavars.join(", ")}`);
 
-  const files = collectFiles(rootDir, languageId, options.fileFilter);
+  const files = await collectFiles(rootDir, languageId, options.fileFilter);
   dbg(core, `Scanning ${files.length} files...`);
 
   const matches: StructuralMatch[] = [];
@@ -340,7 +344,7 @@ async function searchFileWithQuery(
 interface FileCollection {
   files: string[];
   extensions: string[];
-  ignoreMatcher: ReturnType<typeof getProjectIgnoreMatcher>;
+  ignoreMatcher: ProjectIgnoreMatcher;
   fileFilter?: (path: string) => boolean;
 }
 
@@ -350,41 +354,48 @@ function isCollectedSourceFile(full: string, name: string, collection: FileColle
   return !collection.fileFilter || collection.fileFilter(full);
 }
 
-function visitDirectoryEntry(full: string, entry: fs.Dirent, collection: FileCollection): void {
+async function visitDirectoryEntry(
+  full: string,
+  entry: fs.Dirent,
+  collection: FileCollection,
+): Promise<void> {
   if (!entry.isDirectory()) {
     if (isCollectedSourceFile(full, entry.name, collection)) collection.files.push(full);
     return;
   }
   if (isExcludedDirName(entry.name)) return;
   if (collection.ignoreMatcher.isIgnored(full, true)) return;
-  scanDirectory(full, collection);
+  await scanDirectory(full, collection);
 }
 
-function scanDirectory(directory: string, collection: FileCollection): void {
+async function scanDirectory(directory: string, collection: FileCollection): Promise<void> {
   const { files } = collection;
   if (files.length >= TREE_SITTER_MAX_SCAN_FILES) return;
   try {
-    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    await collection.ignoreMatcher.loadDirectory(directory);
+    const entries = await fs.promises.readdir(directory, { withFileTypes: true });
     for (const entry of entries) {
       if (files.length >= TREE_SITTER_MAX_SCAN_FILES) return;
-      visitDirectoryEntry(path.join(directory, entry.name), entry, collection);
+      await visitDirectoryEntry(path.join(directory, entry.name), entry, collection);
     }
   } catch {}
 }
 
-function collectFiles(
+async function collectFiles(
   dir: string,
   languageId: string,
   fileFilter?: (path: string) => boolean,
-): string[] {
+): Promise<string[]> {
   const rootDir = path.resolve(dir);
+  const ignoreMatcher = await loadProjectIgnoreMatcher(rootDir);
+  await ignoreMatcher.loadPathChain(rootDir);
   const collection: FileCollection = {
     files: [],
     extensions: getExtensionsForLanguage(languageId),
-    ignoreMatcher: getProjectIgnoreMatcher(rootDir),
+    ignoreMatcher,
     fileFilter,
   };
-  scanDirectory(rootDir, collection);
+  await scanDirectory(rootDir, collection);
   return collection.files;
 }
 

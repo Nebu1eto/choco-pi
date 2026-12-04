@@ -326,8 +326,15 @@ export function resetAsyncGlobalConfigCache(): void {
   asyncGlobalConfigCache.clear();
 }
 
-export function getGlobalIgnorePatterns(configPath?: string): string[] {
-  return loadPiLensGlobalConfig(configPath)?.ignore ?? [];
+export async function loadGlobalIgnorePatterns(
+  configPath = getPiLensGlobalConfigPath(),
+): Promise<string[]> {
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(await fsPromises.readFile(configPath, "utf-8"));
+    return parsePiLensGlobalConfig(parsed, configPath)?.ignore ?? [];
+  } catch {
+    return [];
+  }
 }
 
 export function getGlobalWidgetDefaultVisible(configPath?: string): boolean {

@@ -9,8 +9,8 @@ import {
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  getProjectIgnoreMatcher,
   isExcludedDirName,
+  loadProjectIgnoreMatcher,
   type ProjectIgnoreMatcher,
 } from "../file-utils.ts";
 import { normalizeMapKey } from "../path-utils.ts";
@@ -91,30 +91,48 @@ function normalizeWorkspacePatterns(value: LspDictionaryValue): string[] {
   return workspacePatternList(readObjectProperty(value, "packages"));
 }
 
-function expandWorkspacePattern(cwd: string, pattern: string): string[] {
+const WORKSPACE_MEMBER_MANIFESTS = ["package.json", "Cargo.toml", "go.mod"];
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function hasWorkspaceMemberManifest(root: string): Promise<boolean> {
+  for (const manifest of WORKSPACE_MEMBER_MANIFESTS) {
+    if (await pathExists(path.join(root, manifest))) return true;
+  }
+  return false;
+}
+
+async function workspaceMemberRoots(roots: readonly string[]): Promise<string[]> {
+  const present = await Promise.all(roots.map((root) => hasWorkspaceMemberManifest(root)));
+  return roots.filter((_root, index) => present[index]);
+}
+
+async function expandWorkspacePattern(cwd: string, pattern: string): Promise<string[]> {
   const normalized = stripQuotes(pattern.trim()).replace(/\\/g, "/");
   if (!normalized || normalized.startsWith("!")) return [];
 
   const starIndex = normalized.indexOf("*");
-  if (starIndex === -1) {
-    const root = path.resolve(cwd, normalized);
-    return fs.existsSync(path.join(root, "package.json")) ||
-      fs.existsSync(path.join(root, "Cargo.toml")) ||
-      fs.existsSync(path.join(root, "go.mod"))
-      ? [root]
-      : [];
-  }
+  if (starIndex === -1) return workspaceMemberRoots([path.resolve(cwd, normalized)]);
 
   const prefix = normalized.slice(0, starIndex).replace(/\/$/, "");
   const baseDir = path.resolve(cwd, prefix || ".");
   let entries: fs.Dirent[] = [];
   try {
-    entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    entries = await fs.promises.readdir(baseDir, { withFileTypes: true });
   } catch {
     return [];
   }
-  const ignoreMatcher = getProjectIgnoreMatcher(cwd);
-  return entries
+  const ignoreMatcher = await loadProjectIgnoreMatcher(cwd);
+  await ignoreMatcher.loadPathChain(baseDir);
+  await ignoreMatcher.loadDirectory(baseDir);
+  const candidates = entries
     .filter((entry) => {
       const fullPath = path.join(baseDir, entry.name);
       return (
@@ -124,13 +142,8 @@ function expandWorkspacePattern(cwd: string, pattern: string): string[] {
       );
     })
     .slice(0, MAX_WORKSPACE_CANDIDATES)
-    .map((entry) => path.join(baseDir, entry.name))
-    .filter(
-      (root) =>
-        fs.existsSync(path.join(root, "package.json")) ||
-        fs.existsSync(path.join(root, "Cargo.toml")) ||
-        fs.existsSync(path.join(root, "go.mod")),
-    );
+    .map((entry) => path.join(baseDir, entry.name));
+  return workspaceMemberRoots(candidates);
 }
 
 function depsFromPackageJson(pkgJson: PackageManifest): string[] {
@@ -232,28 +245,33 @@ function moduleFromPackageJson(cwd: string, pkgRoot: string): WorkspaceModule | 
   };
 }
 
-function scanPnpmModules(cwd: string): WorkspaceModule[] {
+async function modulesForWorkspacePatterns(
+  cwd: string,
+  patterns: readonly string[],
+): Promise<WorkspaceModule[]> {
+  const expanded = await Promise.all(
+    patterns.map((pattern) => expandWorkspacePattern(cwd, pattern)),
+  );
+  return expanded
+    .flat()
+    .map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot))
+    .filter((mod): mod is WorkspaceModule => mod !== null);
+}
+
+function scanPnpmModules(cwd: string): Promise<WorkspaceModule[]> {
   let patterns: string[] = [];
   try {
     const content = fs.readFileSync(path.join(cwd, "pnpm-workspace.yaml"), "utf-8");
     patterns = extractYamlList(content, "packages");
   } catch {
-    return [];
+    return Promise.resolve([]);
   }
-
-  return patterns
-    .flatMap((pattern) => expandWorkspacePattern(cwd, pattern))
-    .map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot))
-    .filter((mod): mod is WorkspaceModule => mod !== null);
+  return modulesForWorkspacePatterns(cwd, patterns);
 }
 
-function scanNpmModules(cwd: string): WorkspaceModule[] {
+function scanNpmModules(cwd: string): Promise<WorkspaceModule[]> {
   const pkgJson = readPackageJson(path.join(cwd, "package.json"));
-  const patterns = normalizeWorkspacePatterns(pkgJson?.workspaces);
-  return patterns
-    .flatMap((pattern) => expandWorkspacePattern(cwd, pattern))
-    .map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot))
-    .filter((mod): mod is WorkspaceModule => mod !== null);
+  return modulesForWorkspacePatterns(cwd, normalizeWorkspacePatterns(pkgJson?.workspaces));
 }
 
 function cargoDependencyNames(content: string): string[] {
@@ -364,11 +382,13 @@ function buildDependents(modules: WorkspaceModule[]): Map<string, string[]> {
 }
 
 let _moduleGraphCache: { cwd: string; graph: ModuleGraph } | null = null;
+let moduleGraphCacheEpoch = 0;
 
-export function buildModuleGraph(cwd: string): ModuleGraph | null {
+export async function loadModuleGraph(cwd: string): Promise<ModuleGraph | null> {
   if (_moduleGraphCache?.cwd === cwd) {
     return _moduleGraphCache.graph;
   }
+  const epoch = moduleGraphCacheEpoch;
 
   const type = detectWorkspaceType(cwd);
   if (!type) return null;
@@ -376,10 +396,10 @@ export function buildModuleGraph(cwd: string): ModuleGraph | null {
   let modules: WorkspaceModule[] = [];
   switch (type) {
     case "pnpm":
-      modules = scanPnpmModules(cwd);
+      modules = await scanPnpmModules(cwd);
       break;
     case "npm":
-      modules = scanNpmModules(cwd);
+      modules = await scanNpmModules(cwd);
       break;
     case "cargo":
       modules = scanCargoModules(cwd);
@@ -398,11 +418,12 @@ export function buildModuleGraph(cwd: string): ModuleGraph | null {
     dependents: buildDependents(modules),
   };
 
-  _moduleGraphCache = { cwd, graph };
+  if (epoch === moduleGraphCacheEpoch) _moduleGraphCache = { cwd, graph };
   return graph;
 }
 
 export function clearModuleGraphCache(): void {
+  moduleGraphCacheEpoch += 1;
   _moduleGraphCache = null;
   _moduleSourceFilesMemo.clear();
 }
@@ -445,12 +466,12 @@ interface ModuleSourceFilesMemoEntry {
 const _moduleSourceFilesMemo = new Map<string, ModuleSourceFilesMemoEntry>();
 const MTIME_GRANULARITY_GUARD_MS = 2_000;
 
-function isMemoEntryFresh(entry: ModuleSourceFilesMemoEntry): boolean {
+async function isMemoEntryFresh(entry: ModuleSourceFilesMemoEntry): Promise<boolean> {
   const validatedAt = Date.now();
   for (const { dir, mtimeMs, stampedAt } of entry.dirs) {
     if (validatedAt - stampedAt < MTIME_GRANULARITY_GUARD_MS) return false;
     try {
-      if (fs.statSync(dir).mtimeMs !== mtimeMs) return false;
+      if ((await fs.promises.stat(dir)).mtimeMs !== mtimeMs) return false;
     } catch {
       return false;
     }
@@ -458,63 +479,83 @@ function isMemoEntryFresh(entry: ModuleSourceFilesMemoEntry): boolean {
   return true;
 }
 
-export function getModuleSourceFiles(moduleRoot: string, maxFiles = 20): string[] {
+interface ModuleSourceWalk {
+  readonly files: string[];
+  readonly dirs: Array<{ dir: string; mtimeMs: number; stampedAt: number }>;
+  readonly maxFiles: number;
+  readonly ignoreMatcher: ProjectIgnoreMatcher;
+  allDirsStamped: boolean;
+}
+
+async function stampModuleSourceDir(walk: ModuleSourceWalk, dir: string): Promise<void> {
+  try {
+    const { mtimeMs } = await fs.promises.stat(dir);
+    walk.dirs.push({ dir, mtimeMs, stampedAt: Date.now() });
+  } catch {
+    walk.allDirsStamped = false;
+  }
+}
+
+async function visitModuleSourceDir(
+  walk: ModuleSourceWalk,
+  dir: string,
+  depth: number,
+): Promise<void> {
+  if (walk.files.length >= walk.maxFiles || depth > 4) return;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  await stampModuleSourceDir(walk, dir);
+  await walk.ignoreMatcher.loadDirectory(dir);
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (walk.files.length >= walk.maxFiles) break;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!isExcludedDirName(entry.name) && !walk.ignoreMatcher.isIgnored(fullPath, true)) {
+        await visitModuleSourceDir(walk, fullPath, depth + 1);
+      }
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (walk.ignoreMatcher.isIgnored(fullPath, false)) continue;
+    if (SOURCE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+      walk.files.push(normalizeMapKey(fullPath));
+    }
+  }
+}
+
+export async function getModuleSourceFiles(moduleRoot: string, maxFiles = 20): Promise<string[]> {
   const root = normalizeMapKey(moduleRoot);
-  const ignoreMatcher = getProjectIgnoreMatcher(root);
+  const epoch = moduleGraphCacheEpoch;
+  const ignoreMatcher = await loadProjectIgnoreMatcher(root);
   const cached = _moduleSourceFilesMemo.get(root);
   if (
     cached?.maxFiles === maxFiles &&
     cached.matcher === ignoreMatcher &&
-    isMemoEntryFresh(cached)
+    (await isMemoEntryFresh(cached))
   ) {
     return [...cached.files];
   }
-
-  const files: string[] = [];
-  const dirs: Array<{ dir: string; mtimeMs: number; stampedAt: number }> = [];
-  let allDirsStamped = true;
-  const visit = (dir: string, depth: number): void => {
-    if (files.length >= maxFiles || depth > 4) return;
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    try {
-      dirs.push({
-        dir,
-        mtimeMs: fs.statSync(dir).mtimeMs,
-        stampedAt: Date.now(),
-      });
-    } catch {
-      allDirsStamped = false;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (files.length >= maxFiles) break;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (!isExcludedDirName(entry.name) && !ignoreMatcher.isIgnored(fullPath, true)) {
-          visit(fullPath, depth + 1);
-        }
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      if (ignoreMatcher.isIgnored(fullPath, false)) continue;
-      if (SOURCE_EXTS.has(path.extname(entry.name).toLowerCase())) {
-        files.push(normalizeMapKey(fullPath));
-      }
-    }
+  await ignoreMatcher.loadPathChain(root);
+  const walk: ModuleSourceWalk = {
+    files: [],
+    dirs: [],
+    maxFiles,
+    ignoreMatcher,
+    allDirsStamped: true,
   };
-  visit(root, 0);
-  if (allDirsStamped) {
+  await visitModuleSourceDir(walk, root, 0);
+  if (walk.allDirsStamped && epoch === moduleGraphCacheEpoch) {
     _moduleSourceFilesMemo.set(root, {
-      files: [...files],
+      files: [...walk.files],
       maxFiles,
-      dirs,
+      dirs: walk.dirs,
       matcher: ignoreMatcher,
     });
   }
-  return files;
+  return walk.files;
 }

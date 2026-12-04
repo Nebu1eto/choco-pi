@@ -76,7 +76,7 @@ test("review graph builds walk the full, cached, incremental and sequence fast p
     assert.equal(buildMode(full), "full");
     assert.deepEqual(importsOf(full, workspace, "src/b.ts"), ["src/a.ts"]);
     assert.deepEqual(importsOf(full, workspace, "src/c.ts"), ["src/b.ts"]);
-    const cascade = computeImpactCascade(full, workspace.file("src/a.ts"), workspace.root);
+    const cascade = await computeImpactCascade(full, workspace.file("src/a.ts"), workspace.root);
     assert.deepEqual(
       cascade.directImporters.map((importer) => path.relative(workspace.root, importer)),
       ["src/b.ts"],

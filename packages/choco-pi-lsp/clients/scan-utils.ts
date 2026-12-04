@@ -40,7 +40,7 @@ export function shouldIgnoreFile(filePath: string, isTsProject: boolean): boolea
   return false;
 }
 
-export function getSourceFiles(dir: string, _isTsProject?: boolean): string[] {
+export function getSourceFiles(dir: string, _isTsProject?: boolean): Promise<string[]> {
   return collectSourceFiles(dir);
 }
 

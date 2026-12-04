@@ -20,7 +20,7 @@ import { clearAllSessions as clearFileTimeSessions } from "./file-time.ts";
 import { getGlobalPiLensDir, getProjectDataDir } from "./file-utils.ts";
 import type { GoClient } from "./go-client.ts";
 import { sweepAtomicWriteStages } from "./instance-reaper.ts";
-import { canRunStartupHeavyScans } from "./language-policy.ts";
+import { canRunStartupHeavyScans, type ProjectLanguageProfile } from "./language-policy.ts";
 import { detectProjectLanguageProfile, getDefaultStartupTools } from "./language-profile.ts";
 import { registerIdleTimerRelease } from "./idle-timer-release.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -68,7 +68,7 @@ import {
   findNearestProjectRoot,
   getStartupScanMaxEntries,
   isStartupScanVerdictFresh,
-  resolveStartupScanContext,
+  resolveStartupScanContextAsync,
   type StartupScanContext,
 } from "./startup-scan.ts";
 import {
@@ -474,7 +474,7 @@ async function probePrettierInstall(
 }
 
 type TodoScannerLike = {
-  scanDirectory: (root: string) => { items: unknown[] };
+  scanDirectory: (root: string) => Promise<{ items: unknown[] }>;
   scanFile?: (filePath: string) => unknown[];
 };
 
@@ -486,8 +486,12 @@ function scanOneTodoFile(scanner: TodoScannerLike, filePath: string, items: unkn
   } catch {}
 }
 
-export function scanTodoDirectory(scanner: ClientSlot<TodoScannerLike>, root: string): unknown[] {
-  return callClient(scanner, (todo) => todo.scanDirectory(root).items) ?? [];
+export async function scanTodoDirectory(
+  scanner: ClientSlot<TodoScannerLike>,
+  root: string,
+): Promise<unknown[]> {
+  const result = await callClient(scanner, (todo) => todo.scanDirectory(root));
+  return result?.items ?? [];
 }
 
 async function collectTodoBaselineItems(
@@ -509,7 +513,9 @@ async function collectTodoBaselineItems(
       await yieldIfOverBudget(deadline);
     }
   } catch {
-    items.push(...scanTodoDirectory(scanner, analysisRoot));
+    const fallbackItems = await scanTodoDirectory(scanner, analysisRoot);
+    if (!stillCurrent()) return items;
+    for (const item of fallbackItems) items.push(item);
   }
   return items;
 }
@@ -613,7 +619,7 @@ interface WordIndexTimings {
   snapshotLoadMs: number;
 }
 
-type LanguageProfile = ReturnType<typeof detectProjectLanguageProfile>;
+type LanguageProfile = ProjectLanguageProfile;
 type WordIndexModule = typeof import("./word-index.ts");
 type WordIndexPreflightFiles = import("./word-index.ts").WordIndexPreflightFiles;
 type WordIndex = import("./word-index.ts").WordIndex;
@@ -1036,7 +1042,7 @@ function scheduleStartupScans(
 
 function scheduleDeferredToolProbes(
   deps: SessionStartDeps,
-  languageProfile: ReturnType<typeof detectProjectLanguageProfile>,
+  languageProfile: LanguageProfile,
   startupDefaults: string[],
   _startupScansWillRun: boolean,
   dbg: SessionStartDeps["dbg"],
@@ -1584,10 +1590,10 @@ async function cleanStaleBuildInfo(session: FullSessionContext): Promise<void> {
   deps.dbg(`session_start: cleaned stale tsbuildinfo: ${cleaned.join(", ")}`);
 }
 
-function resolveSessionStartupScan(
+async function resolveSessionStartupScan(
   session: FullSessionContext,
   freshSnapshot: ProjectSnapshot | null,
-): StartupScanContext {
+): Promise<StartupScanContext | undefined> {
   const { cwd, startupMode } = session;
   const cachedStartupScan =
     freshSnapshot?.startupScan && isStartupScanVerdictFresh(freshSnapshot.startupScan)
@@ -1598,7 +1604,7 @@ function resolveSessionStartupScan(
     startupScan = { ...cachedStartupScan, cwd: path.resolve(cwd) };
   } else {
     const scanContextStartedAt = Date.now();
-    startupScan = resolveStartupScanContext(cwd);
+    startupScan = await resolveStartupScanContextAsync(cwd);
     logLatency({
       type: "phase",
       phase: "session_start_scan_context_compute",
@@ -1607,6 +1613,7 @@ function resolveSessionStartupScan(
       durationMs: Date.now() - scanContextStartedAt,
       metadata: { mode: startupMode },
     });
+    if (!isSessionOwner(session.deps, session)) return undefined;
   }
   session.phase("scan-context");
   session.deps.dbg(
@@ -1624,16 +1631,17 @@ function resolveAnalysisRoots(startupScan: StartupScanContext, cwd: string): Ana
   return { scanRoot, analysisRoot: useScanRootForSignals ? scanRoot : cwd, useScanRootForSignals };
 }
 
-function resolveSessionLanguageProfile(
+async function resolveSessionLanguageProfile(
   session: FullSessionContext,
   freshSnapshot: ProjectSnapshot | null,
   analysisRoot: string,
   startupScan: StartupScanContext,
-): LanguageProfile {
+): Promise<LanguageProfile | undefined> {
   const languageProfileSource = freshSnapshot?.languageProfile ? "snapshot" : "computed";
   const languageProfile =
     freshSnapshot?.languageProfile ??
-    detectProjectLanguageProfile(analysisRoot, startupScan.canWarmCaches ? undefined : []);
+    (await detectProjectLanguageProfile(analysisRoot, startupScan.canWarmCaches ? undefined : []));
+  if (!isSessionOwner(session.deps, session)) return undefined;
   session.phase("language-profile");
   session.deps.dbg(`session_start language-profile source=${languageProfileSource}`);
   return languageProfile;
@@ -1889,16 +1897,18 @@ async function startFullSession(session: FullSessionContext): Promise<void> {
   const loaded = await loadSessionSnapshot(deps, session);
   if (!loaded || !isSessionOwner(deps, session)) return;
   const { snapshotRoot, freshSnapshot } = loaded;
-  const startupScan = resolveSessionStartupScan(session, freshSnapshot);
+  const startupScan = await resolveSessionStartupScan(session, freshSnapshot);
+  if (!startupScan || !isSessionOwner(deps, session)) return;
   const roots = resolveAnalysisRoots(startupScan, cwd);
   const { analysisRoot } = roots;
   runtime.projectRoot = cwd;
-  const languageProfile = resolveSessionLanguageProfile(
+  const languageProfile = await resolveSessionLanguageProfile(
     session,
     freshSnapshot,
     analysisRoot,
     startupScan,
   );
+  if (!languageProfile || !isSessionOwner(deps, session)) return;
   logSessionRoots(session, startupScan, roots, languageProfile);
   probeSlowFilesystem(deps, analysisRoot);
   const lightModes = reportLightModes(deps, analysisRoot);

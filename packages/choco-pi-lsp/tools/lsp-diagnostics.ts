@@ -5,7 +5,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { arr, num, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
-import { getProjectIgnoreMatcher, isExcludedDirName } from "../clients/file-utils.ts";
+import {
+  isExcludedDirName,
+  loadProjectIgnoreMatcher,
+  type ProjectIgnoreMatcher,
+} from "../clients/file-utils.ts";
 import {
   getLSPService,
   groupFilesByPrimaryServer,
@@ -227,12 +231,13 @@ async function mapWithConcurrency<R>(
   return results;
 }
 
-function projectIgnorePredicate(root: string): (fullPath: string, isDir: boolean) => boolean {
+async function loadWalkIgnoreMatcher(root: string): Promise<ProjectIgnoreMatcher | undefined> {
   try {
-    const matcher = getProjectIgnoreMatcher(root);
-    return (fullPath, isDir) => matcher.isIgnored(fullPath, isDir);
+    const matcher = await loadProjectIgnoreMatcher(root);
+    await matcher.loadPathChain(root);
+    return matcher;
   } catch {
-    return () => false;
+    return undefined;
   }
 }
 
@@ -240,9 +245,11 @@ async function collectFiles(
   dir: string,
   extensions: string[],
   maxFiles: number,
-  isIgnored: (fullPath: string, isDir: boolean) => boolean = () => false,
+  ignoreMatcher?: ProjectIgnoreMatcher,
 ): Promise<string[]> {
   const files: string[] = [];
+  const isIgnored = (fullPath: string, isDir: boolean): boolean =>
+    ignoreMatcher?.isIgnored(fullPath, isDir) === true;
   async function walk(current: string): Promise<void> {
     if (files.length >= maxFiles) return;
     let entries: fs.Dirent[];
@@ -251,6 +258,7 @@ async function collectFiles(
     } catch {
       return;
     }
+    await ignoreMatcher?.loadDirectory(current);
     for (const entry of entries) {
       if (files.length >= maxFiles) return;
       if (entry.isSymbolicLink()) continue;
@@ -1463,9 +1471,9 @@ async function runBatchFileDiagnostics(
 async function findDirectorySourceFiles(
   absPath: string,
 ): Promise<{ extension: string | undefined; files: string[] }> {
-  const isIgnored = projectIgnorePredicate(absPath);
+  const ignoreMatcher = await loadWalkIgnoreMatcher(absPath);
   for (const [ext, exts] of Object.entries(LANG_EXTENSIONS)) {
-    const files = await collectFiles(absPath, exts, MAX_FILES + 1, isIgnored);
+    const files = await collectFiles(absPath, exts, MAX_FILES + 1, ignoreMatcher);
     if (files.length > 0) return { extension: ext, files };
   }
   return { extension: undefined, files: [] };

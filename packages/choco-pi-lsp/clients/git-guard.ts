@@ -11,7 +11,7 @@ import {
 } from "./runtime-guards.ts";
 import type { CacheManager } from "./cache-manager.ts";
 import type { InlineBlockerRecord, RuntimeCoordinator } from "./runtime-coordinator.ts";
-import { isPathIgnoredByProject } from "./file-utils.ts";
+import { findIgnoredProjectFiles } from "./file-utils.ts";
 import { tokenizeShellCommand } from "./bash-file-access.ts";
 import { logLatency } from "./latency-logger.ts";
 import type { RuntimeGuard } from "../tools/runtime-values.ts";
@@ -841,10 +841,10 @@ type AffectedFileCheck = { decision: GuardDecision } | { live: boolean };
 function liveAffectedFileCheck(
   resolved: string,
   expectedHash: string | undefined,
-  runtime: RuntimeCoordinator,
+  ignoredByProject: boolean,
   cwd: string,
 ): AffectedFileCheck {
-  if (isPathIgnoredByProject(resolved, runtime.projectRoot || cwd, false)) return { live: false };
+  if (ignoredByProject) return { live: false };
   const currentHash = currentFileFingerprint(resolved);
   if (currentHash === "missing") return { live: false };
   if (contentHashChanged(expectedHash, currentHash)) {
@@ -858,6 +858,7 @@ function checkAffectedFile(
   record: TurnEndFindingsCache,
   runtime: RuntimeCoordinator,
   cwd: string,
+  ignored: ReadonlySet<string> | undefined,
 ): AffectedFileCheck {
   const resolved = resolveGuardPath(file, cwd);
   const key = guardPathKey(resolved, cwd);
@@ -865,21 +866,42 @@ function checkAffectedFile(
   if (recordedSeq === undefined || recordedSeq !== (runtime.getFileSeq?.(resolved) ?? 0)) {
     return { decision: unknown(cwd, "file_sequence_mismatch", { file: resolved }) };
   }
+  if (!ignored) return { decision: unknown(cwd, "file_unreadable", { file: resolved }) };
   try {
-    return liveAffectedFileCheck(resolved, record.fileContentHashes[key], runtime, cwd);
+    return liveAffectedFileCheck(
+      resolved,
+      record.fileContentHashes[key],
+      ignored.has(resolved),
+      cwd,
+    );
   } catch {
     return { decision: unknown(cwd, "file_unreadable", { file: resolved }) };
   }
 }
 
-function affectedFilesDecision(
+async function ignoredAffectedFiles(
   record: TurnEndFindingsCache,
   runtime: RuntimeCoordinator,
   cwd: string,
-): GuardDecision {
+): Promise<ReadonlySet<string> | undefined> {
+  const ignoreRoot = runtime.projectRoot || cwd;
+  const resolvedFiles = record.affectedFiles.map((file) => resolveGuardPath(file, cwd));
+  try {
+    return await findIgnoredProjectFiles(resolvedFiles, ignoreRoot);
+  } catch {
+    return undefined;
+  }
+}
+
+async function affectedFilesDecision(
+  record: TurnEndFindingsCache,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+): Promise<GuardDecision> {
+  const ignored = await ignoredAffectedFiles(record, runtime, cwd);
   let liveFileCount = 0;
   for (const file of record.affectedFiles) {
-    const check = checkAffectedFile(file, record, runtime, cwd);
+    const check = checkAffectedFile(file, record, runtime, cwd, ignored);
     if ("decision" in check) return check.decision;
     if (check.live) liveFileCount += 1;
   }
@@ -895,17 +917,17 @@ function affectedFilesDecision(
   return { block: true, reason: `${COMMIT_BLOCKED_REASON}\n${COMMIT_BLOCKED_HINT}` };
 }
 
-export function evaluateGitGuard(
+export async function evaluateGitGuard(
   runtime: RuntimeCoordinator,
   cacheManager: CacheManager,
   cwd: string,
-): GuardDecision {
+): Promise<GuardDecision> {
   const runtimeDecision = runtimeBlockerDecision(runtime, cwd);
   if (runtimeDecision) return runtimeDecision;
   const read = readBlockingRecord(cacheManager, cwd);
   if ("decision" in read) return read.decision;
   return (
     recordRevisionMismatch(read.record, runtime, cwd) ??
-    affectedFilesDecision(read.record, runtime, cwd)
+    (await affectedFilesDecision(read.record, runtime, cwd))
   );
 }

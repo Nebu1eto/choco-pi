@@ -36,8 +36,9 @@ import type { Diagnostic, PiAgentAPI } from "./dispatch/types.ts";
 import { detectFileKind, getFileKindLabel } from "./file-kinds.ts";
 import {
   detectFileChangedAfterCommand,
-  getProjectIgnoreMatcher,
   isExcludedDirName,
+  loadProjectIgnoreMatcher,
+  type ProjectIgnoreMatcher,
 } from "./file-utils.ts";
 import type { FormatService } from "./format-service.ts";
 import { logLatency } from "./latency-logger.ts";
@@ -99,7 +100,7 @@ const SNAPSHOT_YIELD_EVERY = 500;
 
 async function snapshotDirInto(
   dir: string,
-  ignoreMatcher: ReturnType<typeof getProjectIgnoreMatcher>,
+  ignoreMatcher: ProjectIgnoreMatcher,
   stack: string[],
   snapshot: FileSnapshot,
   counter: { n: number },
@@ -110,6 +111,7 @@ async function snapshotDirInto(
   } catch {
     return;
   }
+  await ignoreMatcher.loadDirectory(dir);
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -136,8 +138,9 @@ async function snapshotDirInto(
 export async function snapshotProjectFiles(root: string): Promise<FileSnapshot> {
   const snapshot: FileSnapshot = new Map();
   const projectRoot = path.resolve(root);
-  const ignoreMatcher = getProjectIgnoreMatcher(projectRoot);
+  const ignoreMatcher = await loadProjectIgnoreMatcher(projectRoot);
   await ignoreMatcher.ensureTrackedIndex();
+  await ignoreMatcher.loadPathChain(projectRoot);
   const stack = [projectRoot];
   const counter = { n: 0 };
   while (stack.length > 0 && snapshot.size < AUTOFIX_CHANGED_FILE_SCAN_LIMIT) {

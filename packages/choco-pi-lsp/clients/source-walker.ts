@@ -5,14 +5,6 @@ import { isExcludedDirName } from "./file-utils.ts";
 import { isGeneratedArtifactDirectoryName } from "./generated-artifacts.ts";
 import { createDeadline, yieldIfOverBudget } from "./cooperative-budget.ts";
 
-export function readDirEntriesSafe(dirPath: string): fs.Dirent[] {
-  try {
-    return fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-}
-
 export async function readDirEntriesSafeAsync(dirPath: string): Promise<fs.Dirent[]> {
   try {
     return await fs.promises.readdir(dirPath, { withFileTypes: true });
@@ -57,6 +49,7 @@ export interface StackWalkOptions {
 export interface AsyncStackWalkOptions extends StackWalkOptions {
   budgetMs?: number;
   beforeWalk?: () => Promise<void>;
+  enterDirectory?: (dir: string) => Promise<void>;
 }
 
 function* walkTreeStackSteps(
@@ -83,19 +76,6 @@ function* walkTreeStackSteps(
   return false;
 }
 
-export function walkTreeStackSync(
-  rootDir: string,
-  visit: WalkVisitor,
-  opts: StackWalkOptions = {},
-): boolean {
-  const steps = walkTreeStackSteps(rootDir, visit, opts.shouldStop);
-  let step = steps.next();
-  while (!step.done) {
-    step = steps.next(step.value === undefined ? undefined : readDirEntriesSafe(step.value));
-  }
-  return step.value;
-}
-
 export async function walkTreeStackAsync(
   rootDir: string,
   visit: WalkVisitor,
@@ -107,6 +87,7 @@ export async function walkTreeStackAsync(
   let step = steps.next();
   while (!step.done) {
     if (step.value !== undefined) {
+      await opts.enterDirectory?.(step.value);
       step = steps.next(await readDirEntriesSafeAsync(step.value));
       deadline.reset();
       continue;
@@ -117,13 +98,18 @@ export async function walkTreeStackAsync(
   return step.value;
 }
 
-export function walkTreeRecursiveSync(rootDir: string, visit: WalkVisitor): boolean {
-  function scan(currentDir: string): boolean {
-    for (const entry of readDirEntriesSafe(currentDir)) {
+export async function walkTreeRecursiveAsync(
+  rootDir: string,
+  visit: WalkVisitor,
+  enterDirectory?: (dir: string) => Promise<void>,
+): Promise<boolean> {
+  async function scan(currentDir: string): Promise<boolean> {
+    await enterDirectory?.(currentDir);
+    for (const entry of await readDirEntriesSafeAsync(currentDir)) {
       const fullPath = path.join(currentDir, entry.name);
       const disposition = visit(entry, fullPath);
       if (disposition === "stop") return true;
-      if (disposition === "recurse" && scan(fullPath)) return true;
+      if (disposition === "recurse" && (await scan(fullPath))) return true;
     }
     return false;
   }

@@ -57,7 +57,7 @@ import {
 import { getServersForFileWithConfig } from "../lsp/config.ts";
 import { getLSPService } from "../lsp/index.ts";
 import { isExternalOrVendorFile, normalizeMapKey } from "../path-utils.ts";
-import { getProjectIgnoreMatcher } from "../file-utils.ts";
+import { findIgnoredProjectFiles } from "../file-utils.ts";
 import {
   resetAstGrepNapiLoadState,
   resetAstGrepUnsupportedLanguageLog,
@@ -581,11 +581,14 @@ const CASCADE_TRANSITIVE_DEPTH = Math.max(
 );
 export const CASCADE_GRAPH_KINDS = new Set(["jsts", "python", "go", "rust", "ruby", "cxx"]);
 
-function isIgnoredCascadeNeighbor(filePath: string, cwd: string): boolean {
+async function ignoredCascadeNeighbors(
+  filePaths: readonly string[],
+  cwd: string,
+): Promise<ReadonlySet<string>> {
   try {
-    return getProjectIgnoreMatcher(cwd).isIgnored(filePath, false);
+    return await findIgnoredProjectFiles(filePaths, cwd);
   } catch {
-    return false;
+    return new Set();
   }
 }
 
@@ -611,7 +614,7 @@ function updateWordIndexForCascade(args: {
   onUpdated?.(wordIndex);
 }
 
-type CascadeImpact = ReturnType<typeof computeImpactCascade>;
+type CascadeImpact = Awaited<ReturnType<typeof computeImpactCascade>>;
 type ReviewGraph = Awaited<ReturnType<typeof buildOrUpdateGraph>>;
 type GraphBuildInfo = ReturnType<typeof getGraphBuildInfoForGraph>;
 type CascadeLspService = ReturnType<typeof getLSPService>;
@@ -1031,20 +1034,22 @@ function dropTestCollateral(impact: CascadeImpact): void {
   impact.neighborFiles = impact.neighborFiles.filter((f) => !isTestRoleCollateral(f));
 }
 
-function eligibleCascadeNeighbors(
+async function eligibleCascadeNeighbors(
   impact: CascadeImpact,
   cwd: string,
   importerSet: Set<string>,
   callerSet: Set<string>,
-): string[] {
+): Promise<string[]> {
   const rank = (p: string): number => {
     if (importerSet.has(p)) return 0;
     return callerSet.has(p) ? 1 : 2;
   };
-  return [...impact.neighborFiles]
+  const candidates = [...impact.neighborFiles]
     .filter((n) => nodeFs.existsSync(n))
-    .filter((n) => !isExternalOrVendorFile(n, cwd))
-    .filter((n) => !isIgnoredCascadeNeighbor(n, cwd))
+    .filter((n) => !isExternalOrVendorFile(n, cwd));
+  const ignored = await ignoredCascadeNeighbors(candidates, cwd);
+  return candidates
+    .filter((n) => !ignored.has(n))
     .filter((n) => !primaryFilesThisTurn.has(normalizeMapKey(n)))
     .sort((a, b) => rank(a) - rank(b));
 }
@@ -1080,19 +1085,19 @@ function markBudgetTruncation(selection: NeighborSelection): void {
     : { reason: "budget_truncated", detail, budget };
 }
 
-function selectCascadeNeighbors(
+async function selectCascadeNeighbors(
   impact: CascadeImpact,
   cwd: string,
   budget: CascadeBudgetDecision,
   transitiveTruncated: boolean,
-): NeighborSelection {
+): Promise<NeighborSelection> {
   const candidateCount = impact.neighborFiles.length;
   dropTestCollateral(impact);
   const importerSet = new Set(impact.directImporters);
   const callerSet = new Set(impact.directCallers);
   const importerOrCallerSet = new Set([...impact.directImporters, ...impact.directCallers]);
   const referenceCount = impact.neighborFiles.filter((n) => !importerOrCallerSet.has(n)).length;
-  const eligibleNeighbors = eligibleCascadeNeighbors(impact, cwd, importerSet, callerSet);
+  const eligibleNeighbors = await eligibleCascadeNeighbors(impact, cwd, importerSet, callerSet);
   const selection: NeighborSelection = {
     impact,
     sortedNeighbors: eligibleNeighbors.slice(0, budget.neighbourBudget),
@@ -1128,7 +1133,7 @@ async function computeNeighborSelection(
   const reverseDepsIndex = resolveReverseDeps(target, graph, graphStart);
   logGraphBuild(target, graph, graphMs, graphBuildInfo);
 
-  const impact = computeImpactCascade(graph, target.normalizedFile, target.cwd);
+  const impact = await computeImpactCascade(graph, target.normalizedFile, target.cwd);
   markGraphDegraded(impact, graph, graphBuildInfo, graphBuildInfoTrustworthy);
   mergeReverseDepNeighbors(target, impact, reverseDepsIndex);
   await mergeLspReferenceNeighbors(target, impact, graph);
@@ -1624,11 +1629,11 @@ async function collectNeighborDiagnostics(
   });
 }
 
-function appendCascadeFallbacks(scan: CascadeNeighborScan): void {
+async function appendCascadeFallbacks(scan: CascadeNeighborScan): Promise<void> {
   const { target } = scan;
   if (scan.producedLspData && scan.noLspCandidatePaths.size === 0) return;
   const allowedPaths = scan.producedLspData ? scan.noLspCandidatePaths : undefined;
-  const bindingRejected = appendFallbackNeighbors(
+  const bindingRejected = await appendFallbackNeighbors(
     scan.neighbors,
     scan.allDiags,
     target.normalizedFileKey,
@@ -1821,7 +1826,7 @@ async function runCascade(
   const allDiags = await lspService.getAllDiagnostics();
   const scan = createNeighborScan(target, options, selection, lspService, allDiags);
   await collectNeighborDiagnostics(scan, selection.sortedNeighbors);
-  appendCascadeFallbacks(scan);
+  await appendCascadeFallbacks(scan);
   return finishCascade(scan, selection);
 }
 
@@ -1868,16 +1873,38 @@ function applyCascadeDeltaBaselines(
   });
 }
 
-function appendFallbackNeighbors(
+function fallbackIgnoreCandidates(
+  allDiags: ReadonlyMap<string, unknown>,
+  normalizedFileKey: string,
+  cwd: string,
+  allowedPaths: ReadonlySet<string> | undefined,
+): string[] {
+  const candidates: string[] = [];
+  for (const diagPath of allDiags.keys()) {
+    const diagKey = normalizeMapKey(diagPath);
+    if (diagKey === normalizedFileKey) continue;
+    if (allowedPaths && !allowedPaths.has(diagKey)) continue;
+    if (primaryFilesThisTurn.has(diagKey)) continue;
+    if (isExternalOrVendorFile(diagPath, cwd)) continue;
+    candidates.push(diagPath);
+  }
+  return candidates;
+}
+
+async function appendFallbackNeighbors(
   neighbors: CascadeResult["neighbors"],
   allDiags: Map<string, { diags: import("../lsp/client.ts").LSPDiagnostic[]; ts: number }>,
   normalizedFileKey: string,
   cwd: string,
   filePath: string,
   allowedPaths?: ReadonlySet<string>,
-): boolean {
+): Promise<boolean> {
   const now = Date.now();
   const seen = new Set(neighbors.map((n) => normalizeMapKey(n.filePath)));
+  const ignored = await ignoredCascadeNeighbors(
+    fallbackIgnoreCandidates(allDiags, normalizedFileKey, cwd, allowedPaths),
+    cwd,
+  );
   let bindingRejected = false;
   for (const [diagPath, entry] of allDiags) {
     const { diags, ts } = entry;
@@ -1886,7 +1913,7 @@ function appendFallbackNeighbors(
     if (allowedPaths && !allowedPaths.has(diagKey)) continue;
     if (primaryFilesThisTurn.has(diagKey)) continue;
     if (isExternalOrVendorFile(diagPath, cwd)) continue;
-    if (isIgnoredCascadeNeighbor(diagPath, cwd)) continue;
+    if (ignored.has(diagPath)) continue;
     if (isTestRoleCollateral(diagPath)) continue;
     if (!nodeFs.existsSync(diagPath)) continue;
     if (now - ts > CASCADE_TTL_MS) continue;
@@ -1937,7 +1964,7 @@ function neighborReason(
 
 function formatCascadeResult(
   cwd: string,
-  impact: ReturnType<typeof computeImpactCascade>,
+  impact: CascadeImpact,
   neighbors: CascadeResult["neighbors"],
   totalNeighbors: number,
 ): string {

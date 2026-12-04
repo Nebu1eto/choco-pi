@@ -411,12 +411,19 @@ function logBlockedEditSummary(run: ToolCallRun, source: string): void {
   });
 }
 
-function evaluateGitCommitGuard(deps: ToolCallDeps, toolName: string): ToolCallBlock | undefined {
+async function evaluateGitCommitGuard(
+  deps: ToolCallDeps,
+  toolName: string,
+): Promise<ToolCallBlock | undefined> {
   if (!deps.getFlag("lens-guard") || !isGitCommitOrPushAttempt(toolName, deps.event.input)) {
     return undefined;
   }
   const { runtime } = deps;
-  const guard = evaluateGitGuard(runtime, deps.cacheManager, deps.ctx.cwd ?? runtime.projectRoot);
+  const guard = await evaluateGitGuard(
+    runtime,
+    deps.cacheManager,
+    deps.ctx.cwd ?? runtime.projectRoot,
+  );
   if (!guard.block) return undefined;
   return { block: true, reason: guard.reason };
 }
@@ -462,13 +469,18 @@ function recordUnresolvedPathVariant(
   });
 }
 
-function admitTarget(run: ToolCallRun, resolution: HostPathVariantResolution): boolean {
+async function admitTarget(
+  run: ToolCallRun,
+  resolution: HostPathVariantResolution,
+): Promise<boolean> {
   const { deps, toolName, filePath } = run;
   const { runtime } = deps;
+  const generation = runtime.sessionGeneration;
+  const targetIgnored = await isPathIgnoredByProject(filePath, runtime.projectRoot, false);
+  if (!runtime.isCurrentSession(generation)) return false;
   deps.dbg(`tool_call fired for: ${filePath} (exists: ${nodeFs.existsSync(filePath)})`);
   const toolCallId = resolveToolCallCorrelationId(deps.event);
   const targetMissing = !nodeFs.existsSync(filePath);
-  const targetIgnored = isPathIgnoredByProject(filePath, runtime.projectRoot, false);
   if (toolCallId !== undefined && (toolName === "write" || toolName === "edit")) {
     runtime.recordToolCallAttribution(toolCallId, {
       resolvedPath: filePath,
@@ -1183,7 +1195,7 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
   const requestedEditTotal = requestedEditCount(toolName, event);
   const requestedEditIndexes = boundedIndexesForCount(requestedEditTotal);
   if (!deps.lensEnabled) return undefined;
-  const gitBlock = evaluateGitCommitGuard(deps, toolName);
+  const gitBlock = await evaluateGitCommitGuard(deps, toolName);
   if (gitBlock) return gitBlock;
 
   const resolution = resolveTargetPath(deps, toolName);
@@ -1197,7 +1209,7 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
     requestedEditTotal,
     requestedEditIndexes,
   };
-  if (!admitTarget(run, resolution)) return undefined;
+  if (!(await admitTarget(run, resolution))) return undefined;
 
   const isExternalOrVendor = isExternalOrVendorFile(run.filePath, deps.runtime.projectRoot);
   warmLspForTarget(run);

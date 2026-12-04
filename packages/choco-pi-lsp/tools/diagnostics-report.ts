@@ -22,7 +22,7 @@ import { applyRulePolicy, rulePolicyMapFromConfig } from "../clients/dispatch/ru
 import { loadPiLensProjectConfig, loadProjectLensConfig } from "../clients/project-lsp-config.ts";
 import { renderDiagnosticsReportResult } from "./diagnostics-report-render.ts";
 import { combineAbortSignals } from "../clients/deadline-utils.ts";
-import { getProjectIgnoreMatcher } from "../clients/file-utils.ts";
+import { loadProjectIgnoreMatcher } from "../clients/file-utils.ts";
 import { isAtOrAboveHomeDir, normalizeFilePath } from "../clients/path-utils.ts";
 import { getLSPService } from "../clients/lsp/index.ts";
 import { diagnosticServerId, primaryServerId } from "../clients/lsp/config.ts";
@@ -554,10 +554,11 @@ function emptyDeltaResult(
     includeFile: (filePath: string) => boolean;
     policyMap: ReturnType<typeof loadProjectRulePolicyMap>;
     pathsScope: PathsScope | undefined;
+    summaries: FileDiagnosticSummary[];
   },
 ): DiagnosticsToolResult {
   let text = `No ${severity === "all" ? "" : severity + " "}issues in the current turn delta.`;
-  const carried = getFileDiagnosticSummaries()
+  const carried = scope.summaries
     .filter((f) => scope.includeFile(f.filePath))
     .map((f) => ({
       ...f,
@@ -578,12 +579,12 @@ function emptyDeltaResult(
   };
 }
 
-function formatDeltaMode(
+async function formatDeltaMode(
   cacheManager: CacheManager,
   cwd: string,
   severity: string,
   pathsScope?: PathsScope,
-): DiagnosticsToolResult {
+): Promise<DiagnosticsToolResult> {
   const actionable = cacheManager.readCache(
     "actionable-warnings",
     cwd,
@@ -600,7 +601,11 @@ function formatDeltaMode(
     cwd,
     policyMap,
   );
-  const ignoreFile = createCurrentIgnoreFilter(cwd);
+  const summaries = getFileDiagnosticSummaries();
+  const ignoreFile = await loadCurrentIgnoreFilter(
+    cwd,
+    collectFilePaths([actionable?.files, quality?.files, projectDelta?.diagnostics, summaries]),
+  );
   const includeFile = (filePath: string) =>
     ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
   const visibleWarningFiles = <W extends DispositionCandidate>(
@@ -640,7 +645,7 @@ function formatDeltaMode(
     includeFile,
   );
   if (lines.length === 0) {
-    return emptyDeltaResult(cwd, severity, { includeFile, policyMap, pathsScope });
+    return emptyDeltaResult(cwd, severity, { includeFile, policyMap, pathsScope, summaries });
   }
 
   const aw = countDeltaWarnings(actionableFiles);
@@ -657,9 +662,23 @@ function formatDeltaMode(
   };
 }
 
-function createCurrentIgnoreFilter(cwd: string): (filePath: string) => boolean {
+function collectFilePaths(
+  groups: ReadonlyArray<ReadonlyArray<{ filePath: string }> | undefined>,
+): string[] {
+  const filePaths: string[] = [];
+  for (const group of groups) {
+    for (const entry of group ?? []) filePaths.push(entry.filePath);
+  }
+  return filePaths;
+}
+
+async function loadCurrentIgnoreFilter(
+  cwd: string,
+  filePaths: readonly string[],
+): Promise<(filePath: string) => boolean> {
   try {
-    const matcher = getProjectIgnoreMatcher(cwd);
+    const matcher = await loadProjectIgnoreMatcher(cwd);
+    await matcher.loadPathChains(filePaths.map((filePath) => path.resolve(filePath)));
     return (filePath: string) => !matcher.isIgnored(path.resolve(filePath), false);
   } catch {
     return () => true;
@@ -1136,7 +1155,6 @@ interface FullModeRun {
   lspService: LSPServiceLike;
   cacheManager: CacheManager;
   options: FullModeOptions;
-  includeFile: (filePath: string) => boolean;
   explicitFiles: string[] | undefined;
   projectRunnersRequested: boolean;
 }
@@ -1167,6 +1185,15 @@ interface FullModeObservations {
   abortedIds: Set<string>;
 }
 
+async function loadRunIncludeFile(
+  run: FullModeRun,
+  filePaths: readonly string[],
+): Promise<(filePath: string) => boolean> {
+  const { pathsScope } = run.options;
+  const ignoreFile = await loadCurrentIgnoreFilter(run.cwd, filePaths);
+  return (filePath) => ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
+}
+
 function createFullModeRun(
   cwd: string,
   lspService: LSPServiceLike,
@@ -1174,14 +1201,11 @@ function createFullModeRun(
   options: FullModeOptions,
 ): FullModeRun {
   const { pathsScope } = options;
-  const ignoreFile = createCurrentIgnoreFilter(cwd);
   return {
     cwd,
     lspService,
     cacheManager,
     options,
-    includeFile: (filePath: string) =>
-      ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath)),
     explicitFiles:
       pathsScope && !pathsScope.hasDirectoryEntries ? pathsScope.existingEntries : undefined,
     projectRunnersRequested: shouldIncludeProjectRunners(options.refreshRunners),
@@ -1243,8 +1267,9 @@ async function partitionLspSweep(
   run: FullModeRun,
   rawLspResults: WorkspaceLspDiagnosticResult[],
 ): Promise<LspSweepPartition> {
+  const includeFile = await loadRunIncludeFile(run, collectFilePaths([rawLspResults]));
   const lspResults = await demoteInferredProjectSweepResults(
-    rawLspResults.filter((result) => run.includeFile(result.filePath)),
+    rawLspResults.filter((result) => includeFile(result.filePath)),
     run.cwd,
     run.lspService,
     run.options.signal,
@@ -1288,8 +1313,19 @@ async function mergeFullModeFindings(
   inputs: FullScanInputs,
   confirmed: WorkspaceLspDiagnosticResult[],
 ): Promise<FullModeFindings> {
-  const { cwd, includeFile } = run;
+  const { cwd } = run;
   const policyMap = loadProjectRulePolicyMap(cwd);
+  const deltaReport = loadProjectDiagnosticsDeltaReport(cwd);
+  const widgetSummaries = getFileDiagnosticSummaries();
+  const includeFile = await loadRunIncludeFile(
+    run,
+    collectFilePaths([
+      inputs.rawProjectSnapshot?.diagnostics,
+      inputs.extracted.diagnostics,
+      deltaReport?.diagnostics,
+      widgetSummaries,
+    ]),
+  );
   const scannedSnapshot = filterProjectDiagnosticsSnapshot(inputs.rawProjectSnapshot, includeFile);
   const projectSnapshot = applyProjectRulePolicy(
     foldExtraDiagnosticsIntoSnapshot(
@@ -1301,12 +1337,12 @@ async function mergeFullModeFindings(
     policyMap,
   );
   const projectDelta = applyProjectRulePolicy(
-    filterProjectDiagnosticsDeltaReport(loadProjectDiagnosticsDeltaReport(cwd), includeFile),
+    filterProjectDiagnosticsDeltaReport(deltaReport, includeFile),
     policyMap,
   );
   const summaries = await applyInlineSuppressionsToSummaries(
     mergeDiagnosticsWithWidgetSummaries(
-      getFileDiagnosticSummaries().filter((summary) => includeFile(summary.filePath)),
+      widgetSummaries.filter((summary) => includeFile(summary.filePath)),
       confirmed,
       projectSnapshot,
       projectDelta,
@@ -1561,7 +1597,7 @@ async function formatFullMode(
   const partition = await partitionLspSweep(run, inputs.rawLspResults);
   recordConfirmedLspDiagnostics(run, partition.confirmed);
   const findings = await mergeFullModeFindings(run, inputs, partition.confirmed);
-  const result = formatAllMode(
+  const result = await formatAllMode(
     cwd,
     severity,
     findings.summaries,
@@ -1632,13 +1668,13 @@ function demotePastEofSummaries(
   });
 }
 
-function visibleSessionSummaries(
+async function visibleSessionSummaries(
   cwd: string,
   summaries: FileDiagnosticSummary[],
   isFullMode: boolean,
   pathsScope: PathsScope | undefined,
-): FileDiagnosticSummary[] {
-  const ignoreFile = createCurrentIgnoreFilter(cwd);
+): Promise<FileDiagnosticSummary[]> {
+  const ignoreFile = await loadCurrentIgnoreFilter(cwd, collectFilePaths([summaries]));
   const includeFile = (filePath: string) =>
     ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
   const policyMap = loadProjectRulePolicyMap(cwd);
@@ -1742,7 +1778,7 @@ function issueTotalsSummary(visibleCount: number, totals: IssueTotals): string {
     .join("\n");
 }
 
-function formatAllMode(
+async function formatAllMode(
   cwd: string,
   severity: string,
   summaries: FileDiagnosticSummary[] = getFileDiagnosticSummaries(),
@@ -1750,10 +1786,10 @@ function formatAllMode(
   staleDropped = 0,
   pathsScope?: PathsScope,
   dependencyDemoted = 0,
-): DiagnosticsToolResult {
+): Promise<DiagnosticsToolResult> {
   const staleNote = staleOmissionNote(staleDropped, dependencyDemoted);
   const isFullMode = detailOverrides.mode === "full";
-  const visibleSummaries = visibleSessionSummaries(cwd, summaries, isFullMode, pathsScope);
+  const visibleSummaries = await visibleSessionSummaries(cwd, summaries, isFullMode, pathsScope);
   const withIssues = visibleSummaries.filter((s) => hasIssuesAtSeverity(s, severity));
 
   if (withIssues.length === 0) {

@@ -67,8 +67,8 @@ function isValidEntry(entry: LspBoundaryValue): entry is ReadBridgeEntry {
   return true;
 }
 
-export function registerReadBridge(deps: BridgeDeps): void {
-  if (READ_BRIDGE_KEY in globalThis) return;
+export function registerReadBridge(deps: BridgeDeps): ReadBridge | undefined {
+  if (READ_BRIDGE_KEY in globalThis) return undefined;
 
   const bridge: ReadBridge = Object.freeze({
     version: 1 as const,
@@ -103,4 +103,5 @@ export function registerReadBridge(deps: BridgeDeps): void {
     configurable: false,
     enumerable: false,
   });
+  return bridge;
 }
