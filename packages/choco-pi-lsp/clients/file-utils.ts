@@ -377,10 +377,7 @@ interface DirectoryLayerStore {
   loadPathChains: (filePaths: readonly string[]) => Promise<void>;
 }
 
-function createDirectoryLayerStore(
-  resolvedRoot: string,
-  rootPatterns: readonly GitignorePattern[],
-): DirectoryLayerStore {
+function createDirectoryLayerStore(resolvedRoot: string): DirectoryLayerStore {
   const layers = new Map<string, DirectoryIgnoreLayer>();
   const pendingLoads = new Map<string, Promise<void>>();
 
@@ -413,10 +410,20 @@ function createDirectoryLayerStore(
   }
 
   return {
-    patternsForDir: (dir) => (dir === resolvedRoot ? rootPatterns : layers.get(dir)?.patterns),
+    patternsForDir: (dir) => layers.get(dir)?.patterns,
     loadDirectory,
     loadPathChains,
   };
+}
+
+const directoryLayerStores = new Map<string, DirectoryLayerStore>();
+
+function directoryLayerStoreForRoot(resolvedRoot: string): DirectoryLayerStore {
+  const existing = directoryLayerStores.get(resolvedRoot);
+  if (existing) return existing;
+  const store = createDirectoryLayerStore(resolvedRoot);
+  directoryLayerStores.set(resolvedRoot, store);
+  return store;
 }
 
 interface IgnoreVerdict {
@@ -477,7 +484,9 @@ function buildProjectIgnoreMatcher(
   resolvedRoot: string,
   patterns: GitignorePattern[],
 ): ProjectIgnoreMatcher {
-  const layerStore = createDirectoryLayerStore(resolvedRoot, patterns);
+  const layerStore = directoryLayerStoreForRoot(resolvedRoot);
+  const patternsForDir = (dir: string): readonly GitignorePattern[] | undefined =>
+    dir === resolvedRoot ? patterns : layerStore.patternsForDir(dir);
   const patternMemo = new Map<string, IgnoreVerdict>();
 
   function isTrackedAndRescued(resolved: string): boolean {
@@ -491,12 +500,7 @@ function buildProjectIgnoreMatcher(
     const memoKey = ignoreMemoKey(resolved, isDirectory);
     let verdict = patternMemo.get(memoKey);
     if (verdict === undefined) {
-      const chain = gitignoreVerdict(
-        resolvedRoot,
-        resolved,
-        isDirectory,
-        layerStore.patternsForDir,
-      );
+      const chain = gitignoreVerdict(resolvedRoot, resolved, isDirectory, patternsForDir);
       verdict = chain.verdict;
       if (chain.complete) patternMemo.set(memoKey, verdict);
     }
@@ -550,6 +554,7 @@ interface ProjectIgnoreMatcherCacheEntry {
 }
 
 const projectIgnoreMatcherCache = new Map<string, ProjectIgnoreMatcherCacheEntry>();
+const pendingMatcherBuilds = new Map<string, Promise<ProjectIgnoreMatcher>>();
 const ignoreRootByStartDir = new Map<string, string>();
 
 function lensConfigSignature(rootDir: string): LensConfigSignature {
@@ -571,6 +576,47 @@ function isFreshMatcherEntry(
   );
 }
 
+type MatcherFreshness = Omit<ProjectIgnoreMatcherCacheEntry, "matcher">;
+
+function matcherBuildKey(resolvedRoot: string, current: MatcherFreshness): string {
+  return JSON.stringify([
+    resolvedRoot,
+    current.gitignore,
+    current.lensConfig,
+    current.globalConfig,
+  ]);
+}
+
+async function buildAndPublishMatcher(
+  resolvedRoot: string,
+  current: MatcherFreshness,
+): Promise<ProjectIgnoreMatcher> {
+  const projectIgnore = loadPiLensProjectConfig(resolvedRoot).ignore;
+  const matcher = await createProjectIgnoreMatcher(
+    resolvedRoot,
+    projectIgnore,
+    await loadGlobalIgnorePatterns(),
+  );
+  projectIgnoreMatcherCache.set(resolvedRoot, { ...current, matcher });
+  return matcher;
+}
+
+function sharedMatcherBuild(
+  resolvedRoot: string,
+  current: MatcherFreshness,
+): Promise<ProjectIgnoreMatcher> {
+  const key = matcherBuildKey(resolvedRoot, current);
+  const pending = pendingMatcherBuilds.get(key);
+  if (pending) return pending;
+  const build = buildAndPublishMatcher(resolvedRoot, current);
+  pendingMatcherBuilds.set(key, build);
+  const release = () => {
+    if (pendingMatcherBuilds.get(key) === build) pendingMatcherBuilds.delete(key);
+  };
+  build.then(release, release);
+  return build;
+}
+
 export async function loadProjectIgnoreMatcher(rootDir: string): Promise<ProjectIgnoreMatcher> {
   const startDir = path.resolve(rootDir);
   const resolvedRoot = await resolveGitIgnoreRoot(startDir);
@@ -582,14 +628,7 @@ export async function loadProjectIgnoreMatcher(rootDir: string): Promise<Project
   const current = { gitignore, lensConfig: lensConfigSignature(resolvedRoot), globalConfig };
   const cached = projectIgnoreMatcherCache.get(resolvedRoot);
   if (cached && isFreshMatcherEntry(cached, current)) return cached.matcher;
-  const projectIgnore = loadPiLensProjectConfig(resolvedRoot).ignore;
-  const matcher = await createProjectIgnoreMatcher(
-    resolvedRoot,
-    projectIgnore,
-    await loadGlobalIgnorePatterns(),
-  );
-  projectIgnoreMatcherCache.set(resolvedRoot, { ...current, matcher });
-  return matcher;
+  return sharedMatcherBuild(resolvedRoot, current);
 }
 
 export function isPathIgnoredByLoadedProject(

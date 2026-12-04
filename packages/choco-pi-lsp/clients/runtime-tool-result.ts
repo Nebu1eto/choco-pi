@@ -530,11 +530,13 @@ async function shellWrittenPaths(
 async function analyzeShellWrites(
   deps: ToolResultDeps,
   written: string[],
+  generation: number,
 ): Promise<ToolResultContent> {
   const { event, runtime } = deps;
   const content: ToolResultContent = [];
   const budget = { bytes: 0 };
   for (const writtenPath of written) {
+    if (!runtime.isCurrentSession(generation)) return content;
     if (!deps.getFlag("no-read-guard")) deps.readGuard?.recordWritten(writtenPath);
     const autofixMode = runtime.recordMutationToolReceipt(writtenPath, "write").autofixMode;
     const syntheticResult = await handleToolResult({
@@ -1333,7 +1335,8 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
   content: ToolResultContent;
   isError?: boolean;
 } | void> {
-  const { event } = deps;
+  const { event, runtime } = deps;
+  const generation = runtime.sessionGeneration;
   const target = resolveResultTarget(deps);
   if (!target) return;
   const { filePath, workspaceRoot } = target;
@@ -1341,10 +1344,14 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
   const shellCommand = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
   const writtenPaths =
     shellCommand === undefined ? [] : await shellWrittenPaths(deps, shellCommand, workspaceRoot);
+  if (!runtime.isCurrentSession(generation)) return undefined;
   const syntheticWriteContent =
-    writtenPaths.length > 0 ? await analyzeShellWrites(deps, writtenPaths) : [];
+    writtenPaths.length > 0 ? await analyzeShellWrites(deps, writtenPaths, generation) : [];
+  if (!runtime.isCurrentSession(generation)) return undefined;
   if (shellCommand !== undefined) await recordShellAccess(deps, shellCommand, workspaceRoot);
+  if (!runtime.isCurrentSession(generation)) return undefined;
   await registerResultSearchReads(deps, workspaceRoot);
+  if (!runtime.isCurrentSession(generation)) return undefined;
 
   const tool = mutationToolName(event.toolName);
   if (!tool) {

@@ -1604,7 +1604,7 @@ async function resolveSessionStartupScan(
     startupScan = { ...cachedStartupScan, cwd: path.resolve(cwd) };
   } else {
     const scanContextStartedAt = Date.now();
-    startupScan = await resolveStartupScanContextAsync(cwd);
+    startupScan = await resolveStartupScanContextAsync(cwd, { loadTrackedIndex: false });
     logLatency({
       type: "phase",
       phase: "session_start_scan_context_compute",

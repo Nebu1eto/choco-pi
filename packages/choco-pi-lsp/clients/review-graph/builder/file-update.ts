@@ -18,7 +18,6 @@ import {
 import { addEdge, addNode, rebuildIndexes } from "./graph-state.ts";
 import { addJsTsFile, ensureReviewGraphFacts, upsertChangedSymbols } from "./js-ts-file.ts";
 import { loadModuleGraphForImports } from "../import-resolvers.ts";
-import { loadModuleGraph } from "../workspace-modules.ts";
 import {
   addLspFallbackSymbols,
   addTreeSitterFile,
@@ -164,7 +163,6 @@ function seedJsTsFactsFromIr(update: FileGraphUpdate, ir: JsTsReviewGraphIr): vo
 
 async function addJsTsFileToGraph(update: FileGraphUpdate): Promise<void> {
   const { graph, cwd, file, facts, contentOverride, sharedIr } = update;
-  const moduleGraph = await loadModuleGraph(cwd);
   const dispatchOwnsContent =
     facts.getFileFact(file, "file.content") !== undefined && contentOverride == null;
   try {
@@ -173,6 +171,14 @@ async function addJsTsFileToGraph(update: FileGraphUpdate): Promise<void> {
     } else {
       await ensureReviewGraphFacts(file, cwd, facts, contentOverride);
     }
+    const normalized = normalizeMapKey(file);
+    const imports = facts.getFileFact(normalized, "file.imports") ?? [];
+    const moduleGraph = await loadModuleGraphForImports(
+      cwd,
+      "typescript",
+      normalized,
+      imports.map((entry) => entry.source),
+    );
     addJsTsFile(graph, cwd, file, facts, moduleGraph, update.ignoredIds);
   } finally {
     if (!dispatchOwnsContent) facts.deleteFileFact(file, "file.content");
@@ -210,6 +216,7 @@ async function addTreeSitterFileToGraph(update: FileGraphUpdate, kind: FileKind)
   const moduleGraph = await loadModuleGraphForImports(
     cwd,
     languageId,
+    file,
     extracted.imports.map((entry) => entry.source),
   );
   addTreeSitterFile(graph, cwd, file, languageId, extracted, moduleGraph, ignoredIds);

@@ -753,9 +753,10 @@ export class SgRunner {
       if (scan.failure || scan.error) {
         return { matches: [], error: scan.error };
       }
+      const applyExcludeArgs = await sgExcludeArgsForProject(dir);
       const applyResult = await safeSpawnAsync(
         sgCmd,
-        [...sgPre, "scan", "--config", configFile, "--update-all", ...excludeArgs, dir],
+        [...sgPre, "scan", "--config", configFile, "--update-all", ...applyExcludeArgs, dir],
         spawnOptions,
       );
       if (applyResult.error || applyResult.failure || applyResult.status !== 0) {

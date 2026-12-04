@@ -13,13 +13,21 @@ const JS_TS_IMPORT_LANGUAGES = new Set(["typescript", "tsx", "javascript", "jsts
 export function loadModuleGraphForImports(
   cwd: string,
   languageId: string,
+  filePath: string,
   sources: Iterable<string>,
 ): Promise<ModuleGraph | null> {
   if (!JS_TS_IMPORT_LANGUAGES.has(languageId)) return Promise.resolve(null);
+  const importerDir = path.dirname(filePath);
   for (const source of sources) {
-    if (!source.startsWith(".")) return loadModuleGraph(cwd);
+    if (reachesWorkspaceFallback(cwd, importerDir, source)) return loadModuleGraph(cwd);
   }
   return Promise.resolve(null);
+}
+
+function reachesWorkspaceFallback(cwd: string, importerDir: string, source: string): boolean {
+  if (source.startsWith(".")) return false;
+  if (resolveAliasedImport(cwd, source, importerDir).length > 0) return false;
+  return resolveProjectReferenceImport(cwd, source, importerDir).length === 0;
 }
 
 function isWithin(cwd: string, p: string): boolean {

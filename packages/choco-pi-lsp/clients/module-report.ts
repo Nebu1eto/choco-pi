@@ -1686,6 +1686,7 @@ async function resolveReportImports(source: ImportSource): Promise<ReportImports
   const moduleGraph = await loadModuleGraphForImports(
     cwd,
     languageId,
+    source.absPath,
     source.extractedImports.map((entry) => entry.source),
   );
   const cold = coldImports(source.extractedImports, languageId, source.absPath, cwd, moduleGraph);

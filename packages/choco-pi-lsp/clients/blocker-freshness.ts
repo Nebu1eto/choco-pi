@@ -113,6 +113,7 @@ export async function extractForwardImportPaths(cwd: string, filePath: string): 
   const moduleGraph = await loadModuleGraphForImports(
     cwd,
     languageId,
+    filePath,
     outcome.value.map((ref) => ref.source),
   );
   for (const ref of outcome.value) {

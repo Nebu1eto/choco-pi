@@ -411,13 +411,13 @@ function logBlockedEditSummary(run: ToolCallRun, source: string): void {
   });
 }
 
-async function evaluateGitCommitGuard(
-  deps: ToolCallDeps,
-  toolName: string,
-): Promise<ToolCallBlock | undefined> {
-  if (!deps.getFlag("lens-guard") || !isGitCommitOrPushAttempt(toolName, deps.event.input)) {
-    return undefined;
-  }
+function gitCommitGuardApplies(deps: ToolCallDeps, toolName: string): boolean {
+  return (
+    Boolean(deps.getFlag("lens-guard")) && isGitCommitOrPushAttempt(toolName, deps.event.input)
+  );
+}
+
+async function evaluateGitCommitGuard(deps: ToolCallDeps): Promise<ToolCallBlock | undefined> {
   const { runtime } = deps;
   const guard = await evaluateGitGuard(
     runtime,
@@ -472,10 +472,10 @@ function recordUnresolvedPathVariant(
 async function admitTarget(
   run: ToolCallRun,
   resolution: HostPathVariantResolution,
+  generation: number,
 ): Promise<boolean> {
   const { deps, toolName, filePath } = run;
   const { runtime } = deps;
-  const generation = runtime.sessionGeneration;
   const targetIgnored = await isPathIgnoredByProject(filePath, runtime.projectRoot, false);
   if (!runtime.isCurrentSession(generation)) return false;
   deps.dbg(`tool_call fired for: ${filePath} (exists: ${nodeFs.existsSync(filePath)})`);
@@ -1195,11 +1195,19 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
   const requestedEditTotal = requestedEditCount(toolName, event);
   const requestedEditIndexes = boundedIndexesForCount(requestedEditTotal);
   if (!deps.lensEnabled) return undefined;
-  const gitBlock = await evaluateGitCommitGuard(deps, toolName);
-  if (gitBlock) return gitBlock;
+  const { runtime } = deps;
+  const generation = runtime.sessionGeneration;
+  if (gitCommitGuardApplies(deps, toolName)) {
+    const gitBlock = await evaluateGitCommitGuard(deps);
+    if (!runtime.isCurrentSession(generation)) return undefined;
+    if (gitBlock) return gitBlock;
+  }
 
   const resolution = resolveTargetPath(deps, toolName);
-  if (!deps.getFlag("no-lsp")) await initializeLspConfig(deps, resolution?.path);
+  if (!deps.getFlag("no-lsp")) {
+    await initializeLspConfig(deps, resolution?.path);
+    if (!runtime.isCurrentSession(generation)) return undefined;
+  }
   if (!resolution?.path) return undefined;
   const run: ToolCallRun = {
     deps,
@@ -1209,19 +1217,32 @@ async function handleToolCallImpl(deps: ToolCallDeps): Promise<ToolCallBlock | u
     requestedEditTotal,
     requestedEditIndexes,
   };
-  if (!(await admitTarget(run, resolution))) return undefined;
+  if (!(await admitTarget(run, resolution, generation))) return undefined;
+  return processAdmittedTarget(run, generation);
+}
 
+async function processAdmittedTarget(
+  run: ToolCallRun,
+  generation: number,
+): Promise<ToolCallBlock | undefined> {
+  const { deps } = run;
+  const { event, runtime } = deps;
   const isExternalOrVendor = isExternalOrVendorFile(run.filePath, deps.runtime.projectRoot);
   warmLspForTarget(run);
   const readTracking = trackRead(run, isExternalOrVendor);
-  if (readTracking) await readTracking;
+  if (readTracking) {
+    await readTracking;
+    if (!runtime.isCurrentSession(generation)) return undefined;
+  }
   await captureComplexityBaseline(run, isExternalOrVendor);
+  if (!runtime.isCurrentSession(generation)) return undefined;
 
   const mutation = mutationKindOf(event);
   if (mutation === "write") noteCreatedFile(run);
   if (mutation === "edit") {
     const editBlock = await preflightEdit(run, isExternalOrVendor);
     if (editBlock) return editBlock;
+    if (!runtime.isCurrentSession(generation)) return undefined;
   }
   if (!mutation) return undefined;
   return checkDuplicateExports(run);

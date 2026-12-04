@@ -39,6 +39,7 @@ export interface StartupScanOptions {
   homeDir?: string;
   maxSourceFiles?: number;
   maxScanEntries?: number;
+  loadTrackedIndex?: boolean;
 }
 
 const DEFAULT_STARTUP_SCAN_VERDICT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -146,7 +147,7 @@ async function walkSourceCountAsync(
   dir: string,
   limit: number,
   maxEntries: number,
-  opts: { budgetMs?: number } = {},
+  opts: { budgetMs?: number; loadTrackedIndex?: boolean } = {},
 ): Promise<SourceCountResult> {
   const state: SourceCountState = {
     count: 0,
@@ -161,7 +162,7 @@ async function walkSourceCountAsync(
     {
       budgetMs: opts.budgetMs ?? 8,
       beforeWalk: async () => {
-        await ignoreMatcher.ensureTrackedIndex();
+        if (opts.loadTrackedIndex !== false) await ignoreMatcher.ensureTrackedIndex();
         await ignoreMatcher.loadPathChain(rootDir);
       },
       enterDirectory: ignoreMatcher.loadDirectory,
@@ -214,6 +215,7 @@ export async function resolveStartupScanContextAsync(
       projectRoot,
       maxSourceFiles,
       maxScanEntries,
+      { loadTrackedIndex: options.loadTrackedIndex },
     );
     if (sourceFileCount > maxSourceFiles || entryBudgetExceeded) {
       result = {
