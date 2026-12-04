@@ -70,6 +70,7 @@ export interface ShellNotificationGateOptions {
   >;
   flush(shells: ShellResult[]): void;
   appendEntry(type: string, data: PendingCompletionData): void;
+  delivered?(shells: ShellResult[]): void;
 }
 
 function completionKey(shell: ShellResult): string | undefined {
@@ -99,6 +100,7 @@ export class ShellNotificationGate {
   private readonly manager: ShellNotificationGateOptions["manager"];
   private readonly flushCallback: (shells: ShellResult[]) => void;
   private readonly appendEntry: (type: string, data: PendingCompletionData) => void;
+  private readonly deliveredCallback: ((shells: ShellResult[]) => void) | undefined;
   private readonly held = new Map<string, ShellResult>();
   private readonly deliveredBySession = new Map<string, Set<string>>();
   private sessionId: string | undefined;
@@ -112,6 +114,7 @@ export class ShellNotificationGate {
     this.manager = options.manager;
     this.flushCallback = options.flush;
     this.appendEntry = options.appendEntry;
+    this.deliveredCallback = options.delivered;
   }
 
   sessionStart(sessionId: string, entries: readonly RuntimeValue[]): void {
@@ -276,6 +279,7 @@ export class ShellNotificationGate {
         delivered.add(key);
         this.manager.acknowledgeCompletion(shell);
       }
+      this.deliveredCallback?.(pending.map(([, shell]) => shell));
     } catch (error) {
       // SAFETY: catch produces unknown; the helper narrows before reading the message.
       if (isStaleContextError(error as RuntimeValue)) {

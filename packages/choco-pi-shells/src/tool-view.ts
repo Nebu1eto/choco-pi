@@ -1,4 +1,5 @@
-import type { ShellCompletionDetails } from "./index.ts";
+import type { ShellCompletionDetails, ShellReminderDetails } from "./index.ts";
+import { formatElapsed } from "./shell-reminder.ts";
 import type {
   ListShellResult,
   ReadShellResult,
@@ -65,5 +66,18 @@ export function viewCompletion(details: ShellCompletionDetails) {
       stdout: { tail: shell.stdout.tail, ...viewStreamOffsets(shell.stdout) },
       stderr: { tail: shell.stderr.tail, ...viewStreamOffsets(shell.stderr) },
     })),
+  };
+}
+
+export function viewReminder(details: ShellReminderDetails) {
+  return {
+    shell_id: details.shellId,
+    ...(details.name !== undefined && { name: details.name }),
+    command: details.command,
+    started_at: details.startedAt,
+    elapsed_ms: details.elapsedMs,
+    elapsed: formatElapsed(details.elapsedMs),
+    stdout: { tail: details.stdout.tail, ...viewStreamOffsets(details.stdout) },
+    stderr: { tail: details.stderr.tail, ...viewStreamOffsets(details.stderr) },
   };
 }

@@ -23,7 +23,12 @@ import {
   type StopReport,
   type StopShellsRequest,
 } from "@choco-pi/shared/stop-control";
-import type { ReadShellResult, ShellChangeEvent, ShellResult } from "./shell-manager.ts";
+import type {
+  ReadShellResult,
+  ShellChangeEvent,
+  ShellResult,
+  ShellTimerScheduler,
+} from "./shell-manager.ts";
 import { isStaleContextError, STALE_CONTEXT_ERROR_PREFIX } from "@choco-pi/shared/lifecycle";
 import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
@@ -33,7 +38,19 @@ import {
   type ShellLifecycleKind,
   type ShellLifecyclePayload,
 } from "./lifecycle-events.ts";
-import { viewCompletion, viewList, viewRead, viewShell } from "./tool-view.ts";
+import { viewCompletion, viewList, viewRead, viewReminder, viewShell } from "./tool-view.ts";
+import {
+  BACKGROUND_WORK_CHANGED_CHANNEL,
+  registerBackgroundWorkParticipant,
+} from "@choco-pi/shared/background-work";
+import { createShellsBackgroundWorkParticipant } from "./background-work.ts";
+import {
+  formatElapsed,
+  SHELL_REMINDER_INTERVAL_ENV,
+  SHELL_REMINDER_TYPE,
+  ShellReminderSchedule,
+  shellReminderIntervalMs,
+} from "./shell-reminder.ts";
 import { openShellsOverlay, type ShellsUICtx } from "./ui/shells-overlay.ts";
 import { createShellSectionProvider, findShellSectionHost } from "./ui/shell-section.ts";
 import type { ShellSectionRegistration } from "../../choco-pi-subagents/src/ui/shell-section-contract.ts";
@@ -42,6 +59,11 @@ const MANAGER_KEY = Symbol.for("choco-pi-shells:manager");
 const COMPLETION_TAIL_CHARACTERS = 480;
 const COMPLETION_TAIL_BYTES = 2_048;
 const SHELL_NOTIFICATION_TYPE = "shell-completion-notification";
+const REMINDER_TAIL_BYTES = 2_048;
+const REMINDER_TAIL_CHARACTERS = 2_048;
+const REMINDER_TAIL_LINES = 20;
+const REMINDER_COMMAND_CHARACTERS = 500;
+const REMINDER_RENDER_TAIL_CHARACTERS = 160;
 
 export interface ShellCompletionDetails {
   shells: Array<{
@@ -64,6 +86,22 @@ interface CompletionStreamDetails {
   dropped: boolean;
 }
 
+export interface ShellReminderDetails {
+  shellId: string;
+  name?: string;
+  command: string;
+  startedAt: number;
+  elapsedMs: number;
+  stdout: CompletionStreamDetails;
+  stderr: CompletionStreamDetails;
+}
+
+export interface ShellsExtensionOptions {
+  reminderIntervalMs?: number;
+  now?: () => number;
+  scheduleTimer?: ShellTimerScheduler;
+}
+
 interface StatusPresentation {
   icon: string;
   color: "success" | "error" | "dim";
@@ -80,6 +118,41 @@ function lastCharacters(value: string, maximum: number): string {
   if (maximum <= 0) return "";
   const characters = Array.from(value);
   return characters.length <= maximum ? value : characters.slice(-maximum).join("");
+}
+
+function firstCharacters(value: string, maximum: number): string {
+  const characters = Array.from(value);
+  return characters.length <= maximum ? value : `${characters.slice(0, maximum - 1).join("")}…`;
+}
+
+function lastLines(value: string, maximum: number): string {
+  if (maximum <= 0 || value.length === 0) return "";
+  const lines = value.split("\n");
+  const keep = value.endsWith("\n") ? maximum + 1 : maximum;
+  return lines.length <= keep ? value : lines.slice(-keep).join("\n");
+}
+
+function lineCount(value: string): number {
+  if (value.length === 0) return 0;
+  const lines = value.split("\n").length;
+  return value.endsWith("\n") ? lines - 1 : lines;
+}
+
+function readOutputTail(
+  manager: ShellManager,
+  ownerId: string,
+  shellId: string,
+  tailBytes: number,
+): ReadShellResult {
+  const metadata = manager.read({ requesterId: ownerId, isAdmin: false, shellId, maxBytes: 1 });
+  return manager.read({
+    requesterId: ownerId,
+    isAdmin: false,
+    shellId,
+    stdoutOffset: Math.max(metadata.stdout.startOffset, metadata.stdout.endOffset - tailBytes),
+    stderrOffset: Math.max(metadata.stderr.startOffset, metadata.stderr.endOffset - tailBytes),
+    maxBytes: tailBytes,
+  });
 }
 
 function boundGroupedTails(shells: ShellCompletionDetails["shells"]): void {
@@ -109,26 +182,7 @@ export function buildCompletionDetails(
   manager: ShellManager,
   shell: ShellResult,
 ): ShellCompletionDetails["shells"][number] {
-  const metadata = manager.read({
-    requesterId: shell.ownerId,
-    isAdmin: false,
-    shellId: shell.shellId,
-    maxBytes: 1,
-  });
-  const output = manager.read({
-    requesterId: shell.ownerId,
-    isAdmin: false,
-    shellId: shell.shellId,
-    stdoutOffset: Math.max(
-      metadata.stdout.startOffset,
-      metadata.stdout.endOffset - COMPLETION_TAIL_BYTES,
-    ),
-    stderrOffset: Math.max(
-      metadata.stderr.startOffset,
-      metadata.stderr.endOffset - COMPLETION_TAIL_BYTES,
-    ),
-    maxBytes: COMPLETION_TAIL_BYTES,
-  });
+  const output = readOutputTail(manager, shell.ownerId, shell.shellId, COMPLETION_TAIL_BYTES);
   const hasBoth = output.stdout.data.length > 0 && output.stderr.data.length > 0;
   const stdoutLimit = hasBoth ? COMPLETION_TAIL_CHARACTERS / 2 : COMPLETION_TAIL_CHARACTERS;
   const stdoutTail = lastCharacters(output.stdout.data, stdoutLimit);
@@ -144,6 +198,62 @@ export function buildCompletionDetails(
     stdout: completionStream(output.stdout, stdoutTail),
     stderr: completionStream(output.stderr, stderrTail),
   };
+}
+
+export function buildReminderDetails(
+  manager: ShellManager,
+  ownerId: string,
+  shellId: string,
+  now: number,
+): ShellReminderDetails | undefined {
+  const output = readOutputTail(manager, ownerId, shellId, REMINDER_TAIL_BYTES);
+  const shell = output.shell;
+  if (shell.state !== "running") return undefined;
+  const hasBoth = output.stdout.data.length > 0 && output.stderr.data.length > 0;
+  const stdoutTail = lastCharacters(
+    lastLines(output.stdout.data, hasBoth ? REMINDER_TAIL_LINES / 2 : REMINDER_TAIL_LINES),
+    hasBoth ? REMINDER_TAIL_CHARACTERS / 2 : REMINDER_TAIL_CHARACTERS,
+  );
+  const stderrTail = lastCharacters(
+    lastLines(output.stderr.data, REMINDER_TAIL_LINES - lineCount(stdoutTail)),
+    REMINDER_TAIL_CHARACTERS - Array.from(stdoutTail).length,
+  );
+  return {
+    shellId: shell.shellId,
+    ...(shell.name !== undefined && { name: shell.name }),
+    command: firstCharacters(shell.command, REMINDER_COMMAND_CHARACTERS),
+    startedAt: shell.startedAt,
+    elapsedMs: Math.max(0, now - shell.startedAt),
+    stdout: completionStream(output.stdout, stdoutTail),
+    stderr: completionStream(output.stderr, stderrTail),
+  };
+}
+
+export function shellReminderContent(details: ShellReminderDetails): string {
+  const view = viewReminder(details);
+  return `<shell-reminder>${JSON.stringify(view)}</shell-reminder>\nShell ${details.shellId} is still running after ${view.elapsed}. Check whether it is still making progress; use shell_read with the reported cursors (pass stdout.next_offset as stdout_offset and stderr.next_offset as stderr_offset) only if more output is needed. If it is hung or no longer needed, stop it with shell_stop. If it is an intentional long-lived service, leave it running.`;
+}
+
+export function renderShellReminder(
+  details: ShellReminderDetails,
+  theme: ShellNotificationTheme,
+): string {
+  const metadata = [details.name ?? details.shellId, `running ${formatElapsed(details.elapsedMs)}`];
+  const tail = lastCharacters(
+    [details.stdout.tail, details.stderr.tail]
+      .filter(Boolean)
+      .join(" | ")
+      .replace(/\s+/g, " ")
+      .trim(),
+    REMINDER_RENDER_TAIL_CHARACTERS,
+  );
+  return [
+    "",
+    ` ${theme.fg("dim", "•")} ${theme.fg("accent", "◷")} ${theme.fg("toolTitle", theme.bold("Shell: Still running"))}`,
+    `    ${theme.fg("dim", "└ ")}${theme.fg("accent", metadata.join(" · "))}`,
+    ...(tail ? [theme.fg("toolOutput", `      ${tail}`)] : []),
+    "",
+  ].join("\n");
 }
 
 function statusPresentation(state: ShellResult["state"]): StatusPresentation {
@@ -256,7 +366,21 @@ const stopSchema = obj(
 
 const listSchema = obj({}, { open: false });
 
+function validReminderInterval(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function createShellsExtension(
+  options: ShellsExtensionOptions = {},
+): (pi: ExtensionAPI) => void {
+  return (pi) => activateShells(pi, options);
+}
+
 export default function shellsExtension(pi: ExtensionAPI): void {
+  activateShells(pi, {});
+}
+
+function activateShells(pi: ExtensionAPI, options: ShellsExtensionOptions): void {
   const loadedInChildContext = inChildSessionContext();
   let isChildActivation = loadedInChildContext;
   const isChildSession = (sessionId: string): boolean => {
@@ -282,6 +406,12 @@ export default function shellsExtension(pi: ExtensionAPI): void {
   const shellStartEpochs = new Map<string, number>();
   let unsubscribeStopShells: (() => void) | undefined;
   let completionDeliveries = 0;
+  const reminderNow = options.now ?? Date.now;
+  let reminderOwner: string | undefined;
+  let unregisterBackgroundWork: (() => void) | undefined;
+  const backgroundWorkParticipant = createShellsBackgroundWorkParticipant(
+    () => registry[MANAGER_KEY],
+  );
 
   const flushCompletions = (completed: ShellResult[]): void => {
     if (shuttingDown) {
@@ -325,6 +455,11 @@ export default function shellsExtension(pi: ExtensionAPI): void {
     manager,
     flush: flushCompletions,
     appendEntry: (type, data) => pi.appendEntry(type, data),
+    delivered: (shells) => {
+      for (const ownerId of new Set(shells.map((shell) => shell.ownerId))) {
+        emitBackgroundWorkChanged(ownerId);
+      }
+    },
   });
 
   const unsubscribeCompletions = manager.onChange((event: ShellChangeEvent) => {
@@ -367,11 +502,91 @@ export default function shellsExtension(pi: ExtensionAPI): void {
       kind,
       shellLifecyclePayload(event.shell, manager.toolCallIdOf(event.shell.shellId)),
     );
+    emitBackgroundWorkChanged(event.shell.ownerId);
   });
   const detachLifecycle = (): void => {
     lifecycleEventsActive = false;
     unsubscribeLifecycle();
   };
+  const emitBackgroundWorkChanged = (rootSessionId: string): void => {
+    if (!lifecycleEventsActive) return;
+    try {
+      pi.events.emit(BACKGROUND_WORK_CHANGED_CHANNEL, { rootSessionId });
+    } catch (error) {
+      if (error instanceof Error && isStaleContextError(error)) {
+        detachLifecycle();
+        return;
+      }
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  };
+
+  const sendReminder = (shellId: string): boolean => {
+    const ownerId = reminderOwner;
+    if (shuttingDown || ownerId === undefined) return false;
+    let details: ShellReminderDetails | undefined;
+    try {
+      details = buildReminderDetails(manager, ownerId, shellId, reminderNow());
+    } catch {
+      return false;
+    }
+    if (details === undefined) return false;
+    const stopRoot = isChildActivation ? undefined : ownerId;
+    const triggerTurn =
+      stopRoot === undefined ||
+      mayTriggerTurn(stopRoot, shellStartEpochs.get(shellId) ?? readStopState(stopRoot).epoch);
+    try {
+      pi.sendMessage<ShellReminderDetails>(
+        {
+          customType: SHELL_REMINDER_TYPE,
+          content: shellReminderContent(details),
+          display: true,
+          details,
+        },
+        { deliverAs: "steer", triggerTurn },
+      );
+    } catch (error) {
+      if (error instanceof Error && isStaleContextError(error)) {
+        shuttingDown = true;
+        reminders.stop();
+        return false;
+      }
+      console.error("[choco-pi-shells] Shell reminder delivery failed", error);
+    }
+    return true;
+  };
+
+  const reminders = new ShellReminderSchedule({
+    intervalMs:
+      validReminderInterval(options.reminderIntervalMs) ??
+      shellReminderIntervalMs(process.env[SHELL_REMINDER_INTERVAL_ENV]),
+    now: reminderNow,
+    scheduleTimer: options.scheduleTimer,
+    remind: sendReminder,
+  });
+
+  const unsubscribeReminders = manager.onChange((event: ShellChangeEvent) => {
+    if (shuttingDown || reminderOwner === undefined || event.shell.ownerId !== reminderOwner) {
+      return;
+    }
+    if (event.type === "start" && event.shell.state === "running") {
+      reminders.arm(event.shell.shellId, event.shell.startedAt);
+    } else if (event.type === "end") {
+      reminders.disarm(event.shell.shellId);
+    }
+  });
+
+  const syncReminders = (ownerId: string, force: boolean): void => {
+    if (shuttingDown || (!force && reminderOwner === ownerId)) return;
+    reminders.clear();
+    reminderOwner = ownerId;
+    for (const shell of manager.list({ requesterId: ownerId, isAdmin: false }).shells) {
+      if (shell.state === "running") reminders.arm(shell.shellId, shell.startedAt);
+    }
+  };
+
   const emitLostForOwner = (ownerId: string | undefined): void => {
     if (ownerId === undefined) return;
     for (const shell of manager.list({ requesterId: ownerId, isAdmin: false }).shells) {
@@ -384,6 +599,12 @@ export default function shellsExtension(pi: ExtensionAPI): void {
     SHELL_NOTIFICATION_TYPE,
     (message, _options, theme) =>
       message.details ? new Text(renderShellCompletion(message.details, theme), 0, 0) : undefined,
+  );
+
+  pi.registerMessageRenderer<ShellReminderDetails>(
+    SHELL_REMINDER_TYPE,
+    (message, _options, theme) =>
+      message.details ? new Text(renderShellReminder(message.details, theme), 0, 0) : undefined,
   );
 
   const bindRootUI = (ui: ShellsUICtx, sessionId: string): void => {
@@ -473,6 +694,10 @@ export default function shellsExtension(pi: ExtensionAPI): void {
       });
     }
     notificationGate.sessionStart(currentSessionId, ctx.sessionManager.getEntries());
+    if (!isChildActivation) {
+      unregisterBackgroundWork ??= registerBackgroundWorkParticipant(backgroundWorkParticipant);
+    }
+    syncReminders(currentSessionId, true);
     if (!isChildActivation && ctx.hasUI) bindRootUI(ctx.ui, currentSessionId);
   });
 
@@ -513,6 +738,7 @@ export default function shellsExtension(pi: ExtensionAPI): void {
       if (isChildSession(sessionId)) return;
       currentSessionId = sessionId;
       notificationGate.activateOwner(currentSessionId);
+      syncReminders(currentSessionId, false);
       if (!ctx.hasUI) return;
       bindRootUI(ctx.ui, currentSessionId);
     });
@@ -531,6 +757,7 @@ export default function shellsExtension(pi: ExtensionAPI): void {
           currentSessionId = ctx.sessionManager.getSessionId();
           isChildSession(currentSessionId);
           notificationGate.activateOwner(currentSessionId);
+          syncReminders(currentSessionId, false);
           const ownerId = currentSessionId;
           const startState = isChildActivation ? undefined : readStopState(ownerId);
           if (startState?.closed === true) {
@@ -688,6 +915,9 @@ export default function shellsExtension(pi: ExtensionAPI): void {
     shutdownHandled = true;
     notificationGate.shutdown();
     shuttingDown = true;
+    reminders.stop();
+    unsubscribeReminders();
+    reminderOwner = undefined;
     unsubscribeCompletions();
     unsubscribeStopShells?.();
     unsubscribeStopShells = undefined;
@@ -721,6 +951,8 @@ export default function shellsExtension(pi: ExtensionAPI): void {
       return;
     }
     delete registry[MANAGER_KEY];
+    unregisterBackgroundWork?.();
+    unregisterBackgroundWork = undefined;
     try {
       await manager.dispose();
     } finally {

@@ -1064,7 +1064,7 @@ test("a stopped shell emits stopped exactly once and never a duplicate exited", 
     await waitFor(() => eventsFor(root, started.shellId).length >= 2, "stop event");
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.deepEqual(eventsFor(root, started.shellId), ["shells:started", "shells:stopped"]);
-    const stopped = root.events.at(-1);
+    const stopped = root.events.filter((event) => event.payload.id === started.shellId).at(-1);
     assert.equal(stopped?.payload.toolCallId, "tool-call-stop");
     assert.ok((stopped?.payload.finishedAt ?? 0) >= started.startedAt);
   } finally {
@@ -1088,7 +1088,7 @@ test("a spawn failure emits started then one exited with a null exit code", asyn
     await waitFor(() => eventsFor(root, started.shellId).length >= 2, "failure event");
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.deepEqual(eventsFor(root, started.shellId), ["shells:started", "shells:exited"]);
-    const failed = root.events.at(-1);
+    const failed = root.events.filter((event) => event.payload.id === started.shellId).at(-1);
     assert.equal(failed?.payload.exitCode, null);
     assert.equal(failed?.payload.toolCallId, "tool-call-fail");
     const listed = manager.list({ requesterId: "root-session", isAdmin: true }).shells;
@@ -1242,11 +1242,10 @@ test("an unrelated event bus failure escapes the manager listener boundary", asy
       "root-session",
     );
     globalThis.queueMicrotask = originalQueue;
-    assert.equal(deferred.length, 1);
-    assert.throws(
-      () => deferred[0]?.(),
-      (error) => error === failure,
-    );
+    assert.equal(deferred.length, 2, "lifecycle and background-work emissions both escape");
+    for (const rethrow of deferred) {
+      assert.throws(rethrow, (error) => error === failure);
+    }
     root.emitError = undefined;
     await execute(root, "shell_stop", { shell_id: started.shellId }, "root-session");
     await waitFor(() => eventsFor(root, started.shellId).includes("shells:stopped"), "stop event");
