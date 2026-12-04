@@ -457,6 +457,7 @@ export function startAgent(
     mgr.runner.runAgent(ctx, type, prompt, {
       pi,
       agentId: id,
+      rootSessionId: runUsage.owner,
       model: options.model,
       maxTurns: options.maxTurns,
       isolated: options.isolated,

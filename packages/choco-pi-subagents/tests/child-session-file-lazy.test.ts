@@ -31,6 +31,7 @@ const SubagentMarkerSchema = obj(
         agentId: nullable(str()),
         agentType: str(),
         parentSessionId: nullable(str()),
+        rootSessionId: opt(str()),
       },
       { open: true },
     ),
@@ -75,6 +76,7 @@ test("runAgent tolerates a persisted child session whose file is created lazily"
     const result = await runAgent(fixture.ctx, config.name, "probe", {
       pi: fixture.pi,
       agentId: "lazyagent01",
+      rootSessionId: "root-session-probe",
       signal: controller.signal,
     });
     const child = result.session;
@@ -115,6 +117,7 @@ test("runAgent tolerates a persisted child session whose file is created lazily"
         agentId: "lazyagent01",
         agentType: config.name,
         parentSessionId: fixture.ctx.sessionManager.getSessionId(),
+        rootSessionId: "root-session-probe",
       });
     } finally {
       child.dispose();

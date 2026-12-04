@@ -12,6 +12,7 @@ import {
   formatTokens,
   subagentTranscriptDirs,
   summarizeMainUsage,
+  summarizeSessionSubagents,
   summarizeSubagentUsage,
   totalTokens,
   type CacheWaste,
@@ -172,7 +173,7 @@ test("summarizeMainUsage keeps cache warming outside conversation totals", () =>
   assert.equal(totalTokens(summary.warming.usage), 222);
 });
 
-test("summarizeMainUsage counts appended usage but leaves subagent usage to transcripts", () => {
+test("summarizeMainUsage counts appended usage but leaves subagent usage to the sub section", () => {
   const summary = summarizeMainUsage([
     assistantEntry("anthropic", "claude-fable-5", { input: 100, costTotal: 1.25 }),
     simpleEntry("usage", {
@@ -347,7 +348,83 @@ test("summarizeSubagentUsage totals every agent transcript under one root sessio
   assert.deepEqual(subagentTranscriptDirs("../escape"), [], "a session id is never a path");
 });
 
+test("recorded subagent usage entries replace transcripts without double counting", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "choco-pi-subagent-entries-"));
+  const originalTmp = process.env["TMPDIR"];
+  process.env["TMPDIR"] = root;
+  context.after(async () => {
+    if (originalTmp === undefined) delete process.env["TMPDIR"];
+    else process.env["TMPDIR"] = originalTmp;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const sessionId = "01a02297-entries";
+  const tasks = path.join(
+    root,
+    `choco-pi-subagents-${process.getuid?.() ?? 0}`,
+    "cwd",
+    sessionId,
+    "tasks",
+  );
+  await mkdir(tasks, { recursive: true });
+  await writeFile(
+    path.join(tasks, "aaaa.output"),
+    `${JSON.stringify({
+      message: {
+        role: "assistant",
+        provider: "openai",
+        model: "gpt-5.6-sol",
+        usage: usage({ input: 100, costTotal: 1 }),
+      },
+    })}\n`,
+  );
+  const report = (note: string, model: string, costTotal: number) =>
+    simpleEntry("usage", {
+      kind: "subagent",
+      provider: "openai",
+      model,
+      note,
+      usage: usage({ input: 100, costTotal }),
+    });
+  const main = assistantEntry("anthropic", "claude-fable-5", { input: 10, costTotal: 0.5 });
+  const entries = [
+    main,
+    report("explorer", "gpt-5.6-sol", 1),
+    report("explorer", "gpt-5.6-sol", 0.25),
+    report("reviewer", "gpt-5.6-astra", 2),
+  ];
+
+  assert.equal(summarizeSessionSubagents([main], sessionId).source, "transcripts");
+  const sub = summarizeSessionSubagents(entries, sessionId);
+  assert.equal(sub.source, "entries");
+  assert.equal(sub.agents, 2, "a resumed agent reporting twice is still one agent");
+  assert.equal(sub.totals.cost, 3.25, "the transcript of an already reported run is ignored");
+  assert.deepEqual(
+    sub.breakdown.map((entry) => [entry.key, entry.cost]),
+    [
+      ["openai/gpt-5.6-astra", 2],
+      ["openai/gpt-5.6-sol", 1.25],
+    ],
+  );
+
+  const body = formatSessionInfo({
+    sessionName: undefined,
+    sessionFile: undefined,
+    sessionId,
+    main: summarizeMainUsage(entries),
+    cacheWaste: NO_WASTE,
+    subagents: sub,
+    subagentsRunning: true,
+    cacheWarming: CACHE_WARMING,
+  });
+  assert.match(body, /^Cost {8}\$3\.75 total$/m, "main and sub-agent cost are each counted once");
+  assert.match(body, /^  sub \(2 agents; run reports\) {2}\$3\.25 · /m);
+  assert.doesNotMatch(body, /transcript/);
+  assert.match(body, /running agent's cost is counted once its run ends/);
+});
+
 const NO_SUBAGENTS: SubagentUsage = {
+  source: "transcripts",
   agents: 0,
   totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
   breakdown: [],
@@ -413,6 +490,7 @@ test("formatSessionInfo separates the main agent from its sub-agents in the tota
     main: MAIN,
     cacheWaste: NO_WASTE,
     subagents: {
+      source: "transcripts",
       agents: 35,
       totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 212_000_000, cost: 198.965 },
       breakdown: [

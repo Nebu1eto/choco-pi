@@ -38,6 +38,7 @@ export type MainUsage = {
 };
 
 export type SubagentUsage = {
+  source: "entries" | "transcripts";
   agents: number;
   totals: UsageTotals;
   breakdown: CostEntry[];
@@ -69,6 +70,7 @@ export function totalTokens(totals: UsageTotals): number {
 }
 
 const OTHER_USAGE_KEY = "Tools/summaries";
+const SUBAGENT_USAGE_KIND = "subagent";
 
 function accumulate(byKey: Map<string, UsageTotals>, key: string, usage: UsageRecord): void {
   let totals = byKey.get(key);
@@ -98,7 +100,7 @@ export function summarizeMainUsage(entries: readonly SessionEntry[]): MainUsage 
       if (entry.kind === "cache_warm") {
         warmingCount += 1;
         addUsage(warmingUsage, entry.usage);
-      } else if (entry.kind !== "subagent") {
+      } else if (entry.kind !== SUBAGENT_USAGE_KIND) {
         addUsage(totals, entry.usage);
         accumulate(byKey, `${entry.provider}/${entry.model}`, entry.usage);
       }
@@ -309,7 +311,38 @@ export function summarizeSubagentUsage(sessionId: string): SubagentUsage {
     if (counted) agents += 1;
   }
 
-  return { agents, totals, breakdown: toBreakdown(byKey), directories };
+  return { source: "transcripts", agents, totals, breakdown: toBreakdown(byKey), directories };
+}
+
+export function summarizeSubagentEntries(
+  entries: readonly SessionEntry[],
+): SubagentUsage | undefined {
+  const totals = createUsageTotals();
+  const byKey = new Map<string, UsageTotals>();
+  const agents = new Set<string>();
+  let recorded = false;
+  for (const entry of entries) {
+    if (entry.type !== "usage" || entry.kind !== SUBAGENT_USAGE_KIND) continue;
+    recorded = true;
+    agents.add(entry.note ?? "");
+    addUsage(totals, entry.usage);
+    accumulate(byKey, `${entry.provider}/${entry.model}`, entry.usage);
+  }
+  if (!recorded) return undefined;
+  return {
+    source: "entries",
+    agents: agents.size,
+    totals,
+    breakdown: toBreakdown(byKey),
+    directories: [],
+  };
+}
+
+export function summarizeSessionSubagents(
+  entries: readonly SessionEntry[],
+  sessionId: string,
+): SubagentUsage {
+  return summarizeSubagentEntries(entries) ?? summarizeSubagentUsage(sessionId);
 }
 
 export function formatTokens(count: number): string {
@@ -423,6 +456,11 @@ function costEntryLine(entry: CostEntry, paint: Painter, prefix: string, indent 
   )} ${paint.dim(`· ${formatCompactTokens(entry.tokens)} tok`)}`;
 }
 
+function subagentSourceLabel(sub: SubagentUsage): string {
+  const agentLabel = sub.agents === 1 ? "1 agent" : `${sub.agents} agents`;
+  return `sub (${agentLabel}; ${sub.source === "entries" ? "run reports" : "transcripts"})`;
+}
+
 export function formatSessionInfo(
   input: SessionInfoInput,
   style?: SessionInfoStyle,
@@ -497,9 +535,8 @@ export function formatSessionInfo(
       );
     }
     if (hasSubagents) {
-      const agentLabel = sub.agents === 1 ? "1 agent" : `${sub.agents} agents`;
       lines.push(
-        `  ${paint.label(`sub (${agentLabel}; transcripts)`)}  ${paint.money(
+        `  ${paint.label(subagentSourceLabel(sub))}  ${paint.money(
           formatCost(sub.totals.cost),
         )} ${paint.dim(`· ${formatCompactTokens(totalTokens(sub.totals))} tok`)}`,
       );
@@ -525,6 +562,11 @@ export function formatSessionInfo(
 function subagentNotes(input: SessionInfoInput): string[] {
   const sub = input.subagents;
   const notes: string[] = [];
+  if (sub.source === "entries") {
+    notes.push("Sub-agent cost is recorded in this session as each agent run ends.");
+    if (input.subagentsRunning) notes.push("A running agent's cost is counted once its run ends.");
+    return notes;
+  }
   if (sub.agents > 0) {
     notes.push("Sub-agent cost is read from agent transcripts, not from a live meter.");
   } else if (input.subagentsRunning) {
@@ -589,9 +631,8 @@ export function sessionInfoRows(input: SessionInfoInput): ReportRow[] {
       );
     }
     if (hasSubagents) {
-      const agentLabel = sub.agents === 1 ? "1 agent" : `${sub.agents} agents`;
       detail.push(
-        `sub (${agentLabel}; transcripts)  ${formatCost(sub.totals.cost)} · ${formatCompactTokens(totalTokens(sub.totals))} tok`,
+        `${subagentSourceLabel(sub)}  ${formatCost(sub.totals.cost)} · ${formatCompactTokens(totalTokens(sub.totals))} tok`,
       );
       detail.push(...sub.breakdown.map((entry) => costEntryLine(entry, paint, "", "  ")));
     }

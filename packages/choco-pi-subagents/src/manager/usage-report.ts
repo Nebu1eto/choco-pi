@@ -7,6 +7,7 @@ import type { ManagerState, SubagentUsageSink } from "./state.ts";
 export const SUBAGENT_USAGE_KIND = "subagent";
 
 export interface RunUsageReport {
+  readonly owner: string | undefined;
   note(usage: AssistantUsage): void;
   report(): void;
 }
@@ -20,6 +21,7 @@ export function beginRunUsage(mgr: ManagerState, record: AgentRecord): RunUsageR
   const ledger = new Map<string, ModelUsage>();
   let reported = false;
   return {
+    owner,
     note(usage) {
       if (!reported && usage.attribution !== undefined) addModelUsage(ledger, usage.attribution);
     },

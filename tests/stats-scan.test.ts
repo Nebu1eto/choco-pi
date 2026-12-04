@@ -13,6 +13,7 @@ import {
   FEATURE_TOOL_INTERNAL,
 } from "../profile/extensions/lib/stats/features.ts";
 import {
+  billedRecords,
   FAST_MODE_ENTRY_TYPE,
   scanSessions,
   SUBAGENT_MARKER_TYPE,
@@ -175,17 +176,6 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
         model: "claude-opus-5-5",
         usage: usage(0, 0, 500, 0, 0.05),
       },
-      {
-        type: "usage",
-        id: "s1",
-        parentId: "w1",
-        timestamp: iso(7200),
-        kind: "subagent",
-        provider: "anthropic",
-        model: "claude-opus-5-5",
-        note: "explore",
-        usage: usage(40, 20, 0, 0, 0.4),
-      },
       toolResult("t2", "b1", 7500, "advisor", { usage: usage(300, 100, 0, 0, 0.3) }),
       assistant("a4", "u1", 8000, { usage: usage(0, 0, 0, 0, 0), stopReason: "error" }),
     ];
@@ -228,7 +218,7 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
       ["parent", "child", "fork"],
       "sessions are ordered by header timestamp so parents precede forks",
     );
-    const all = dedupeRecords(scanned.sessions.flatMap((session) => session.records));
+    const all = dedupeRecords(billedRecords(scanned.sessions));
     assert.equal(all.duplicates, 2, "a1 and a2 copied into the fork are skipped");
     const keys = all.records.map((record) => record.key.split("|")[0]);
     assert.deepEqual(keys, ["a1", "a2", "a3", "c1", "b1", "w1", "t2", "a4", "a6", "a7", "a5"]);
@@ -263,6 +253,103 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
     assert.equal([...all.records].filter((r) => r.isSubagent).length, 2);
     assert.equal(all.records.find((r) => r.key.startsWith("a6"))?.feature, FEATURE_CONVERSATION);
     assert.equal(FEATURE_SUBAGENTS, "subagents");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bills subagent runs from the root's usage entries instead of the child sessions", async () => {
+  const { root, project } = await makeRoot();
+  try {
+    const marker = (
+      id: string,
+      offsetMs: number,
+      parentSessionId: string,
+      rootSessionId?: string,
+    ) => ({
+      type: "custom",
+      id,
+      parentId: null,
+      timestamp: iso(offsetMs),
+      customType: SUBAGENT_MARKER_TYPE,
+      data: { agentId: id, agentType: "explore", parentSessionId, rootSessionId },
+    });
+    const report = (id: string, offsetMs: number, note: string, cost: number) => ({
+      type: "usage",
+      id,
+      parentId: "ra1",
+      timestamp: iso(offsetMs),
+      kind: "subagent",
+      provider: "openai",
+      model: "gpt-5.6-sol",
+      note,
+      usage: usage(10, 5, 0, 0, cost),
+    });
+    const rootFile = path.join(project, "2026-10-20T10-00-00-000Z_root.jsonl");
+    await writeFile(
+      rootFile,
+      lines([
+        header("root", "/work/app", 0),
+        user("ru1", null, 1000),
+        assistant("ra1", "ru1", 2000),
+        report("s1", 9000, "persisted", 0.3),
+        report("s2", 9100, "in-memory", 0.2),
+        report("s3", 9200, "nested", 0.1),
+        report("s4", 9300, "under-in-memory", 0.05),
+      ]),
+    );
+    const childFile = path.join(project, "2026-10-20T10-00-03-000Z_child.jsonl");
+    await writeFile(
+      childFile,
+      lines([
+        header("child", "/work/app", 3000, rootFile),
+        marker("cm", 3000, "root"),
+        user("cu1", "cm", 3100),
+        assistant("ca1", "cu1", 3200, { usage: usage(10, 5, 0, 0, 0.3) }),
+        toolResult("ct1", "ca1", 3300, "advisor", { usage: usage(2, 2, 0, 0, 0.02) }),
+      ]),
+    );
+    await writeFile(
+      path.join(project, "2026-10-20T10-00-04-000Z_grand.jsonl"),
+      lines([
+        header("grand", "/work/app", 4000, childFile),
+        marker("gm", 4000, "child"),
+        assistant("ga1", "gm", 4100, { usage: usage(10, 5, 0, 0, 0.1) }),
+      ]),
+    );
+    await writeFile(
+      path.join(project, "2026-10-20T10-00-05-000Z_orphan.jsonl"),
+      lines([
+        header("orphan", "/work/app", 5000),
+        marker("om", 5000, "in-memory-middle", "root"),
+        assistant("oa1", "om", 5100, { usage: usage(10, 5, 0, 0, 0.05) }),
+      ]),
+    );
+    await writeFile(
+      path.join(project, "2026-10-20T09-00-00-000Z_legacy.jsonl"),
+      lines([header("legacy", "/work/app", -3_600_000), assistant("la1", null, -3_599_000)]),
+    );
+    await writeFile(
+      path.join(project, "2026-10-20T09-00-01-000Z_legacy-child.jsonl"),
+      lines([
+        header("legacy-child", "/work/app", -3_599_000),
+        marker("dm", -3_599_000, "legacy"),
+        assistant("da1", "dm", -3_598_000),
+      ]),
+    );
+
+    const scanned = await scanSessions([root], new Map());
+    const billed = dedupeRecords(billedRecords([...scanned.sessions].reverse())).records;
+    const ids = billed.map((record) => record.key.split("|")[0]).sort();
+    assert.deepEqual(
+      ids,
+      ["ct1", "da1", "la1", "ra1", "s1", "s2", "s3", "s4"],
+      "reported descendants, even under an in-memory parent, lose their assistant calls; a legacy child keeps them",
+    );
+    const cost = billed.reduce((sum, record) => sum + record.cost.total, 0);
+    assert.equal(cost.toFixed(2), "2.17", "the in-memory child's run is billed once, via s2");
+    const reports = billed.filter((record) => record.key.startsWith("s"));
+    assert.ok(reports.every((record) => record.isSubagent && record.feature === FEATURE_SUBAGENTS));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

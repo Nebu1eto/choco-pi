@@ -144,8 +144,10 @@ test("finished runs append per-model subagent usage once and a resume appends on
       report?.(usage);
     }
   };
+  const runRoots: (string | undefined)[] = [];
   const runner: AgentManagerRunner = {
     async runAgent(_ctx, _type, _prompt, options) {
+      runRoots.push(options.rootSessionId);
       options.onSessionCreated?.(child.session);
       emit(options.onAssistantUsage);
       return { responseText: "done", session: child.session, aborted: false, steered: false };
@@ -211,6 +213,20 @@ test("finished runs append per-model subagent usage once and a resume appends on
     await manager.resume(id, "after reload");
     assert.equal(record.status, "completed");
     assert.equal(usageEntries().length, 3);
+
+    const nestedId = manager.spawn(parent.pi, child.ctx, "implementer", "nested work", {
+      description: "nested usage probe",
+      isBackground: true,
+      parentAgentId: id,
+      depth: 2,
+    });
+    await manager.getRecord(nestedId)?.promise;
+    assert.notEqual(child.ctx.sessionManager.getSessionId(), rootSessionId);
+    assert.deepEqual(
+      runRoots,
+      [rootSessionId, rootSessionId],
+      "a nested run is told the usage root, not its parent session",
+    );
   } finally {
     manager.dispose();
     child.session.dispose();

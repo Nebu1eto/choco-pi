@@ -127,6 +127,7 @@ export interface RunOptions {
     loaderOptions: ConstructorParameters<typeof DefaultResourceLoader>[0],
   ) => DefaultResourceLoader;
   agentId?: string;
+  rootSessionId?: string;
   model?: Model<Api>;
   maxTurns?: number;
   signal?: AbortSignal;
@@ -798,6 +799,7 @@ export async function createAndBindChildSession(
       agentId: options.agentId ?? null,
       agentType: type,
       parentSessionId: ctx.sessionManager?.getSessionId?.() ?? null,
+      ...(options.rootSessionId !== undefined && { rootSessionId: options.rootSessionId }),
     });
   }
 

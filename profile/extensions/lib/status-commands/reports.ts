@@ -33,7 +33,7 @@ import {
   formatSessionInfo,
   sessionInfoRows,
   summarizeMainUsage,
-  summarizeSubagentUsage,
+  summarizeSessionSubagents,
   type SessionInfoInput,
   type SessionInfoStyle,
 } from "../session-usage.ts";
@@ -73,7 +73,7 @@ function sessionInfoInput(ctx: ExtensionCommandContext): SessionInfoInput {
     sessionId,
     main: summarizeMainUsage(entries),
     cacheWaste: computeCacheWaste(entries, ctx.modelRegistry),
-    subagents: summarizeSubagentUsage(sessionId),
+    subagents: summarizeSessionSubagents(entries, sessionId),
     subagentsRunning: hasRunningSubagents(),
     cacheWarming: (() => {
       const warming = currentCacheWarming();

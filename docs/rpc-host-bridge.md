@@ -70,7 +70,8 @@ remains available for manual diagnostics.
 Subagent sessions are ordinary Pi session files in the same session
 directory. Each freshly created one starts with a `choco-pi:subagent` custom
 entry (`{ schemaVersion: 1, agentId, agentType, parentSessionId }`, nulls
-when unknown). Hosts that list Pi session files for a resume picker should
+when unknown, plus an optional `rootSessionId` naming the top-level session
+that records the run's cost). Hosts that list Pi session files for a resume picker should
 hide sessions carrying it. Do not use the header's `parentSession` as the
 signal: user `/branch` sessions carry it too. Sessions written before this
 marker existed can only be recognised by their `session_info` name, which the

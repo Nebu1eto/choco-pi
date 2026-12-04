@@ -15,6 +15,7 @@ import {
 import {
   FEATURE_CACHE_WARMING,
   FEATURE_COMPACTION,
+  FEATURE_SUBAGENTS,
   FEATURE_TOOL_INTERNAL,
   featureForTrigger,
   mcpServerOf,
@@ -34,6 +35,7 @@ import {
 export const SUBAGENT_MARKER_TYPE = "choco-pi:subagent";
 export const TIMING_ENTRY_TYPE = "choco-pi:stats/timing";
 export const FAST_MODE_ENTRY_TYPE = "choco-pi-fast-mode";
+const SUBAGENT_USAGE_KIND = "subagent";
 
 export type SessionScan = {
   path: string;
@@ -44,8 +46,11 @@ export type SessionScan = {
   sessionId: string;
   cwd: string;
   parentSession: string | undefined;
+  parentSessionId: string | undefined;
+  rootSessionId: string | undefined;
   startedAt: number;
   isSubagent: boolean;
+  reportsSubagentUsage: boolean;
   records: CallRecord[];
   parents: Map<string, TriggerTool>;
   timings: Map<string, number>;
@@ -83,8 +88,11 @@ function newScan(path: string): SessionScan {
     sessionId: "",
     cwd: "",
     parentSession: undefined,
+    parentSessionId: undefined,
+    rootSessionId: undefined,
     startedAt: 0,
     isSubagent: false,
+    reportsSubagentUsage: false,
     records: [],
     parents: new Map(),
     timings: new Map(),
@@ -292,17 +300,24 @@ function applyUsageEntry(scan: SessionScan, entry: RuntimeValue): void {
   if (usage === undefined || at === undefined || provider === undefined || model === undefined)
     return;
   const kind = stringField(entry, "kind") ?? "usage";
-  if (kind === "subagent") return;
-  pushRecord(scan, entry, {
+  const reportsSubagent = kind === SUBAGENT_USAGE_KIND;
+  const record = pushRecord(scan, entry, {
     kind: "usage",
     at,
     messageAt: undefined,
     provider,
     model,
     usage,
-    feature: kind === "cache_warm" ? FEATURE_CACHE_WARMING : `usage: ${kind}`,
+    feature: reportsSubagent
+      ? FEATURE_SUBAGENTS
+      : kind === "cache_warm"
+        ? FEATURE_CACHE_WARMING
+        : `usage: ${kind}`,
     failed: false,
   });
+  if (!reportsSubagent) return;
+  record.isSubagent = true;
+  scan.reportsSubagentUsage = true;
 }
 
 function applyCompactionEvent(scan: SessionScan, entry: RuntimeValue): void {
@@ -373,6 +388,8 @@ function applyCustom(scan: SessionScan, entry: RuntimeValue): void {
   const customType = stringField(entry, "customType");
   if (customType === SUBAGENT_MARKER_TYPE) {
     scan.isSubagent = true;
+    scan.parentSessionId = stringField(entry["data"], "parentSessionId");
+    scan.rootSessionId = stringField(entry["data"], "rootSessionId");
     return;
   }
   if (customType === COMPACTION_CANDIDATE_TYPE) {
@@ -607,4 +624,45 @@ export async function scanSessions(
   });
   sessions.sort((a, b) => a.startedAt - b.startedAt || a.path.localeCompare(b.path));
   return { sessions, files: files.length };
+}
+
+export function billedRecords(sessions: readonly SessionScan[]): CallRecord[] {
+  const byId = new Map<string, SessionScan[]>();
+  const byPath = new Map<string, SessionScan>();
+  for (const scan of sessions) {
+    const sameId = byId.get(scan.sessionId);
+    if (sameId === undefined) byId.set(scan.sessionId, [scan]);
+    else sameId.push(scan);
+    byPath.set(scan.path, scan);
+  }
+  const parentsOf = (scan: SessionScan): SessionScan[] => {
+    const parents =
+      scan.parentSessionId === undefined ? [] : [...(byId.get(scan.parentSessionId) ?? [])];
+    const byHeader = scan.parentSession === undefined ? undefined : byPath.get(scan.parentSession);
+    if (byHeader !== undefined && !parents.includes(byHeader)) parents.push(byHeader);
+    return parents;
+  };
+  const reported = new Map<SessionScan, boolean>();
+  const isReported = (scan: SessionScan): boolean => {
+    const known = reported.get(scan);
+    if (known !== undefined) return known;
+    reported.set(scan, false);
+    const roots = scan.rootSessionId === undefined ? undefined : byId.get(scan.rootSessionId);
+    const result =
+      roots === undefined
+        ? parentsOf(scan).some(
+            (parent) => parent.reportsSubagentUsage || (parent.isSubagent && isReported(parent)),
+          )
+        : roots.some((root) => root.reportsSubagentUsage);
+    reported.set(scan, result);
+    return result;
+  };
+  const records: CallRecord[] = [];
+  for (const scan of sessions) {
+    const dropAssistant = scan.isSubagent && isReported(scan);
+    for (const record of scan.records) {
+      if (!dropAssistant || record.kind !== "assistant") records.push(record);
+    }
+  }
+  return records;
 }
