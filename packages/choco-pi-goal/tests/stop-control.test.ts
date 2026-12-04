@@ -163,6 +163,8 @@ test("revoke(all) pauses an active goal, stops continuation and reopening never 
       ],
     );
     assert.match(await goal.callTool("get_goal", {}), /paused/);
+    assert.match(await goal.callTool("get_goal", {}), /"paused_by": "runtime"/);
+    assert.match(await goal.callTool("get_goal", {}), /"pause_reason": "stopped"/);
 
     await goal.fire("agent_start", { type: "agent_start" });
     await goal.fire("agent_end", { type: "agent_end", messages: [] });

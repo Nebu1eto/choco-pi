@@ -52,6 +52,12 @@ export function createInputContextEventHandlers(
         if (continuationGoalId !== null) {
           continuation.notePassthroughContinuationInput(event.text);
         }
+        const goal = stateController.getGoal();
+        runtimeState.userInputs.record(goal, event.text);
+        runtimeState.noActionContinuationRuns = 0;
+        if (goal?.status === "paused" && goal.pausedBy === "agent") {
+          stateController.resumePausedGoal(ctx);
+        }
         status.refreshUi(ctx);
         return undefined;
       }

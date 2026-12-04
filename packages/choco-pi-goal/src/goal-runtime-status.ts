@@ -13,6 +13,9 @@ interface GoalRuntimeStatusDeps {
   getGoalStatus: () => ThreadGoal["status"] | null;
   getRecoveryAttention: () => GoalRecoveryMachineState["attention"];
   isProviderLimitAutoResumeScheduled: (goalId: string) => boolean;
+  describeBackgroundWait: () => string | null;
+  onRefreshTick: () => void;
+  refreshIntervalMs: number;
 }
 
 function formatFooterStatusForRuntime(deps: GoalRuntimeStatusDeps): string | undefined {
@@ -21,6 +24,7 @@ function formatFooterStatusForRuntime(deps: GoalRuntimeStatusDeps): string | und
     goal,
     deps.getRecoveryAttention(),
     goal ? deps.isProviderLimitAutoResumeScheduled(goal.goalId) : false,
+    goal?.status === "active" ? deps.describeBackgroundWait() : null,
   );
 }
 
@@ -42,8 +46,12 @@ export function createGoalRuntimeStatus(deps: GoalRuntimeStatusDeps) {
           stopStatusRefresh();
           return;
         }
+        deps.onRefreshTick();
+        if (!statusContext || deps.getGoalStatus() !== "active") {
+          return;
+        }
         statusContext.ui.setStatus("codex-goal", formatFooterStatusForRuntime(deps));
-      }, 1_000);
+      }, deps.refreshIntervalMs);
       statusRefreshTimer.unref?.();
       return;
     }

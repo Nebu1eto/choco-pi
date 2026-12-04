@@ -48,7 +48,7 @@ Finish only when scope is complete, evidence is current, owned resources are cle
 
 Create a persistent goal only on an explicit goal-mode request or a workflow requirement; a goal is not a background worker and grants no authority.
 
-Treat "make a goal for X" or /goal <objective> as immediate authority to call create_goal in the same turn without a confirmation step.
+Treat "make a goal for X" as immediate authority to call create_goal in the same turn without a confirmation step. /goal <objective> creates or updates the goal itself, so never call create_goal for it.
 
 Keep task state, compaction summaries, and durable memory separate, and never persist secrets. After compaction continue from the recorded objective, decisions, exclusions, authority, revision, dirty state, pending work, evidence, blockers, and next action.
 

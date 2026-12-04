@@ -226,11 +226,13 @@ function goalMirror(payload: RuntimeValue): GoalMirror | null | undefined {
   if (!isGoalChangedPayload(payload)) return undefined;
   if (payload === null) return null;
   return {
+    goalId: payload.goalId,
     objective: payload.objective,
     status: payload.status,
-    tokenBudget: payload.tokenBudget,
-    tokensUsed: payload.usage.tokensUsed,
+    revision: payload.revision,
     activeSeconds: payload.usage.activeSeconds,
+    pauseReason: payload.pauseReason,
+    pausedBy: payload.pausedBy,
   };
 }
 
@@ -455,14 +457,17 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       goal !== null &&
       written !== undefined &&
       written !== null &&
+      goal.goalId === written.goalId &&
+      goal.revision === written.revision &&
       goal.objective === written.objective &&
       goal.status === written.status &&
-      goal.tokenBudget === written.tokenBudget;
+      goal.pauseReason === written.pauseReason &&
+      goal.pausedBy === written.pausedBy;
     if (!usageOnly) {
       appendGoal(session, goal);
       return;
     }
-    if (goal.tokensUsed === written.tokensUsed && goal.activeSeconds === written.activeSeconds) {
+    if (goal.activeSeconds === written.activeSeconds) {
       cancelGoalTimer(session);
       session.goalPending = undefined;
       return;

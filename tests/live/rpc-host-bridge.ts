@@ -139,11 +139,13 @@ const GoalSnapshotSchema = obj(
     goal: nullable(
       obj(
         {
+          goalId: str(),
           objective: str(),
-          status: oneOf(["active", "paused", "budgetLimited", "complete"]),
-          tokenBudget: nullable(num()),
-          tokensUsed: num(),
+          status: oneOf(["active", "paused", "complete"]),
+          revision: num(),
           activeSeconds: num(),
+          pauseReason: nullable(str()),
+          pausedBy: nullable(oneOf(["user", "agent", "runtime"])),
         },
         { open: true },
       ),

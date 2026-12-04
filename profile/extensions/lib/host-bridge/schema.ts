@@ -1,6 +1,7 @@
 import {
   arr,
   bool,
+  int,
   lit,
   nullable,
   obj,
@@ -100,14 +101,18 @@ export const ShellEntrySchema = obj({
 });
 export type ShellEntry = Static<typeof ShellEntrySchema>;
 
-export const GoalStatusSchema = oneOf(["active", "paused", "budgetLimited", "complete"]);
+export const GoalStatusSchema = oneOf(["active", "paused", "complete"]);
+export const GoalPausedBySchema = nullable(oneOf(["user", "agent", "runtime"]));
+const GoalRevision = int({ minimum: 1 });
 
 export const GoalMirrorSchema = obj({
+  goalId: str(),
   objective: str(),
   status: GoalStatusSchema,
-  tokenBudget: NullableNumber,
-  tokensUsed: finiteNum(),
+  revision: GoalRevision,
   activeSeconds: finiteNum(),
+  pauseReason: NullableString,
+  pausedBy: GoalPausedBySchema,
 });
 export type GoalMirror = Static<typeof GoalMirrorSchema>;
 
@@ -184,10 +189,14 @@ export const ThreadGoalSchema = obj(
     goalId: str(),
     objective: str(),
     status: GoalStatusSchema,
-    tokenBudget: NullableNumber,
-    usage: obj({ tokensUsed: finiteNum(), activeSeconds: finiteNum() }, { open: true }),
+    revision: GoalRevision,
+    usage: obj({ activeSeconds: finiteNum() }, { open: true }),
     createdAt: finiteNum(),
     updatedAt: finiteNum(),
+    pauseReason: NullableString,
+    pausedBy: GoalPausedBySchema,
+    amendedAt: NullableNumber,
+    amendedBy: nullable(oneOf(["user", "agent"])),
   },
   { open: true },
 );

@@ -1,49 +1,59 @@
 import { randomUUID } from "node:crypto";
 
-import { bool, compile, lit, nullable, obj, oneOf, str, union } from "@earendil-works/pi-schema";
+import {
+  bool,
+  compile,
+  int,
+  lit,
+  nullable,
+  obj,
+  oneOf,
+  str,
+  union,
+} from "@earendil-works/pi-schema";
 
 import { finiteNum } from "@choco-pi/shared/value-guards";
 
 import {
   CUSTOM_ENTRY_TYPE,
+  GOAL_ENTRY_VERSION,
   MAX_OBJECTIVE_CHARS,
+  type GoalAmendedBy,
   type GoalCustomEntry,
   type GoalEntrySource,
+  type GoalPause,
   type GoalResult,
   type GoalSnapshot,
   type GoalStatus,
   type GoalUsage,
-  type RuntimeUsageGoalStatus,
   type SessionEntryLike,
   type ThreadGoal,
 } from "./types.ts";
 
 const finiteNumber = finiteNum();
-const GoalStatusSchema = oneOf(["active", "paused", "budgetLimited", "complete"]);
-const RuntimeUsageGoalStatusSchema = oneOf(["active", "budgetLimited"]);
-const GoalUsageSchema = obj(
-  {
-    tokensUsed: finiteNumber,
-    activeSeconds: finiteNumber,
-  },
-  { open: true },
-);
+const entryVersion = lit(GOAL_ENTRY_VERSION);
+const GoalStatusSchema = oneOf(["active", "paused", "complete"]);
+const GoalUsageSchema = obj({ activeSeconds: finiteNumber }, { open: true });
 const ThreadGoalSchema = obj(
   {
     goalId: str(),
     objective: str(),
     status: GoalStatusSchema,
-    tokenBudget: nullable(finiteNumber),
+    revision: int({ minimum: 1 }),
     usage: GoalUsageSchema,
     createdAt: finiteNumber,
     updatedAt: finiteNumber,
+    pauseReason: nullable(str()),
+    pausedBy: nullable(oneOf(["user", "agent", "runtime"])),
+    amendedAt: nullable(finiteNumber),
+    amendedBy: nullable(oneOf(["user", "agent"])),
   },
   { open: true },
 );
 const GoalCustomEntrySchema = union([
   obj(
     {
-      version: lit(1),
+      version: entryVersion,
       kind: lit("set"),
       goal: ThreadGoalSchema,
       at: finiteNumber,
@@ -52,11 +62,11 @@ const GoalCustomEntrySchema = union([
   ),
   obj(
     {
-      version: lit(1),
+      version: entryVersion,
       kind: lit("usage"),
       source: lit("runtime"),
       goalId: str(),
-      status: RuntimeUsageGoalStatusSchema,
+      status: lit("active"),
       usage: GoalUsageSchema,
       updatedAt: finiteNumber,
       at: finiteNumber,
@@ -65,7 +75,7 @@ const GoalCustomEntrySchema = union([
   ),
   obj(
     {
-      version: lit(1),
+      version: entryVersion,
       kind: lit("clear"),
       clearedGoalId: nullable(str()),
       at: finiteNumber,
@@ -74,7 +84,7 @@ const GoalCustomEntrySchema = union([
   ),
   obj(
     {
-      version: lit(1),
+      version: entryVersion,
       kind: lit("host_overflow_cap_reset"),
       active: bool(),
       at: finiteNumber,
@@ -84,19 +94,18 @@ const GoalCustomEntrySchema = union([
 ]);
 const checkGoalCustomEntry = compile(GoalCustomEntrySchema).check;
 const checkGoalUsage = compile(GoalUsageSchema).check;
-const checkRuntimeUsageGoalStatus = compile(RuntimeUsageGoalStatusSchema).check;
 const checkThreadGoal = compile(ThreadGoalSchema).check;
 const checkGoalStatus = compile(GoalStatusSchema).check;
 
+const USER_PAUSE: GoalPause = { pausedBy: "user", reason: null };
+
 export interface ApplyUsageOptions {
   expectedGoalId?: string | null;
-  accountBudgetLimited?: boolean;
 }
 
 export interface ApplyUsageResult {
   goal: ThreadGoal | null;
   changed: boolean;
-  crossedBudget: boolean;
 }
 
 export function unixSeconds(): number {
@@ -119,11 +128,14 @@ export function goalsEquivalent(left: ThreadGoal, right: ThreadGoal): boolean {
     left.goalId === right.goalId &&
     left.objective === right.objective &&
     left.status === right.status &&
-    left.tokenBudget === right.tokenBudget &&
+    left.revision === right.revision &&
     left.createdAt === right.createdAt &&
     left.updatedAt === right.updatedAt &&
-    left.usage.tokensUsed === right.usage.tokensUsed &&
-    left.usage.activeSeconds === right.usage.activeSeconds
+    left.usage.activeSeconds === right.usage.activeSeconds &&
+    left.pauseReason === right.pauseReason &&
+    left.pausedBy === right.pausedBy &&
+    left.amendedAt === right.amendedAt &&
+    left.amendedBy === right.amendedBy
   );
 }
 
@@ -138,43 +150,19 @@ export function validateObjective(objective: string): string | null {
   return null;
 }
 
-export function validateTokenBudget(tokenBudget: number | null | undefined): string | null {
-  if (tokenBudget === null || tokenBudget === undefined) {
-    return null;
-  }
-  if (!Number.isInteger(tokenBudget) || tokenBudget <= 0) {
-    return "Token budget must be a positive integer.";
-  }
-  return null;
-}
-
-export function statusAfterBudgetLimit(
-  status: GoalStatus,
-  tokensUsed: number,
-  tokenBudget: number | null,
-): GoalStatus {
-  if (status === "active" && tokenBudget !== null && tokensUsed >= tokenBudget) {
-    return "budgetLimited";
-  }
-  return status;
-}
-
-export function createThreadGoal(
-  objective: string,
-  tokenBudget?: number | null,
-  now = unixSeconds(),
-): ThreadGoal {
+export function createThreadGoal(objective: string, now = unixSeconds()): ThreadGoal {
   return {
     goalId: randomUUID(),
     objective: objective.trim(),
     status: "active",
-    tokenBudget: tokenBudget ?? null,
-    usage: {
-      tokensUsed: 0,
-      activeSeconds: 0,
-    },
+    revision: 1,
+    usage: { activeSeconds: 0 },
     createdAt: now,
     updatedAt: now,
+    pauseReason: null,
+    pausedBy: null,
+    amendedAt: null,
+    amendedBy: null,
   };
 }
 
@@ -184,7 +172,7 @@ export function setEntry(
   at = unixSeconds(),
 ): GoalCustomEntry {
   return {
-    version: 1,
+    version: GOAL_ENTRY_VERSION,
     kind: "set",
     source,
     goal: cloneGoal(goal),
@@ -193,11 +181,11 @@ export function setEntry(
 }
 
 export function runtimeUsageEntry(goal: ThreadGoal, at = unixSeconds()): GoalCustomEntry {
-  if (!isRuntimeUsageGoalStatus(goal.status)) {
+  if (goal.status !== "active") {
     throw new Error(`Cannot persist ${goal.status} goal as runtime usage entry.`);
   }
   return {
-    version: 1,
+    version: GOAL_ENTRY_VERSION,
     kind: "usage",
     source: "runtime",
     goalId: goal.goalId,
@@ -214,7 +202,7 @@ export function clearEntry(
   at = unixSeconds(),
 ): GoalCustomEntry {
   return {
-    version: 1,
+    version: GOAL_ENTRY_VERSION,
     kind: "clear",
     source,
     clearedGoalId,
@@ -224,7 +212,7 @@ export function clearEntry(
 
 export function hostOverflowCapResetEntry(active: boolean, at = unixSeconds()): GoalCustomEntry {
   return {
-    version: 1,
+    version: GOAL_ENTRY_VERSION,
     kind: "host_overflow_cap_reset",
     active,
     at,
@@ -239,12 +227,6 @@ export function isGoalUsage(usage: SessionEntryLike["data"]): usage is GoalUsage
   return checkGoalUsage(usage);
 }
 
-export function isRuntimeUsageGoalStatus(
-  status: SessionEntryLike["data"],
-): status is RuntimeUsageGoalStatus {
-  return checkRuntimeUsageGoalStatus(status);
-}
-
 export function isThreadGoal(goal: SessionEntryLike["data"]): goal is ThreadGoal {
   return checkThreadGoal(goal);
 }
@@ -257,20 +239,10 @@ function canApplyRuntimeUsageEntry(
   goal: ThreadGoal | null,
   entry: Extract<GoalCustomEntry, { kind: "usage" }>,
 ): goal is ThreadGoal {
-  if (!goal || goal.goalId !== entry.goalId) {
+  if (!goal || goal.goalId !== entry.goalId || goal.status !== "active") {
     return false;
   }
-  if (!isRuntimeUsageGoalStatus(goal.status)) {
-    return false;
-  }
-  if (goal.status === "budgetLimited" && entry.status === "active") {
-    return false;
-  }
-  return (
-    entry.updatedAt >= goal.updatedAt &&
-    entry.usage.tokensUsed >= goal.usage.tokensUsed &&
-    entry.usage.activeSeconds >= goal.usage.activeSeconds
-  );
+  return entry.updatedAt >= goal.updatedAt && entry.usage.activeSeconds >= goal.usage.activeSeconds;
 }
 
 export function reconstructGoal(entries: Iterable<SessionEntryLike>): GoalSnapshot {
@@ -292,7 +264,6 @@ export function reconstructGoal(entries: Iterable<SessionEntryLike>): GoalSnapsh
         continue;
       }
       goal = cloneGoal(goal);
-      goal.status = entry.data.status;
       goal.usage = cloneUsage(entry.data.usage);
       goal.updatedAt = entry.data.updatedAt;
     }
@@ -324,16 +295,12 @@ export function reconstructHostOverflowCapNeedsUserReset(
   return needsReset;
 }
 
-export function createGoal(
-  current: ThreadGoal | null,
-  objective: string,
-  tokenBudget?: number | null,
-): GoalResult {
+export function createGoal(current: ThreadGoal | null, objective: string): GoalResult {
   if (current && current.status !== "complete") {
     return {
       ok: false,
       message:
-        "cannot create a new goal because this thread already has a non-complete goal; use update_goal to mark it complete, /goal clear, or /goal <objective> to replace it",
+        "cannot create a new goal because this session already has a non-complete goal; call update_goal with objective and user_request only if the user explicitly asked to change it",
       goal: current,
     };
   }
@@ -343,39 +310,55 @@ export function createGoal(
     return { ok: false, message: objectiveError, goal: null };
   }
 
-  const budgetError = validateTokenBudget(tokenBudget);
-  if (budgetError) {
-    return { ok: false, message: budgetError, goal: null };
-  }
-
-  const goal = createThreadGoal(objective, tokenBudget);
   return {
     ok: true,
     message: "Goal created.",
-    goal,
+    goal: createThreadGoal(objective),
   };
 }
 
-export function replaceGoal(objective: string, tokenBudget?: number | null): GoalResult {
+export function amendGoalObjective(
+  current: ThreadGoal | null,
+  objective: string,
+  amendedBy: GoalAmendedBy,
+  now = unixSeconds(),
+): GoalResult {
+  if (!current) {
+    return { ok: false, message: "No goal exists.", goal: null };
+  }
+  if (current.status === "complete") {
+    return {
+      ok: false,
+      message: "Completed goals are terminal; set a new goal instead of amending it.",
+      goal: current,
+    };
+  }
+
   const objectiveError = validateObjective(objective);
   if (objectiveError) {
-    return { ok: false, message: objectiveError, goal: null };
+    return { ok: false, message: objectiveError, goal: current };
   }
 
-  const budgetError = validateTokenBudget(tokenBudget);
-  if (budgetError) {
-    return { ok: false, message: budgetError, goal: null };
+  const goal = cloneGoal(current);
+  goal.objective = objective.trim();
+  goal.revision = current.revision + 1;
+  goal.amendedAt = now;
+  goal.amendedBy = amendedBy;
+  goal.updatedAt = Math.max(now, current.updatedAt);
+  if (current.status === "paused" && amendedBy === "user") {
+    goal.status = "active";
+    goal.pauseReason = null;
+    goal.pausedBy = null;
+    return { ok: true, message: "Goal objective updated and resumed.", goal };
   }
-
-  const goal = createThreadGoal(objective, tokenBudget);
-  return {
-    ok: true,
-    message: "Goal set.",
-    goal,
-  };
+  return { ok: true, message: "Goal objective updated.", goal };
 }
 
-export function updateGoalStatus(current: ThreadGoal | null, status: GoalStatus): GoalResult {
+export function updateGoalStatus(
+  current: ThreadGoal | null,
+  status: GoalStatus,
+  pause: GoalPause = USER_PAUSE,
+): GoalResult {
   if (!current) {
     return {
       ok: false,
@@ -395,19 +378,8 @@ export function updateGoalStatus(current: ThreadGoal | null, status: GoalStatus)
     return {
       ok: false,
       message:
-        "Completed goals are terminal; use /goal <objective> to replace or /goal clear before changing status.",
+        "Completed goals are terminal; use /goal <objective> to start a new goal or /goal clear before changing status.",
       goal: current,
-    };
-  }
-
-  if (status === "complete") {
-    const goal = cloneGoal(current);
-    goal.status = "complete";
-    goal.updatedAt = unixSeconds();
-    return {
-      ok: true,
-      message: "Goal marked complete.",
-      goal,
     };
   }
 
@@ -428,12 +400,15 @@ export function updateGoalStatus(current: ThreadGoal | null, status: GoalStatus)
   }
 
   const goal = cloneGoal(current);
-  if (current.status === "budgetLimited" && (status === "active" || status === "paused")) {
-    goal.status = "budgetLimited";
+  goal.status = status;
+  goal.updatedAt = Math.max(unixSeconds(), current.updatedAt);
+  if (status === "paused") {
+    goal.pausedBy = pause.pausedBy;
+    goal.pauseReason = pause.reason;
   } else {
-    goal.status = statusAfterBudgetLimit(status, goal.usage.tokensUsed, goal.tokenBudget);
+    goal.pausedBy = null;
+    goal.pauseReason = null;
   }
-  goal.updatedAt = unixSeconds();
 
   return {
     ok: true,
@@ -444,12 +419,11 @@ export function updateGoalStatus(current: ThreadGoal | null, status: GoalStatus)
 
 export function applyUsage(
   current: ThreadGoal | null,
-  tokensDelta: number,
   activeSecondsDelta: number,
   options: ApplyUsageOptions = {},
 ): ApplyUsageResult {
-  if (!current) {
-    return { goal: current, changed: false, crossedBudget: false };
+  if (!current || current.status !== "active") {
+    return { goal: current, changed: false };
   }
 
   if (
@@ -457,36 +431,18 @@ export function applyUsage(
     options.expectedGoalId !== null &&
     current.goalId !== options.expectedGoalId
   ) {
-    return { goal: current, changed: false, crossedBudget: false };
+    return { goal: current, changed: false };
   }
 
-  const canAccount =
-    current.status === "active" ||
-    (options.accountBudgetLimited === true && current.status === "budgetLimited");
-  if (!canAccount) {
-    return { goal: current, changed: false, crossedBudget: false };
-  }
-
-  const tokens = Math.max(0, Math.trunc(tokensDelta));
   const seconds = Math.max(0, Math.trunc(activeSecondsDelta));
-  if (tokens === 0 && seconds === 0) {
-    return { goal: current, changed: false, crossedBudget: false };
+  if (seconds === 0) {
+    return { goal: current, changed: false };
   }
 
   const goal = cloneGoal(current);
-  const wasUnderBudget = goal.tokenBudget === null || goal.usage.tokensUsed < goal.tokenBudget;
-  goal.usage.tokensUsed += tokens;
   goal.usage.activeSeconds += seconds;
-  goal.status = statusAfterBudgetLimit(goal.status, goal.usage.tokensUsed, goal.tokenBudget);
-  goal.updatedAt = unixSeconds();
-
-  const crossedBudget =
-    current.status === "active" &&
-    wasUnderBudget &&
-    goal.tokenBudget !== null &&
-    goal.usage.tokensUsed >= goal.tokenBudget;
-
-  return { goal, changed: true, crossedBudget };
+  goal.updatedAt = Math.max(unixSeconds(), current.updatedAt);
+  return { goal, changed: true };
 }
 
 export function goalWithLiveUsage(

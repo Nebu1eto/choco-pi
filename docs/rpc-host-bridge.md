@@ -58,7 +58,10 @@ and RPC without `CHOCO_PI_HOST`:
 - `choco-pi:host-bridge/subagent`: lifecycle transitions, agent metadata,
   transcript `outputFile`, and current live IDs.
 - `choco-pi:host-bridge/shell`: process transitions and current live IDs.
-- `choco-pi:host-bridge/goal`: the current goal, or `goal: null` when cleared.
+- `choco-pi:host-bridge/goal`: the current goal (`goalId`, `objective`, `status`
+  of `active`, `paused`, or `complete`, `revision`, `activeSeconds`,
+  `pauseReason`, and `pausedBy` of `user`, `agent`, `runtime`, or null), or
+  `goal: null` when cleared. Goals carry no token budget or token usage.
 - `choco-pi:host-bridge/workflow`: workflow creation, completion, or cancellation.
 
 Their schema is frozen in §6.4 of the [integration design](waku-integration.md).

@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { GoalPersistence } from "./goal-persistence.ts";
 import type { StatusContext } from "./goal-runtime-status.ts";
 import {
+  ABORTED_PAUSE_REASON,
   applyGoalTransitionEffects,
   planGoalTransition,
   reloadGoalRuntimeEffects,
@@ -46,7 +47,7 @@ export interface GoalStateController {
   getGoal: () => ThreadGoal | null;
   isCurrentActiveGoalId: (goalId: string) => boolean;
   maybeFlushRuntimePersistence: GoalPersistence["maybeFlushRuntimePersistence"];
-  pauseForAbort: (ctx: ExtensionContext) => void;
+  pauseForAbort: (ctx: ExtensionContext, reason?: string) => void;
   pauseForRecovery: (ctx: ExtensionContext, recoveryReason: string) => void;
   persistHostOverflowUserReset: (needsReset: boolean) => void;
   reloadFromSession: (ctx: SessionReloadContext) => void;
@@ -156,13 +157,13 @@ export function createGoalStateController(deps: GoalStateControllerDeps) {
     deps.refreshUi(ctx);
   };
 
-  const pauseForAbort = (ctx: ExtensionContext): void => {
+  const pauseForAbort = (ctx: ExtensionContext, reason = ABORTED_PAUSE_REASON): void => {
     const goal = getGoal();
     if (!goal || goal.status !== "active") {
       return;
     }
 
-    applyGoalTransition({ kind: "abort_pause" }, ctx);
+    applyGoalTransition({ kind: "abort_pause", reason }, ctx);
   };
 
   const pauseForRecovery = (ctx: ExtensionContext, recoveryReason: string): void => {

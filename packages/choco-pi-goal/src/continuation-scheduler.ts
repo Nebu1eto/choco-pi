@@ -1,6 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { compactContinuationPrompt, continuationGoalIdFromPrompt } from "./prompts.ts";
+import {
+  compactContinuationPrompt,
+  compactionContextPrompt,
+  continuationGoalIdFromPrompt,
+} from "./prompts.ts";
 import {
   recoveryPhaseBlocksContinuation,
   type GoalRecoveryMachineState,
@@ -17,6 +21,7 @@ interface ContinuationSchedulerDeps {
   staleQueuedWorkGuard: StaleQueuedWorkGuard;
   getCurrentTurnIndex: () => number | null;
   getAgentRunSequence: () => number;
+  isBackgroundBusy: () => boolean;
 }
 
 interface PostCompactContinuationOptions {
@@ -31,6 +36,8 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
   let continuationScheduledDelayMs: number | null = null;
   let continuationTimer: ReturnType<typeof setTimeout> | null = null;
   let postCompactContinuationTimer: ReturnType<typeof setTimeout> | null = null;
+  let compactionContextGoalId: string | null = null;
+  let compactionContextTimer: ReturnType<typeof setTimeout> | null = null;
   let passthroughContinuationInput: { text: string; turnIndex: number | null } | null = null;
 
   const clearContinuationTimer = (): void => {
@@ -48,6 +55,14 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
     }
     clearTimeout(postCompactContinuationTimer);
     postCompactContinuationTimer = null;
+  };
+
+  const clearCompactionContext = (): void => {
+    compactionContextGoalId = null;
+    if (compactionContextTimer) {
+      clearTimeout(compactionContextTimer);
+      compactionContextTimer = null;
+    }
   };
 
   const clearContinuationState = (): void => {
@@ -116,6 +131,9 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
 
   const sendContinuation = (goalToContinue: ThreadGoal): void => {
     continuationQueuedFor = goalToContinue.goalId;
+    if (compactionContextGoalId === goalToContinue.goalId) {
+      clearCompactionContext();
+    }
     deps.pi.sendMessage(
       {
         customType: CUSTOM_ENTRY_TYPE,
@@ -134,7 +152,8 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
       goal.status === "active" &&
       continuationQueuedFor !== goal.goalId &&
       !hasPendingRecoveryAttention() &&
-      !recoveryPhaseBlocksContinuation(deps.getRecoveryState().phase),
+      !recoveryPhaseBlocksContinuation(deps.getRecoveryState().phase) &&
+      !deps.isBackgroundBusy(),
     );
   };
 
@@ -201,7 +220,8 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
       goal.status === "active" &&
       continuationQueuedFor !== goal.goalId &&
       !hasPendingRecoveryAttention() &&
-      (prepareContinuation || !recoveryPhaseBlocksContinuation(deps.getRecoveryState().phase)),
+      (prepareContinuation || !recoveryPhaseBlocksContinuation(deps.getRecoveryState().phase)) &&
+      !deps.isBackgroundBusy(),
     );
   };
 
@@ -243,8 +263,66 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
     postCompactContinuationTimer.unref?.();
   };
 
+  const scheduleCompactionContextFlush = (ctx: ExtensionContext, delayMs: number): void => {
+    if (compactionContextTimer) {
+      clearTimeout(compactionContextTimer);
+    }
+    compactionContextTimer = setTimeout(() => {
+      compactionContextTimer = null;
+      flushCompactionContext(ctx);
+    }, delayMs);
+    compactionContextTimer.unref?.();
+  };
+
+  const flushCompactionContext = (ctx: ExtensionContext): void => {
+    const goalId = compactionContextGoalId;
+    if (goalId === null) {
+      return;
+    }
+    const goal = deps.getGoal();
+    if (!goal || goal.status !== "active" || goal.goalId !== goalId) {
+      clearCompactionContext();
+      return;
+    }
+    if (!ctx.isIdle()) {
+      scheduleCompactionContextFlush(ctx, CONTINUATION_RETRY_MS);
+      return;
+    }
+    if (!ctx.hasPendingMessages() && canPlanContinuationFor(goal)) {
+      clearContinuationTimer();
+      sendContinuation(goal);
+      return;
+    }
+    clearCompactionContext();
+    deps.pi.sendMessage(
+      {
+        customType: CUSTOM_ENTRY_TYPE,
+        content: compactionContextPrompt(goal, {
+          backgroundWorkOutstanding: deps.isBackgroundBusy(),
+        }),
+        display: false,
+        details: { kind: "compaction_context", goalId: goal.goalId },
+      },
+      { deliverAs: "steer" },
+    );
+  };
+
+  const requestCompactionContext = (
+    ctx: ExtensionContext,
+    options: { deferUntilIdle: boolean },
+  ): void => {
+    const goal = deps.getGoal();
+    if (!goal || goal.status !== "active") {
+      clearCompactionContext();
+      return;
+    }
+    compactionContextGoalId = goal.goalId;
+    scheduleCompactionContextFlush(ctx, options.deferUntilIdle ? CONTINUATION_RETRY_MS : 0);
+  };
+
   return {
     bindPassthroughContinuationInputToTurn,
+    clearCompactionContext,
     clearContinuationState,
     clearContinuationStateFor,
     clearContinuationTimer,
@@ -256,5 +334,6 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
     maybeContinueAfterCurrentEvent,
     maybeContinueAfterPostCompactFallback,
     notePassthroughContinuationInput,
+    requestCompactionContext,
   };
 }

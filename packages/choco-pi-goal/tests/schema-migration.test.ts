@@ -15,62 +15,74 @@ import {
   isGoalCustomEntry,
   isGoalStatus,
   isGoalUsage,
-  isRuntimeUsageGoalStatus,
   isThreadGoal,
+  reconstructGoal,
 } from "../src/state.ts";
 import { registerGoalTools, type ToolHost } from "../src/tools.ts";
-import { CUSTOM_ENTRY_TYPE } from "../src/types.ts";
+import { CUSTOM_ENTRY_TYPE, type SessionEntryLike } from "../src/types.ts";
 import { classifyViaSeam, USAGE_LIMIT_POLICY_SYMBOL } from "../src/usage-limit-seam.ts";
 
 const goalFixture = {
   goalId: "g1",
   objective: "ship",
   status: "active",
-  tokenBudget: null,
-  usage: { tokensUsed: 1, activeSeconds: 2 },
+  revision: 1,
+  usage: { activeSeconds: 2 },
   createdAt: 1,
   updatedAt: 2,
+  pauseReason: null,
+  pausedBy: null,
+  amendedAt: null,
+  amendedBy: null,
 };
 
 test("goal status validators accept members and reject others", () => {
-  assert.equal(isGoalStatus("budgetLimited"), true);
+  assert.equal(isGoalStatus("paused"), true);
+  assert.equal(isGoalStatus("budgetLimited"), false);
   assert.equal(isGoalStatus("done"), false);
   assert.equal(isGoalStatus(undefined), false);
-  assert.equal(isRuntimeUsageGoalStatus("active"), true);
-  assert.equal(isRuntimeUsageGoalStatus("paused"), false);
 });
 
 test("goal usage and thread goal stay open, require fields and reject non-finite numbers", () => {
-  assert.equal(isGoalUsage({ tokensUsed: 1, activeSeconds: 2, extra: true }), true);
-  assert.equal(isGoalUsage({ tokensUsed: 1 }), false);
-  assert.equal(isGoalUsage({ tokensUsed: Number.NaN, activeSeconds: 2 }), false);
-  assert.equal(isGoalUsage({ tokensUsed: Number.POSITIVE_INFINITY, activeSeconds: 2 }), false);
+  assert.equal(isGoalUsage({ activeSeconds: 2, extra: true }), true);
+  assert.equal(isGoalUsage({}), false);
+  assert.equal(isGoalUsage({ activeSeconds: Number.NaN }), false);
+  assert.equal(isGoalUsage({ activeSeconds: Number.POSITIVE_INFINITY }), false);
   assert.equal(isGoalUsage([]), false);
   assert.equal(isGoalUsage(null), false);
 
   assert.equal(isThreadGoal(goalFixture), true);
   assert.equal(isThreadGoal({ ...goalFixture, unknownKey: 1 }), true);
-  assert.equal(isThreadGoal({ ...goalFixture, tokenBudget: 5 }), true);
-  assert.equal(isThreadGoal({ ...goalFixture, tokenBudget: "5" }), false);
-  assert.equal(isThreadGoal({ ...goalFixture, tokenBudget: undefined }), false);
+  assert.equal(
+    isThreadGoal({ ...goalFixture, status: "paused", pausedBy: "agent", pauseReason: "x" }),
+    true,
+  );
+  assert.equal(isThreadGoal({ ...goalFixture, amendedBy: "user", amendedAt: 3 }), true);
+  assert.equal(isThreadGoal({ ...goalFixture, revision: 0 }), false);
+  assert.equal(isThreadGoal({ ...goalFixture, revision: 1.5 }), false);
+  assert.equal(isThreadGoal({ ...goalFixture, pausedBy: "someone" }), false);
+  assert.equal(isThreadGoal({ ...goalFixture, amendedBy: "runtime" }), false);
+  assert.equal(isThreadGoal({ ...goalFixture, pauseReason: undefined }), false);
+  assert.equal(isThreadGoal({ ...goalFixture, status: "budgetLimited" }), false);
   assert.equal(isThreadGoal({ ...goalFixture, status: "nope" }), false);
   assert.equal(isThreadGoal({ ...goalFixture, createdAt: Number.NaN }), false);
 });
 
 test("goal custom entries validate each variant, stay open and reject mismatches", () => {
-  assert.equal(isGoalCustomEntry({ version: 1, kind: "set", goal: goalFixture, at: 3 }), true);
+  assert.equal(isGoalCustomEntry({ version: 2, kind: "set", goal: goalFixture, at: 3 }), true);
+  assert.equal(isGoalCustomEntry({ version: 1, kind: "set", goal: goalFixture, at: 3 }), false);
   assert.equal(
-    isGoalCustomEntry({ version: 1, kind: "set", goal: goalFixture, at: 3, extra: "x" }),
+    isGoalCustomEntry({ version: 2, kind: "set", goal: goalFixture, at: 3, extra: "x" }),
     true,
   );
   assert.equal(
     isGoalCustomEntry({
-      version: 1,
+      version: 2,
       kind: "usage",
       source: "runtime",
       goalId: "g1",
-      status: "budgetLimited",
-      usage: { tokensUsed: 1, activeSeconds: 2 },
+      status: "active",
+      usage: { activeSeconds: 2 },
       updatedAt: 2,
       at: 3,
     }),
@@ -78,32 +90,72 @@ test("goal custom entries validate each variant, stay open and reject mismatches
   );
   assert.equal(
     isGoalCustomEntry({
-      version: 1,
+      version: 2,
       kind: "usage",
       source: "runtime",
       goalId: "g1",
       status: "paused",
-      usage: { tokensUsed: 1, activeSeconds: 2 },
+      usage: { activeSeconds: 2 },
       updatedAt: 2,
       at: 3,
     }),
     false,
   );
-  assert.equal(isGoalCustomEntry({ version: 1, kind: "clear", clearedGoalId: null, at: 3 }), true);
-  assert.equal(isGoalCustomEntry({ version: 1, kind: "clear", clearedGoalId: "g1", at: 3 }), true);
-  assert.equal(isGoalCustomEntry({ version: 1, kind: "clear", clearedGoalId: 1, at: 3 }), false);
+  assert.equal(isGoalCustomEntry({ version: 2, kind: "clear", clearedGoalId: null, at: 3 }), true);
+  assert.equal(isGoalCustomEntry({ version: 2, kind: "clear", clearedGoalId: "g1", at: 3 }), true);
+  assert.equal(isGoalCustomEntry({ version: 2, kind: "clear", clearedGoalId: 1, at: 3 }), false);
   assert.equal(
-    isGoalCustomEntry({ version: 1, kind: "host_overflow_cap_reset", active: true, at: 3 }),
+    isGoalCustomEntry({ version: 2, kind: "host_overflow_cap_reset", active: true, at: 3 }),
     true,
   );
   assert.equal(
-    isGoalCustomEntry({ version: 1, kind: "host_overflow_cap_reset", active: "yes", at: 3 }),
+    isGoalCustomEntry({ version: 2, kind: "host_overflow_cap_reset", active: "yes", at: 3 }),
     false,
   );
-  assert.equal(isGoalCustomEntry({ version: 2, kind: "clear", clearedGoalId: null, at: 3 }), false);
+  assert.equal(isGoalCustomEntry({ version: 1, kind: "clear", clearedGoalId: null, at: 3 }), false);
   assert.equal(isGoalCustomEntry({ kind: "clear", clearedGoalId: null, at: 3 }), false);
   assert.equal(isGoalCustomEntry(undefined), false);
   assert.equal(isGoalCustomEntry("set"), false);
+});
+
+test("reconstruction ignores version-1 goal entries and replays version-2 entries", () => {
+  const legacyGoal = {
+    goalId: "legacy",
+    objective: "old",
+    status: "active",
+    tokenBudget: null,
+    usage: { tokensUsed: 10, activeSeconds: 5 },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const custom = (data: SessionEntryLike["data"]): SessionEntryLike => ({
+    type: "custom",
+    customType: CUSTOM_ENTRY_TYPE,
+    data,
+  });
+  assert.equal(
+    reconstructGoal([custom({ version: 1, kind: "set", source: "tool", goal: legacyGoal, at: 1 })])
+      .goal,
+    null,
+  );
+
+  const replayed = reconstructGoal([
+    custom({ version: 2, kind: "set", source: "tool", goal: goalFixture, at: 3 }),
+    custom({ version: 1, kind: "clear", source: "command", clearedGoalId: "g1", at: 4 }),
+    custom({
+      version: 2,
+      kind: "usage",
+      source: "runtime",
+      goalId: "g1",
+      status: "active",
+      usage: { activeSeconds: 9 },
+      updatedAt: 5,
+      at: 5,
+    }),
+  ]).goal;
+  assert.equal(replayed?.goalId, "g1");
+  assert.equal(replayed?.usage.activeSeconds, 9);
+  assert.equal(replayed?.updatedAt, 5);
 });
 
 test("queued goal message guards keep openness, strings and finite timestamps", () => {
@@ -298,6 +350,8 @@ function captureTools(): CapturedTool[] {
     getGoal: () => null,
     setGoal: () => {},
     completeGoal: () => ({ ok: false, goal: null, message: "none" }),
+    pauseGoalForAgent: () => ({ ok: false, goal: null, message: "none" }),
+    amendObjectiveForAgent: () => ({ ok: false, goal: null, message: "none" }),
   };
   registerGoalTools(
     {
@@ -317,20 +371,20 @@ test("tool parameter schemas keep names, requiredness, enum and openness", () =>
 
   const create = byName.get("create_goal");
   assert.ok(create?.properties);
-  assert.deepEqual(Object.keys(create.properties), [
-    "objective",
-    "token_budget",
-    "replace_existing",
-  ]);
+  assert.deepEqual(Object.keys(create.properties), ["objective"]);
   assert.deepEqual(create.required, ["objective"]);
   assert.notEqual(create.additionalProperties, false);
-  assert.equal(create.properties.token_budget?.type, "integer");
-  assert.equal(create.properties.token_budget?.minimum, 1);
 
   const update = byName.get("update_goal");
   assert.ok(update?.properties);
-  assert.deepEqual(update.required, ["status"]);
-  assert.deepEqual(update.properties.status?.enum, ["complete"]);
+  assert.deepEqual(Object.keys(update.properties), [
+    "status",
+    "reason",
+    "objective",
+    "user_request",
+  ]);
+  assert.deepEqual(update.required ?? [], []);
+  assert.deepEqual(update.properties.status?.enum, ["complete", "paused"]);
   assert.notEqual(update.additionalProperties, false);
 
   const empty = byName.get("get_goal");

@@ -71,22 +71,33 @@ export function getContextWindow(ctx: ExtensionContext): number {
   return safeContextWindow(ctx.model?.contextWindow);
 }
 
-export const STATUS_INSPECTION_ONLY_CONTINUATION_REASON =
-  "continuation only re-inspected goal status with no actionable progress";
+export const NO_ACTION_CONTINUATION_PAUSE_REASON = "continuation produced no actions";
+export const NO_ACTION_CONTINUATION_RUN_LIMIT = 2;
 
 export function isGoalStatusInspectionToolName(name: string): boolean {
   return name === "get_goal" || name.endsWith("__get_goal");
 }
 
-export function isStatusInspectionOnlyToolRun(toolNames: readonly string[]): boolean {
-  return toolNames.length > 0 && toolNames.every(isGoalStatusInspectionToolName);
+export function isNoActionToolRun(toolNames: readonly string[]): boolean {
+  return toolNames.every(isGoalStatusInspectionToolName);
 }
 
-export function shouldPauseStatusInspectionOnlyContinuation(
+export function isNoActionContinuationRun(
   fromContinuation: boolean,
   toolNames: readonly string[],
 ): boolean {
-  return fromContinuation && isStatusInspectionOnlyToolRun(toolNames);
+  return fromContinuation && isNoActionToolRun(toolNames);
+}
+
+export function reachesNoActionContinuationLimit(
+  priorNoActionRuns: number,
+  fromContinuation: boolean,
+  toolNames: readonly string[],
+): boolean {
+  return (
+    isNoActionContinuationRun(fromContinuation, toolNames) &&
+    priorNoActionRuns + 1 >= NO_ACTION_CONTINUATION_RUN_LIMIT
+  );
 }
 
 export function recordAssistantContextOverflow(

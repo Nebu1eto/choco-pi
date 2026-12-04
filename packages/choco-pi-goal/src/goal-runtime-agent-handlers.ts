@@ -4,14 +4,15 @@ import type {
   ExtensionHandler,
 } from "@earendil-works/pi-coding-agent";
 
-import { assistantTurnTokens, isAbortedAssistantMessage } from "./goal-accounting.ts";
+import { isAbortedAssistantMessage } from "./goal-accounting.ts";
 import { isErrorAssistantMessage } from "./recovery.ts";
 import {
   handleAgentErrorMessage,
+  isNoActionContinuationRun,
+  NO_ACTION_CONTINUATION_PAUSE_REASON,
+  NO_ACTION_CONTINUATION_RUN_LIMIT,
   recordAssistantContextOverflow,
   runStaleQueuedWorkPlan,
-  shouldPauseStatusInspectionOnlyContinuation,
-  STATUS_INSPECTION_ONLY_CONTINUATION_REASON,
 } from "./goal-runtime-event-utils.ts";
 import type { GoalRuntimeAgentHandlerContext } from "./goal-runtime-event-handler-types.ts";
 
@@ -19,14 +20,24 @@ export function createAgentEventHandlers(deps: GoalRuntimeAgentHandlerContext) {
   const { runtimeState, stateController, continuation, goalAccounting, resetErrorRecovery } = deps;
 
   return {
-    onAgentStart: (async () => {
+    onAgentStart: (async (_event, ctx) => {
       runtimeState.agentRunSequence += 1;
+      runtimeState.agentRunning = true;
       runtimeState.agentRunFromContinuation = false;
       runtimeState.agentRunToolNames = [];
+      goalAccounting.syncAccounting(ctx);
     }) satisfies ExtensionHandler<AgentStartEvent>,
 
     onAgentEnd: (async (event, ctx) => {
+      runtimeState.agentRunning = false;
       continuation.clearPassthroughContinuationInput();
+      const noActionRun = isNoActionContinuationRun(
+        runtimeState.agentRunFromContinuation,
+        runtimeState.agentRunToolNames,
+      );
+      if (!noActionRun) {
+        runtimeState.noActionContinuationRuns = 0;
+      }
       if (
         runStaleQueuedWorkPlan(
           runtimeState.staleQueuedWorkGuard.planAgentEnd(event.messages),
@@ -34,14 +45,12 @@ export function createAgentEventHandlers(deps: GoalRuntimeAgentHandlerContext) {
           deps,
         )
       ) {
+        goalAccounting.syncAccounting(ctx);
         return;
       }
 
       const abortedMessages = event.messages.filter(isAbortedAssistantMessage);
-      const abortedTurnTokens = abortedMessages.reduce((sum, message) => {
-        return sum + assistantTurnTokens(message);
-      }, 0);
-      goalAccounting.accountProgress(ctx, false, abortedTurnTokens, true);
+      goalAccounting.syncAccounting(ctx);
       stateController.flushGoalPersistence("runtime");
       if (abortedMessages.length > 0) {
         stateController.pauseForAbort(ctx);
@@ -62,14 +71,13 @@ export function createAgentEventHandlers(deps: GoalRuntimeAgentHandlerContext) {
       if (lastAssistant && recordAssistantContextOverflow(lastAssistant, ctx, deps)) {
         return;
       }
-      if (
-        shouldPauseStatusInspectionOnlyContinuation(
-          runtimeState.agentRunFromContinuation,
-          runtimeState.agentRunToolNames,
-        )
-      ) {
-        stateController.pauseForRecovery(ctx, STATUS_INSPECTION_ONLY_CONTINUATION_REASON);
-        return;
+      if (noActionRun) {
+        runtimeState.noActionContinuationRuns += 1;
+        if (runtimeState.noActionContinuationRuns >= NO_ACTION_CONTINUATION_RUN_LIMIT) {
+          runtimeState.noActionContinuationRuns = 0;
+          stateController.pauseForAbort(ctx, NO_ACTION_CONTINUATION_PAUSE_REASON);
+          return;
+        }
       }
       resetErrorRecovery();
       continuation.maybeContinue(ctx);

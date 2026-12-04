@@ -6,41 +6,9 @@ import { createGoal, applyUsage } from "../src/state.ts";
 import { safeContextWindow } from "../src/goal-runtime-event-utils.ts";
 import { createSessionEventHandlers } from "../src/goal-runtime-session-handlers.ts";
 import type { GoalRuntimeSessionHandlerContext } from "../src/goal-runtime-event-handler-types.ts";
+import { createGoalUserInputRecord } from "../src/goal-user-input-record.ts";
 import { createGoalRecoveryMachine } from "../src/recovery-machine.ts";
 import { createStaleQueuedWorkGuard } from "../src/stale-queued-work-guard.ts";
-
-test("an omitted budget remains unbounded across a context-window worth of usage", () => {
-  const contextWindow = 128_000;
-  const created = createGoal(null, "Keep working until complete");
-
-  assert.equal(created.ok, true);
-  const goal = created.goal;
-  assert.ok(goal);
-  assert.equal(goal.tokenBudget, null);
-
-  const accounted = applyUsage(goal, contextWindow, 10);
-  const accountedGoal = accounted.goal;
-  assert.ok(accountedGoal);
-  assert.equal(accountedGoal.status, "active");
-  assert.equal(accountedGoal.usage.tokensUsed, contextWindow);
-});
-
-test("an explicit token budget remains a cumulative cap", () => {
-  const created = createGoal(null, "Stop at the requested cap", 1_000);
-  const goal = created.goal;
-  assert.ok(goal);
-
-  const first = applyUsage(goal, 600, 1);
-  const firstGoal = first.goal;
-  assert.ok(firstGoal);
-  const second = applyUsage(firstGoal, 400, 1);
-
-  const secondGoal = second.goal;
-  assert.ok(secondGoal);
-  assert.equal(secondGoal.status, "budgetLimited");
-  assert.equal(secondGoal.usage.tokensUsed, 1_000);
-  assert.equal(second.crossedBudget, true);
-});
 
 test("context-window detection uses only a safe active-model bound", () => {
   assert.equal(safeContextWindow(200_000), 200_000);
@@ -48,15 +16,15 @@ test("context-window detection uses only a safe active-model bound", () => {
   assert.equal(safeContextWindow(-1), 0);
 });
 
-test("compaction keeps the active goal and accounting and re-enables continuation", async () => {
+test("compaction keeps the active goal and its time usage and requests goal context", async () => {
   const created = createGoal(null, "Continue after compaction");
   const createdGoal = created.goal;
   assert.ok(createdGoal);
-  const goal = applyUsage(createdGoal, 128_000, 12).goal;
+  const goal = applyUsage(createdGoal, 12).goal;
   assert.ok(goal);
 
   const cleared: string[] = [];
-  let continuationChecks = 0;
+  const contextRequests: boolean[] = [];
   let postCompactFallbacks = 0;
   let compactCalls = 0;
   const recoveryState = createGoalRecoveryMachine();
@@ -66,6 +34,7 @@ test("compaction keeps the active goal and accounting and re-enables continuatio
       agentRunSequence: 7,
       recoveryState,
       staleQueuedWorkGuard: createStaleQueuedWorkGuard(),
+      userInputs: createGoalUserInputRecord(),
     },
     stateController: {
       getGoal: () => goal,
@@ -77,9 +46,10 @@ test("compaction keeps the active goal and accounting and re-enables continuatio
     },
     continuation: {
       clearContinuationStateFor: (goalId: string) => cleared.push(goalId),
-      maybeContinueAfterCurrentEvent: () => {
-        continuationChecks += 1;
+      requestCompactionContext: (_ctx: ExtensionContext, options: { deferUntilIdle: boolean }) => {
+        contextRequests.push(options.deferUntilIdle);
       },
+      clearCompactionContext: () => {},
       maybeContinueAfterPostCompactFallback: () => {
         postCompactFallbacks += 1;
       },
@@ -91,6 +61,7 @@ test("compaction keeps the active goal and accounting and re-enables continuatio
     goalAccounting: {
       accountProgress: () => {},
       beginAccounting: () => {},
+      syncAccounting: () => {},
     },
     recoveryRuntime: {
       onSessionCompact: () => {
@@ -107,20 +78,18 @@ test("compaction keeps the active goal and accounting and re-enables continuatio
   } satisfies GoalRuntimeSessionHandlerContext;
   const handlers = createSessionEventHandlers(deps);
 
-  // SAFETY: The compact handler does not read the context in this idle-recovery fixture.
-  const ctx = {} as ExtensionContext;
-  // SAFETY: The compact handler reads only willRetry from the event.
-  const withoutRetry = { willRetry: false } as SessionCompactEvent;
-  // SAFETY: The compact handler reads only willRetry from the event.
-  const withRetry = { willRetry: true } as SessionCompactEvent;
+  const ctx: ExtensionContext = Object.assign(Object.create(null), {});
+  const withoutRetry: SessionCompactEvent = Object.assign(Object.create(null), {
+    willRetry: false,
+  });
+  const withRetry: SessionCompactEvent = Object.assign(Object.create(null), { willRetry: true });
   await handlers.onSessionCompact(withoutRetry, ctx);
   await handlers.onSessionCompact(withRetry, ctx);
 
   assert.deepEqual(cleared, [goal.goalId, goal.goalId]);
-  assert.equal(continuationChecks, 1);
+  assert.deepEqual(contextRequests, [false, true]);
   assert.equal(postCompactFallbacks, 1);
   assert.equal(compactCalls, 2);
   assert.equal(goal.status, "active");
-  assert.equal(goal.tokenBudget, null);
-  assert.equal(goal.usage.tokensUsed, 128_000);
+  assert.equal(goal.usage.activeSeconds, 12);
 });

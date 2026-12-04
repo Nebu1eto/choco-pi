@@ -4,16 +4,12 @@ import type {
   TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
 
-import {
-  assistantTurnTokens,
-  isAbortedAssistantMessage,
-  isToolUseAssistantMessage,
-} from "./goal-accounting.ts";
+import { isAbortedAssistantMessage, isToolUseAssistantMessage } from "./goal-accounting.ts";
 import { isAssistantContextOverflow, isErrorAssistantMessage } from "./recovery.ts";
 import {
   getContextWindow,
+  reachesNoActionContinuationLimit,
   runStaleQueuedWorkPlan,
-  shouldPauseStatusInspectionOnlyContinuation,
 } from "./goal-runtime-event-utils.ts";
 import type {
   GoalRuntimeTurnHandlerContext,
@@ -41,7 +37,7 @@ export function createTurnEventHandlers(deps: GoalRuntimeTurnHandlerContext) {
       }
 
       runtimeState.agentRunToolNames.push(event.toolName);
-      goalAccounting.accountProgress(ctx, true, 0, true);
+      goalAccounting.accountProgress(ctx);
       stateController.maybeFlushRuntimePersistence("runtime");
     }) satisfies ExtensionHandler<ToolExecutionEndEvent>,
 
@@ -56,8 +52,7 @@ export function createTurnEventHandlers(deps: GoalRuntimeTurnHandlerContext) {
         return;
       }
 
-      const completedTurnTokens = assistantTurnTokens(event.message);
-      goalAccounting.accountProgress(ctx, true, completedTurnTokens);
+      goalAccounting.accountProgress(ctx);
       stateController.flushGoalPersistence("runtime");
       if (isAbortedAssistantMessage(event.message)) {
         stateController.pauseForAbort(ctx);
@@ -70,7 +65,8 @@ export function createTurnEventHandlers(deps: GoalRuntimeTurnHandlerContext) {
         stateController.beginOverflowRecovery(ctx);
         return;
       }
-      const suppressContinuation = shouldPauseStatusInspectionOnlyContinuation(
+      const suppressContinuation = reachesNoActionContinuationLimit(
+        runtimeState.noActionContinuationRuns,
         runtimeState.agentRunFromContinuation,
         runtimeState.agentRunToolNames,
       );

@@ -1,28 +1,22 @@
 import { formatRecoveryAttention, type RecoveryAttention } from "./recovery.ts";
-import type { GoalStatus, ThreadGoal } from "./types.ts";
-
-const COMPACT_TOKEN_UNITS = [
-  { suffix: "T", value: 1_000_000_000_000 },
-  { suffix: "B", value: 1_000_000_000 },
-  { suffix: "M", value: 1_000_000 },
-  { suffix: "K", value: 1_000 },
-] as const;
+import type { GoalAmendedBy, GoalPausedBy, GoalStatus, ThreadGoal } from "./types.ts";
 
 export interface GoalToolRecord {
-  goalId: string;
+  goal_id: string;
   objective: string;
   status: GoalStatus;
-  tokenBudget: number | null;
-  tokensUsed: number;
-  timeUsedSeconds: number;
-  createdAt: number;
-  updatedAt: number;
+  revision: number;
+  time_used_seconds: number;
+  pause_reason: string | null;
+  paused_by: GoalPausedBy | null;
+  created_at: number;
+  updated_at: number;
+  amended_at: number | null;
+  amended_by: GoalAmendedBy | null;
 }
 
 export interface GoalToolResponse {
   goal: GoalToolRecord | null;
-  remainingTokens: number | null;
-  completionBudgetReport: string | null;
 }
 
 export function formatDuration(seconds: number): string {
@@ -44,61 +38,22 @@ export function formatDuration(seconds: number): string {
   return `${remainingSeconds}s`;
 }
 
-export function formatInteger(value: number): string {
-  return Math.max(0, Math.trunc(value)).toLocaleString("en-US");
-}
-
-export function formatCompactTokenValue(value: number): string {
-  const normalized = Math.max(0, Math.trunc(value));
-  if (normalized < 100_000) {
-    return formatInteger(normalized);
-  }
-
-  const unit = COMPACT_TOKEN_UNITS.find((candidate) => normalized >= candidate.value);
-  if (!unit) {
-    return formatInteger(normalized);
-  }
-
-  const scaled = normalized / unit.value;
-  const fractionDigits = scaled < 10 ? 2 : scaled < 100 ? 1 : 0;
-  const compact = scaled.toLocaleString("en-US", {
-    maximumFractionDigits: fractionDigits,
-    minimumFractionDigits: 0,
-  });
-  return `${compact}${unit.suffix}`;
-}
-
-export function formatTokenValue(value: number): string {
-  const exact = formatInteger(value);
-  const compact = formatCompactTokenValue(value);
-  if (compact === exact) {
-    return exact;
-  }
-  return `${compact} (${exact})`;
-}
-
-export function formatBudget(goal: ThreadGoal): string {
-  if (goal.tokenBudget === null) {
-    return `${formatTokenValue(goal.usage.tokensUsed)} tokens`;
-  }
-  return `${formatTokenValue(goal.usage.tokensUsed)}/${formatTokenValue(goal.tokenBudget)} tokens`;
-}
-
-function statusLabel(status: GoalStatus): string {
-  return status === "budgetLimited" ? "limited by budget" : status;
-}
-
 function commandHint(status: GoalStatus): string {
   if (status === "active") {
-    return "/goal copy, /goal pause, /goal clear";
+    return "/goal <objective> to amend, /goal pause, /goal copy, /goal clear";
   }
   if (status === "paused") {
-    return "/goal copy, /goal resume, /goal clear";
+    return "/goal resume, /goal <objective> to amend and resume, /goal copy, /goal clear";
   }
-  if (status === "complete") {
-    return "/goal copy, /goal <objective> to replace, /goal clear";
+  return "/goal <objective> to start a new goal, /goal copy, /goal clear";
+}
+
+function pauseDescription(goal: ThreadGoal): string | null {
+  if (goal.status !== "paused" || goal.pausedBy === null) {
+    return null;
   }
-  return "/goal copy, /goal clear";
+  const by = `by ${goal.pausedBy}`;
+  return goal.pauseReason ? `${by}: ${goal.pauseReason}` : by;
 }
 
 export function formatGoalSummary(goal: ThreadGoal | null): string {
@@ -106,42 +61,33 @@ export function formatGoalSummary(goal: ThreadGoal | null): string {
     return ["Usage: /goal <objective>", "No goal is currently set."].join("\n");
   }
 
+  const pause = pauseDescription(goal);
   const lines = [
-    `Status: ${statusLabel(goal.status)}`,
+    pause ? `Status: paused ${pause}` : `Status: ${goal.status}`,
     `Objective: ${goal.objective}`,
+    `Revision: ${goal.revision}${goal.amendedBy ? ` (last amended by ${goal.amendedBy})` : ""}`,
     `Time used: ${formatDuration(goal.usage.activeSeconds)}`,
-    `Tokens used: ${formatTokenValue(goal.usage.tokensUsed)}`,
+    `Hint: ${commandHint(goal.status)}`,
   ];
-
-  if (goal.tokenBudget !== null) {
-    lines.push(`Token budget: ${formatTokenValue(goal.tokenBudget)}`);
-  }
-
-  lines.push(`Hint: ${commandHint(goal.status)}`);
   return lines.join("\n");
 }
 
-function compactBudgetUsage(goal: ThreadGoal): string {
-  if (goal.tokenBudget === null) {
-    return `${formatCompactTokenValue(goal.usage.tokensUsed)} tokens`;
+function pausedFooterStatus(goal: ThreadGoal): string {
+  const reason = goal.pauseReason ? `: ${goal.pauseReason}` : "";
+  if (goal.pausedBy === "agent") {
+    return `Goal paused by agent${reason} (reply or /goal resume)`;
   }
-  return `${formatCompactTokenValue(goal.usage.tokensUsed)} / ${formatCompactTokenValue(goal.tokenBudget)}`;
+  return `Goal paused${reason} (/goal resume)`;
 }
 
 export function formatFooterStatus(
   goal: ThreadGoal | null,
   recoveryAttention: RecoveryAttention | null = null,
   providerLimitAutoResumeScheduled = false,
+  waitingOn: string | null = null,
 ): string | undefined {
   if (!goal) {
     return undefined;
-  }
-
-  if (goal.status === "budgetLimited") {
-    if (goal.tokenBudget !== null) {
-      return `Goal unmet (${compactBudgetUsage(goal)} tokens)`;
-    }
-    return "Goal abandoned";
   }
 
   if (goal.status === "paused" && providerLimitAutoResumeScheduled) {
@@ -154,8 +100,8 @@ export function formatFooterStatus(
   }
 
   if (goal.status === "active") {
-    if (goal.tokenBudget !== null) {
-      return `Pursuing goal (${compactBudgetUsage(goal)})`;
+    if (waitingOn !== null) {
+      return `Goal waiting on ${waitingOn}`;
     }
     if (goal.usage.activeSeconds > 0) {
       return `Pursuing goal (${formatDuration(goal.usage.activeSeconds)})`;
@@ -164,12 +110,9 @@ export function formatFooterStatus(
   }
 
   if (goal.status === "paused") {
-    return "Goal paused (/goal resume)";
+    return pausedFooterStatus(goal);
   }
 
-  if (goal.tokenBudget !== null) {
-    return `Goal achieved (${formatCompactTokenValue(goal.usage.tokensUsed)} tokens)`;
-  }
   if (goal.usage.activeSeconds > 0) {
     return `Goal achieved (${formatDuration(goal.usage.activeSeconds)})`;
   }
@@ -178,86 +121,24 @@ export function formatFooterStatus(
 
 export function toToolGoal(goal: ThreadGoal): GoalToolRecord {
   return {
-    goalId: goal.goalId,
+    goal_id: goal.goalId,
     objective: goal.objective,
     status: goal.status,
-    tokenBudget: goal.tokenBudget,
-    tokensUsed: goal.usage.tokensUsed,
-    timeUsedSeconds: goal.usage.activeSeconds,
-    createdAt: goal.createdAt,
-    updatedAt: goal.updatedAt,
+    revision: goal.revision,
+    time_used_seconds: goal.usage.activeSeconds,
+    pause_reason: goal.pauseReason,
+    paused_by: goal.pausedBy,
+    created_at: goal.createdAt,
+    updated_at: goal.updatedAt,
+    amended_at: goal.amendedAt,
+    amended_by: goal.amendedBy,
   };
 }
 
-export function remainingTokens(goal: ThreadGoal | null): number | null {
-  if (!goal || goal.tokenBudget === null) {
-    return null;
-  }
-  return Math.max(0, goal.tokenBudget - goal.usage.tokensUsed);
+export function goalToolResponse(goal: ThreadGoal | null): GoalToolResponse {
+  return { goal: goal ? toToolGoal(goal) : null };
 }
 
-export function completionBudgetReport(goal: ThreadGoal | null): string | null {
-  if (!goal || goal.status !== "complete") {
-    return null;
-  }
-  if (goal.tokenBudget === null && goal.usage.activeSeconds <= 0) {
-    return null;
-  }
-
-  const parts: string[] = [];
-  if (goal.usage.activeSeconds > 0) {
-    parts.push(`time used: ${formatDuration(goal.usage.activeSeconds)}.`);
-  }
-  if (goal.tokenBudget !== null) {
-    parts.push(
-      `tokens used: ${formatInteger(goal.usage.tokensUsed)} of ${formatInteger(goal.tokenBudget)}.`,
-    );
-  } else if (goal.usage.tokensUsed > 0) {
-    parts.push(`tokens used: ${formatInteger(goal.usage.tokensUsed)}.`);
-  }
-
-  return `Goal achieved. Report final budget usage to the user: ${parts.join(" ")}`;
-}
-
-export function goalToolResponse(
-  goal: ThreadGoal | null,
-  includeCompletionBudgetReport = false,
-): GoalToolResponse {
-  return {
-    goal: goal ? toToolGoal(goal) : null,
-    remainingTokens: remainingTokens(goal),
-    completionBudgetReport: includeCompletionBudgetReport ? completionBudgetReport(goal) : null,
-  };
-}
-
-export type ToolGoalStatus = "active" | "paused" | "budget_limited" | "complete";
-
-export function toolGoalStatus(status: GoalStatus): ToolGoalStatus {
-  return status === "budgetLimited" ? "budget_limited" : status;
-}
-
-export function toToolText(goal: ThreadGoal | null, includeCompletionBudgetReport = false): string {
-  const response = goalToolResponse(goal, includeCompletionBudgetReport);
-  const record = response.goal;
-  return JSON.stringify(
-    {
-      goal:
-        record === null
-          ? null
-          : {
-              goal_id: record.goalId,
-              objective: record.objective,
-              status: toolGoalStatus(record.status),
-              token_budget: record.tokenBudget,
-              tokens_used: record.tokensUsed,
-              time_used_seconds: record.timeUsedSeconds,
-              created_at: record.createdAt,
-              updated_at: record.updatedAt,
-            },
-      remaining_tokens: response.remainingTokens,
-      completion_budget_report: response.completionBudgetReport,
-    },
-    null,
-    2,
-  );
+export function toToolText(goal: ThreadGoal | null): string {
+  return JSON.stringify(goalToolResponse(goal), null, 2);
 }

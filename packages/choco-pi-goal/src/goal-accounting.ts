@@ -1,46 +1,24 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-
-import { budgetLimitPrompt } from "./prompts.ts";
+import type { StatusContext } from "./goal-runtime-status.ts";
 import { applyUsage } from "./state.ts";
-import { CUSTOM_ENTRY_TYPE, type ThreadGoal } from "./types.ts";
+import type { ThreadGoal } from "./types.ts";
 
 export interface AccountingState {
   activeGoalId: string | null;
   lastAccountedAt: number | null;
-  budgetWarningSentFor: string | null;
-}
-
-export interface AssistantUsage {
-  input: number;
-  output: number;
+  carriedMs: number;
 }
 
 export interface AssistantTurnMessage {
   role: string;
   stopReason?: string;
-  usage?: AssistantUsage;
 }
 
 export function createAccountingState(): AccountingState {
   return {
     activeGoalId: null,
     lastAccountedAt: null,
-    budgetWarningSentFor: null,
+    carriedMs: 0,
   };
-}
-
-function usageChannelTokens(value: number): number {
-  if (!Number.isFinite(value)) {
-    return 0;
-  }
-  return Math.max(0, Math.trunc(value));
-}
-
-export function assistantTurnTokens(message: AssistantTurnMessage): number {
-  if (message.role !== "assistant" || !message.usage) {
-    return 0;
-  }
-  return usageChannelTokens(message.usage.input) + usageChannelTokens(message.usage.output);
 }
 
 export function isAbortedAssistantMessage(message: AssistantTurnMessage): boolean {
@@ -54,8 +32,9 @@ export function isToolUseAssistantMessage(message: AssistantTurnMessage): boolea
 interface GoalAccountingDeps {
   getGoal: () => ThreadGoal | null;
   getAccounting: () => AccountingState;
-  applyRuntimeAccountingTransition: (ctx: ExtensionContext, nextGoal: ThreadGoal) => void;
-  sendMessage: ExtensionAPI["sendMessage"];
+  shouldAccrue: () => boolean;
+  now: () => number;
+  applyRuntimeAccountingTransition: (ctx: StatusContext, nextGoal: ThreadGoal) => void;
 }
 
 export function createGoalAccounting(deps: GoalAccountingDeps) {
@@ -63,74 +42,72 @@ export function createGoalAccounting(deps: GoalAccountingDeps) {
     const accounting = deps.getAccounting();
     accounting.activeGoalId = null;
     accounting.lastAccountedAt = null;
+    accounting.carriedMs = 0;
   };
 
   const beginAccounting = (): void => {
     const goal = deps.getGoal();
     const accounting = deps.getAccounting();
     if (!goal || goal.status !== "active") {
-      accounting.activeGoalId = null;
-      accounting.lastAccountedAt = null;
+      clearActiveAccounting();
       return;
     }
 
-    accounting.activeGoalId = goal.goalId;
-    accounting.lastAccountedAt = Date.now();
+    if (accounting.activeGoalId !== goal.goalId) {
+      clearActiveAccounting();
+      accounting.activeGoalId = goal.goalId;
+    }
+    const now = deps.now();
+    if (!deps.shouldAccrue()) {
+      if (accounting.lastAccountedAt !== null) {
+        accounting.carriedMs = Math.min(999, Math.max(0, now - accounting.lastAccountedAt));
+      }
+      accounting.lastAccountedAt = null;
+      return;
+    }
+    if (accounting.lastAccountedAt !== null) {
+      return;
+    }
+    accounting.lastAccountedAt = now - accounting.carriedMs;
+    accounting.carriedMs = 0;
   };
 
-  const accountProgress = (
-    ctx: ExtensionContext,
-    allowBudgetSteering: boolean,
-    completedTurnTokens = 0,
-    accountBudgetLimited = false,
-  ): void => {
+  const accountProgress = (ctx: StatusContext): void => {
     const goal = deps.getGoal();
     const accounting = deps.getAccounting();
-    const canAccount =
-      goal?.status === "active" || (accountBudgetLimited && goal?.status === "budgetLimited");
-    if (!goal || accounting.activeGoalId !== goal.goalId || !canAccount) {
+    if (
+      !goal ||
+      accounting.activeGoalId !== goal.goalId ||
+      goal.status !== "active" ||
+      accounting.lastAccountedAt === null
+    ) {
       beginAccounting();
       return;
     }
 
-    const now = Date.now();
-    const elapsed =
-      accounting.lastAccountedAt === null
-        ? 0
-        : Math.floor((now - accounting.lastAccountedAt) / 1000);
-    accounting.lastAccountedAt = now;
+    const elapsed = Math.floor((deps.now() - accounting.lastAccountedAt) / 1000);
+    if (elapsed <= 0) {
+      return;
+    }
+    accounting.lastAccountedAt += elapsed * 1000;
 
-    const result = applyUsage(goal, completedTurnTokens, elapsed, {
-      expectedGoalId: accounting.activeGoalId,
-      accountBudgetLimited,
-    });
+    const result = applyUsage(goal, elapsed, { expectedGoalId: accounting.activeGoalId });
     if (!result.changed || !result.goal) {
       return;
     }
 
     deps.applyRuntimeAccountingTransition(ctx, result.goal);
+  };
 
-    if (
-      allowBudgetSteering &&
-      result.crossedBudget &&
-      accounting.budgetWarningSentFor !== result.goal.goalId
-    ) {
-      accounting.budgetWarningSentFor = result.goal.goalId;
-      deps.sendMessage(
-        {
-          customType: CUSTOM_ENTRY_TYPE,
-          content: budgetLimitPrompt(result.goal),
-          display: false,
-          details: { kind: "budget_limit", goalId: result.goal.goalId },
-        },
-        { triggerTurn: true, deliverAs: "steer" },
-      );
-    }
+  const syncAccounting = (ctx: StatusContext): void => {
+    accountProgress(ctx);
+    beginAccounting();
   };
 
   return {
     clearActiveAccounting,
     beginAccounting,
     accountProgress,
+    syncAccounting,
   };
 }

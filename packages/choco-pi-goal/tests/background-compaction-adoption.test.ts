@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { getCoordinator } from "../../choco-pi-compaction/src/background/registry.ts";
 import type { TextSummarizer } from "../../choco-pi-compaction/src/background/text-backend.ts";
@@ -18,6 +18,7 @@ import {
 } from "../../choco-pi-compaction/tests/host-boundary-fixture.ts";
 import type { GoalRuntimeSessionHandlerContext } from "../src/goal-runtime-event-handler-types.ts";
 import { createSessionEventHandlers } from "../src/goal-runtime-session-handlers.ts";
+import { createGoalUserInputRecord } from "../src/goal-user-input-record.ts";
 import { createGoalRecoveryMachine } from "../src/recovery-machine.ts";
 import { createStaleQueuedWorkGuard } from "../src/stale-queued-work-guard.ts";
 import { createGoal } from "../src/state.ts";
@@ -90,6 +91,7 @@ function goalExtension(probe: GoalProbe) {
       agentRunSequence: 0,
       recoveryState: createGoalRecoveryMachine(),
       staleQueuedWorkGuard: createStaleQueuedWorkGuard(),
+      userInputs: createGoalUserInputRecord(),
     },
     stateController: {
       getGoal: () => goal,
@@ -101,16 +103,21 @@ function goalExtension(probe: GoalProbe) {
     },
     continuation: {
       clearContinuationStateFor: () => {},
-      maybeContinueAfterCurrentEvent: () => {
-        probe.continuations += 1;
+      requestCompactionContext: (_ctx: ExtensionContext, options: { deferUntilIdle: boolean }) => {
+        if (!options.deferUntilIdle) probe.continuations += 1;
       },
+      clearCompactionContext: () => {},
       maybeContinueAfterPostCompactFallback: () => {},
       clearContinuationTimer: () => {},
       clearPostCompactContinuationFallback: () => {},
       clearPassthroughContinuationInput: () => {},
       maybeContinue: () => {},
     },
-    goalAccounting: { accountProgress: () => {}, beginAccounting: () => {} },
+    goalAccounting: {
+      accountProgress: () => {},
+      beginAccounting: () => {},
+      syncAccounting: () => {},
+    },
     recoveryRuntime: {
       onSessionCompact: () => {
         probe.compactions += 1;

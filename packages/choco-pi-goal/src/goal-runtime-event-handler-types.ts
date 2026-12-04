@@ -56,6 +56,7 @@ export interface ProviderLimitAutoResumePort {
 
 export interface GoalRuntimeContinuationPort {
   bindPassthroughContinuationInputToTurn: (turnIndex: number) => void;
+  clearCompactionContext: () => void;
   clearContinuationState: () => void;
   clearContinuationStateFor: (goalId: string) => void;
   clearContinuationTimer: () => void;
@@ -74,16 +75,13 @@ export interface GoalRuntimeContinuationPort {
     },
   ) => void;
   notePassthroughContinuationInput: (input: string) => void;
+  requestCompactionContext: (ctx: ExtensionContext, options: { deferUntilIdle: boolean }) => void;
 }
 
 export interface GoalAccountingPort {
-  accountProgress: (
-    ctx: ExtensionContext,
-    includeActiveElapsed: boolean,
-    completedTurnTokens: number,
-    forceFlush?: boolean,
-  ) => void;
+  accountProgress: (ctx: ExtensionContext) => void;
   beginAccounting: () => void;
+  syncAccounting: (ctx: ExtensionContext) => void;
 }
 
 export interface RecoveryRuntimePort {
@@ -107,11 +105,15 @@ export interface StaleQueuedWorkEffectContext {
 export interface GoalRuntimeInputContextHandlerContext extends StaleQueuedWorkEffectContext {
   runtimeState: Pick<
     GoalRuntimeState,
-    "agentRunFromContinuation" | "currentTurnIndex" | "staleQueuedWorkGuard"
+    | "agentRunFromContinuation"
+    | "currentTurnIndex"
+    | "noActionContinuationRuns"
+    | "staleQueuedWorkGuard"
+    | "userInputs"
   >;
   stateController: Pick<
     GoalStateController,
-    "getGoal" | "isCurrentActiveGoalId" | "persistHostOverflowUserReset"
+    "getGoal" | "isCurrentActiveGoalId" | "persistHostOverflowUserReset" | "resumePausedGoal"
   >;
   continuation: GoalRuntimeContinuationPort;
   recoveryRuntime: Pick<RecoveryRuntimePort, "onUserInput">;
@@ -121,7 +123,11 @@ export interface GoalRuntimeInputContextHandlerContext extends StaleQueuedWorkEf
 export interface GoalRuntimeTurnHandlerContext extends StaleQueuedWorkEffectContext {
   runtimeState: Pick<
     GoalRuntimeState,
-    "agentRunFromContinuation" | "agentRunToolNames" | "currentTurnIndex" | "staleQueuedWorkGuard"
+    | "agentRunFromContinuation"
+    | "agentRunToolNames"
+    | "currentTurnIndex"
+    | "noActionContinuationRuns"
+    | "staleQueuedWorkGuard"
   >;
   stateController: Pick<
     GoalStateController,
@@ -138,17 +144,22 @@ export interface GoalRuntimeTurnHandlerContext extends StaleQueuedWorkEffectCont
 export interface GoalRuntimeAgentHandlerContext extends StaleQueuedWorkEffectContext {
   runtimeState: Pick<
     GoalRuntimeState,
-    "agentRunFromContinuation" | "agentRunSequence" | "agentRunToolNames" | "staleQueuedWorkGuard"
+    | "agentRunFromContinuation"
+    | "agentRunning"
+    | "agentRunSequence"
+    | "agentRunToolNames"
+    | "noActionContinuationRuns"
+    | "staleQueuedWorkGuard"
   >;
   stateController: Pick<
     GoalStateController,
-    "beginOverflowRecovery" | "flushGoalPersistence" | "pauseForAbort" | "pauseForRecovery"
+    "beginOverflowRecovery" | "flushGoalPersistence" | "pauseForAbort"
   >;
   continuation: Pick<
     GoalRuntimeContinuationPort,
     "clearPassthroughContinuationInput" | "maybeContinue"
   >;
-  goalAccounting: Pick<GoalAccountingPort, "accountProgress">;
+  goalAccounting: Pick<GoalAccountingPort, "syncAccounting">;
   recoveryRuntime: Pick<
     RecoveryRuntimePort,
     "handlePersistentAssistantError" | "handleSilentContextOverflow"
@@ -159,7 +170,11 @@ export interface GoalRuntimeAgentHandlerContext extends StaleQueuedWorkEffectCon
 export interface GoalRuntimeSessionHandlerContext extends StaleQueuedWorkEffectContext {
   runtimeState: Pick<
     GoalRuntimeState,
-    "agentRunSequence" | "currentTurnIndex" | "recoveryState" | "staleQueuedWorkGuard"
+    | "agentRunSequence"
+    | "currentTurnIndex"
+    | "recoveryState"
+    | "staleQueuedWorkGuard"
+    | "userInputs"
   >;
   stateController: Pick<
     GoalStateController,
@@ -167,13 +182,14 @@ export interface GoalRuntimeSessionHandlerContext extends StaleQueuedWorkEffectC
   >;
   continuation: Pick<
     GoalRuntimeContinuationPort,
+    | "clearCompactionContext"
     | "clearContinuationStateFor"
     | "clearContinuationTimer"
     | "clearPostCompactContinuationFallback"
     | "clearPassthroughContinuationInput"
     | "maybeContinue"
-    | "maybeContinueAfterCurrentEvent"
     | "maybeContinueAfterPostCompactFallback"
+    | "requestCompactionContext"
   >;
   goalAccounting: GoalAccountingPort;
   recoveryRuntime: Pick<RecoveryRuntimePort, "onSessionCompact">;

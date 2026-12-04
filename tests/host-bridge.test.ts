@@ -139,10 +139,14 @@ function threadGoal(status = "active") {
     goalId: "g1",
     objective: "ship",
     status,
-    tokenBudget: 1000,
-    usage: { tokensUsed: 10, activeSeconds: 4 },
+    revision: 1,
+    usage: { activeSeconds: 4 },
     createdAt: 1,
     updatedAt: 2,
+    pauseReason: null,
+    pausedBy: null,
+    amendedAt: null,
+    amendedBy: null,
   };
 }
 
@@ -386,11 +390,13 @@ const validEntries = {
     schema: 1,
     at: 1,
     goal: {
+      goalId: "g1",
       objective: "o",
       status: "active",
-      tokenBudget: null,
-      tokensUsed: 0,
+      revision: 1,
       activeSeconds: 0,
+      pauseReason: null,
+      pausedBy: null,
     },
   },
   workflow: {
@@ -539,7 +545,7 @@ describe("host-bridge schema (§6.4, frozen)", () => {
       [
         "goal mirror",
         GoalMirrorSchema,
-        ["objective", "status", "tokenBudget", "tokensUsed", "activeSeconds"],
+        ["goalId", "objective", "status", "revision", "activeSeconds", "pauseReason", "pausedBy"],
       ],
       ["workflow entry", WorkflowEntrySchema, ["schema", "at", "event", "workflow"]],
       ["progress frame", ProgressFrameSchema, ["schema", "at", "subagents", "shells"]],
@@ -733,16 +739,20 @@ describe("host-bridge durable entries", () => {
     pi.emit("goal:changed", threadGoal());
     pi.emit("goal:changed", null);
     pi.emit("goal:changed", { objective: "bad" });
+    pi.emit("goal:changed", { ...threadGoal("budgetLimited") });
+    pi.emit("goal:changed", { ...threadGoal(), revision: 0 });
     const goals = pi.ofType(GOAL_ENTRY_TYPE);
     assert.equal(goals.length, 2);
     assert.ok(goals.every((entry) => isGoalEntry(entry)));
     assert.ok(isGoalEntry(goals[0]));
     assert.deepEqual(goals[0].goal, {
+      goalId: "g1",
       objective: "ship",
       status: "active",
-      tokenBudget: 1000,
-      tokensUsed: 10,
+      revision: 1,
       activeSeconds: 4,
+      pauseReason: null,
+      pausedBy: null,
     });
     assert.ok(isGoalEntry(goals[1]));
     assert.equal(goals[1].goal, null);
@@ -751,16 +761,16 @@ describe("host-bridge durable entries", () => {
   it("coalesces usage-only goal updates and writes material changes at once", () => {
     const { pi, clock } = createBridge();
     pi.start(fakeContext("root"));
-    const usage = (tokensUsed: number, status = "active") => ({
+    const usage = (activeSeconds: number, status = "active") => ({
       ...threadGoal(status),
-      usage: { tokensUsed, activeSeconds: tokensUsed },
+      usage: { activeSeconds },
     });
-    const tokens = () =>
+    const seconds = () =>
       pi
         .ofType(GOAL_ENTRY_TYPE)
         .map((entry) =>
           isGoalEntry(entry) && entry.goal !== null
-            ? [entry.goal.status, entry.goal.tokensUsed]
+            ? [entry.goal.status, entry.goal.activeSeconds]
             : null,
         );
 
@@ -768,11 +778,11 @@ describe("host-bridge durable entries", () => {
     pi.emit("goal:changed", usage(10));
     pi.emit("goal:changed", usage(20));
     pi.emit("goal:changed", usage(30));
-    assert.deepEqual(tokens(), [["active", 10]], "usage waits for the interval");
+    assert.deepEqual(seconds(), [["active", 10]], "usage waits for the interval");
 
     clock.advance(GOAL_USAGE_INTERVAL_MS);
     assert.deepEqual(
-      tokens(),
+      seconds(),
       [
         ["active", 10],
         ["active", 30],
@@ -783,7 +793,7 @@ describe("host-bridge durable entries", () => {
     pi.emit("goal:changed", usage(40));
     pi.emit("goal:changed", usage(50, "complete"));
     assert.deepEqual(
-      tokens(),
+      seconds(),
       [
         ["active", 10],
         ["active", 30],
@@ -792,7 +802,47 @@ describe("host-bridge durable entries", () => {
       "a status change is written at once and supersedes pending usage",
     );
     clock.advance(GOAL_USAGE_INTERVAL_MS);
-    assert.equal(tokens().length, 3);
+    assert.equal(seconds().length, 3);
+    assert.equal(clock.timers.size, 0);
+  });
+
+  it("writes goal identity, revision, and pause changes without coalescing", () => {
+    const { pi, clock } = createBridge();
+    pi.start(fakeContext("root"));
+    const goal = threadGoal();
+    pi.emit("goal:changed", goal);
+    pi.emit("goal:changed", { ...goal, revision: 2, usage: { activeSeconds: 5 } });
+    pi.emit("goal:changed", {
+      ...goal,
+      revision: 2,
+      status: "paused",
+      pauseReason: "blocked",
+      pausedBy: "agent",
+      usage: { activeSeconds: 6 },
+    });
+    pi.emit("goal:changed", {
+      ...goal,
+      revision: 2,
+      status: "paused",
+      pauseReason: "stopped",
+      pausedBy: "runtime",
+      usage: { activeSeconds: 6 },
+    });
+    pi.emit("goal:changed", { ...goal, goalId: "g2", usage: { activeSeconds: 0 } });
+    const written = pi
+      .ofType(GOAL_ENTRY_TYPE)
+      .map((entry) =>
+        isGoalEntry(entry) && entry.goal !== null
+          ? [entry.goal.goalId, entry.goal.revision, entry.goal.status, entry.goal.pausedBy]
+          : null,
+      );
+    assert.deepEqual(written, [
+      ["g1", 1, "active", null],
+      ["g1", 2, "active", null],
+      ["g1", 2, "paused", "agent"],
+      ["g1", 2, "paused", "runtime"],
+      ["g2", 1, "active", null],
+    ]);
     assert.equal(clock.timers.size, 0);
   });
 
@@ -802,12 +852,12 @@ describe("host-bridge durable entries", () => {
     pi.emit("goal:changed", threadGoal());
     pi.emit("goal:changed", {
       ...threadGoal(),
-      usage: { tokensUsed: 99, activeSeconds: 9 },
+      usage: { activeSeconds: 9 },
     });
     pi.shutdown();
     const last = pi.ofType(GOAL_ENTRY_TYPE).at(-1);
     assert.ok(isGoalEntry(last) && last.goal !== null);
-    assert.equal(last.goal.tokensUsed, 99);
+    assert.equal(last.goal.activeSeconds, 9);
     assert.equal(clock.timers.size, 0);
   });
 

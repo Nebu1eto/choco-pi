@@ -104,13 +104,18 @@ export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContex
       schedulePostCompactContinuationFallback(ctx, {
         clearHostOverflowRecovery: wasRecoveringFromHostOverflow,
       });
+      continuation.requestCompactionContext(ctx, { deferUntilIdle: true });
       return;
     }
-    if (!recoveryPhaseBlocksContinuation(runtimeState.recoveryState.phase)) {
-      continuation.maybeContinueAfterCurrentEvent(ctx);
-    } else if (wasRecoveringFromHostOverflow) {
+    if (
+      recoveryPhaseBlocksContinuation(runtimeState.recoveryState.phase) &&
+      wasRecoveringFromHostOverflow
+    ) {
       schedulePostCompactContinuationFallback(ctx, { clearHostOverflowRecovery: true });
+      continuation.requestCompactionContext(ctx, { deferUntilIdle: true });
+      return;
     }
+    continuation.requestCompactionContext(ctx, { deferUntilIdle: false });
   };
 
   let adoptionSubscription: { readonly sessionId: string; readonly stop: () => void } | undefined;
@@ -153,7 +158,9 @@ export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContex
       const isCurrent = (): boolean => generation === sessionGeneration;
       startAdoptionRelay(ctx);
       continuation.clearPostCompactContinuationFallback();
+      continuation.clearCompactionContext();
       deps.providerLimitAutoResume.clear();
+      runtimeState.userInputs.clear();
       stateController.reloadFromSession(ctx);
       goalAccounting.beginAccounting();
       if (await confirmPausedGoalResume(deps, event, ctx, isCurrent)) return;
@@ -163,7 +170,9 @@ export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContex
 
     onSessionTree: (async (_event, ctx) => {
       continuation.clearPostCompactContinuationFallback();
+      continuation.clearCompactionContext();
       deps.providerLimitAutoResume.clear();
+      runtimeState.userInputs.clear();
       stateController.reloadFromSession(ctx);
       goalAccounting.beginAccounting();
       continuation.maybeContinue(ctx);
@@ -180,7 +189,7 @@ export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContex
         return;
       }
 
-      goalAccounting.accountProgress(ctx, false, 0, true);
+      goalAccounting.accountProgress(ctx);
       stateController.flushGoalPersistence("runtime");
     }) satisfies ExtensionHandler<SessionBeforeCompactEvent>,
 
@@ -193,6 +202,7 @@ export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContex
       sessionGeneration++;
       stopAdoptionRelay();
       continuation.clearPostCompactContinuationFallback();
+      continuation.clearCompactionContext();
       deps.providerLimitAutoResume.clear();
       continuation.clearPassthroughContinuationInput();
       continuation.clearContinuationTimer();
@@ -202,7 +212,7 @@ export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContex
         deps,
       );
 
-      goalAccounting.accountProgress(ctx, false, 0, true);
+      goalAccounting.accountProgress(ctx);
       stateController.flushGoalPersistence("runtime");
       if (hasPendingRecoveryAttention(deps)) {
         pauseForPendingRecoveryShutdown(ctx, deps);

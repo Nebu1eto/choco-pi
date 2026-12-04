@@ -29,6 +29,7 @@ function goalHost(): CommandHost {
     getGoal: () => goal,
     setGoal: () => {},
     clearGoal: () => {},
+    amendGoalObjective: () => ({ ok: false, message: "unused", goal }),
     cancelProviderLimitAutoResume: () => {},
     getGoalStartTurnStrategy: () => "userFollowUp",
     resumeGoalWithContinuation: () => ({ ok: true, message: "resumed", goal }),
@@ -51,6 +52,7 @@ function commandFixture(copyResult: Promise<ClipboardCopyResult>) {
     registerCommand(_name, options) {
       handler = options.handler;
     },
+    sendMessage() {},
     sendUserMessage() {},
   };
 
@@ -84,6 +86,7 @@ test("copy completion does not access a command context after session shutdown",
         setStatus() {},
       };
     },
+    isIdle: () => true,
   } satisfies GoalCommandContext;
 
   fixture.emit("session_start");
@@ -129,6 +132,7 @@ test("copy reports success and failure while its session remains current", async
           },
           setStatus() {},
         },
+        isIdle: () => true,
       } satisfies GoalCommandContext;
 
       fixture.emit("session_start");

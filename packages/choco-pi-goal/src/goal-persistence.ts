@@ -1,14 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { RUNTIME_PERSIST_INTERVAL_MS } from "./runtime-config.ts";
-import {
-  clearEntry,
-  cloneGoal,
-  goalsEquivalent,
-  isRuntimeUsageGoalStatus,
-  runtimeUsageEntry,
-  setEntry,
-} from "./state.ts";
+import { clearEntry, cloneGoal, goalsEquivalent, runtimeUsageEntry, setEntry } from "./state.ts";
 import { CUSTOM_ENTRY_TYPE, type GoalEntrySource, type ThreadGoal } from "./types.ts";
 
 export const GOAL_CHANGED_EVENT = "goal:changed";
@@ -21,14 +14,12 @@ function canPersistRuntimeUsageEntry(
   goal: ThreadGoal,
   lastPersistedGoal: ThreadGoal | null,
 ): boolean {
-  return Boolean(
-    lastPersistedGoal &&
-    goal.goalId === lastPersistedGoal.goalId &&
-    goal.objective === lastPersistedGoal.objective &&
-    goal.tokenBudget === lastPersistedGoal.tokenBudget &&
-    goal.createdAt === lastPersistedGoal.createdAt &&
-    isRuntimeUsageGoalStatus(goal.status) &&
-    isRuntimeUsageGoalStatus(lastPersistedGoal.status),
+  if (!lastPersistedGoal || goal.status !== "active" || lastPersistedGoal.status !== "active") {
+    return false;
+  }
+  return goalsEquivalent(
+    { ...goal, usage: lastPersistedGoal.usage, updatedAt: lastPersistedGoal.updatedAt },
+    lastPersistedGoal,
   );
 }
 

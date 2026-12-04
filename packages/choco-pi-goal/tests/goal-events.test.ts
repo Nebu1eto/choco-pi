@@ -53,7 +53,6 @@ const noopEffects = {
   clearContinuation: () => {},
   clearActiveAccounting: () => {},
   resetRecovery: () => {},
-  clearBudgetWarning: () => {},
   clearHostOverflowRecovery: () => {},
   setRecoveryPausedAttention: () => {},
   markContinuationQueued: () => {},
@@ -79,8 +78,8 @@ function goalChanges(recorded: Recorded): RuntimeValue[] {
   return recorded.events.filter((e) => e.channel === GOAL_CHANGED_EVENT).map((e) => e.data);
 }
 
-function newGoal(budget?: number): ThreadGoal {
-  const created = createGoal(null, "Ship the feature", budget);
+function newGoal(): ThreadGoal {
+  const created = createGoal(null, "Ship the feature");
   assert.ok(created.goal);
   return created.goal;
 }
@@ -136,25 +135,25 @@ test("an equivalent set persists nothing and emits nothing", () => {
   assert.equal(goalChanges(recorded).length, 1);
 });
 
-test("runtime usage flushes and budget limits emit the persisted goal", () => {
+test("runtime usage is deferred until flushed and then persisted as a usage entry", () => {
   const { recorded, controller } = fixture();
-  const goal = newGoal(1_000);
+  const goal = newGoal();
   controller.applyGoalTransition({ kind: "set", nextGoal: goal, source: "tool" }, null);
 
-  const used = applyUsage(goal, 400, 5).goal;
+  const used = applyUsage(goal, 5).goal;
   assert.ok(used);
   controller.applyGoalTransition({ kind: "runtime_accounting", nextGoal: used }, null);
   assert.equal(goalChanges(recorded).length, 1);
   assert.equal(controller.flushGoalPersistence("runtime"), true);
   assert.match(recorded.entries.at(-1)?.json ?? "", /"kind":"usage"/);
+  assert.match(recorded.entries.at(-1)?.json ?? "", /"version":2/);
   assert.deepEqual(goalChanges(recorded).at(-1), used);
 
-  const limited = applyUsage(used, 600, 1).goal;
-  assert.ok(limited);
-  assert.equal(limited.status, "budgetLimited");
-  controller.applyGoalTransition({ kind: "runtime_accounting", nextGoal: limited }, null);
-  assert.deepEqual(goalChanges(recorded).at(-1), limited);
-  assert.equal(goalChanges(recorded).length, 3);
+  const later = applyUsage(used, 1).goal;
+  assert.ok(later);
+  controller.applyGoalTransition({ kind: "runtime_accounting", nextGoal: later }, null);
+  assert.equal(goalChanges(recorded).length, 2);
+  assert.equal(controller.getGoal()?.usage.activeSeconds, 6);
 });
 
 test("host-overflow reset entries do not emit goal:changed", () => {

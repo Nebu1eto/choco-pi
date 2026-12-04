@@ -3,14 +3,17 @@ import {
   mergeGoalTransitionEffects,
   type GoalTransitionEffect,
 } from "./goal-transition-effects.ts";
-import { cloneGoal, goalsEquivalent, statusAfterBudgetLimit, unixSeconds } from "./state.ts";
-import type { GoalEntrySource, GoalStatus, ThreadGoal } from "./types.ts";
+import { cloneGoal, goalsEquivalent, unixSeconds } from "./state.ts";
+import type { GoalEntrySource, GoalPause, GoalStatus, ThreadGoal } from "./types.ts";
 
 export {
   applyGoalTransitionEffects,
   type GoalTransitionEffect,
   type GoalTransitionEffectHandlers,
 } from "./goal-transition-effects.ts";
+
+export const ABORTED_PAUSE_REASON = "aborted";
+export const STOPPED_PAUSE_REASON = "stopped";
 
 export type GoalTransitionRequest =
   | {
@@ -19,7 +22,7 @@ export type GoalTransitionRequest =
       source: GoalEntrySource;
     }
   | { kind: "clear"; source: GoalEntrySource }
-  | { kind: "abort_pause" }
+  | { kind: "abort_pause"; reason: string }
   | { kind: "resume_active" }
   | {
       kind: "recovery_pause";
@@ -75,7 +78,6 @@ function memoryEffectsFromGoalChange(
     appendGoalTransitionEffectOnce(effects, { type: "clearContinuation" });
     appendGoalTransitionEffectOnce(effects, { type: "clearActiveAccounting" });
     appendGoalTransitionEffectOnce(effects, { type: "resetRecovery" });
-    appendGoalTransitionEffectOnce(effects, { type: "clearBudgetWarning" });
   }
   if (next.status === "complete") {
     appendGoalTransitionEffectOnce(effects, { type: "clearContinuation" });
@@ -84,34 +86,24 @@ function memoryEffectsFromGoalChange(
   } else if (next.status === "paused") {
     appendGoalTransitionEffectOnce(effects, { type: "clearContinuation" });
     appendGoalTransitionEffectOnce(effects, { type: "clearActiveAccounting" });
-  } else if (next.status === "budgetLimited") {
+  } else if (!goalIdChanged && previous?.status === "paused") {
     appendGoalTransitionEffectOnce(effects, { type: "clearContinuation" });
-    appendGoalTransitionEffectOnce(effects, { type: "clearActiveAccounting" });
     appendGoalTransitionEffectOnce(effects, { type: "resetRecovery" });
   }
-  if (next.status !== "budgetLimited") {
-    appendGoalTransitionEffectOnce(effects, { type: "clearBudgetWarning" });
-  }
   return effects;
-}
-
-function crossedBudgetTransition(current: ThreadGoal | null, nextGoal: ThreadGoal): boolean {
-  return current?.status !== "budgetLimited" && nextGoal.status === "budgetLimited";
 }
 
 function commandAfterPersistEffects(
   current: ThreadGoal | null,
   nextGoal: ThreadGoal,
-  wasPausedBefore: boolean,
 ): GoalTransitionEffect[] {
   const goalIdChanged = (current?.goalId ?? null) !== nextGoal.goalId;
+  const wasPausedBefore = current?.status === "paused";
   const effects: GoalTransitionEffect[] = [];
-  if (nextGoal.status === "active") {
+  if (nextGoal.status === "active" && (goalIdChanged || wasPausedBefore)) {
     effects.push({ type: "markContinuationQueued", goalId: nextGoal.goalId });
   }
   if (nextGoal.status === "paused" && !goalIdChanged) {
-    effects.push({ type: "resetRecovery" });
-  } else if (nextGoal.status === "active" && wasPausedBefore && !goalIdChanged) {
     effects.push({ type: "resetRecovery" });
   }
   return effects;
@@ -121,10 +113,7 @@ const CLEAR_BEFORE_PERSIST: GoalTransitionEffect[] = [
   { type: "clearContinuation" },
   { type: "clearActiveAccounting" },
   { type: "resetRecovery" },
-  { type: "clearBudgetWarning" },
 ];
-
-const RUNTIME_ACCOUNTING_STATUSES = new Set<GoalStatus>(["active", "budgetLimited"]);
 
 function transitionInvariantError(kind: string, detail: string): Error {
   return new Error(`Invalid ${kind} transition: ${detail}`);
@@ -148,100 +137,44 @@ function requireStatus(current: ThreadGoal, expected: GoalStatus, kind: string):
   }
 }
 
-function deriveGoalWithStatus(current: ThreadGoal, status: GoalStatus): ThreadGoal {
+function derivePausedGoal(current: ThreadGoal, pause: GoalPause): ThreadGoal {
   const next = cloneGoal(current);
-  next.status = statusAfterBudgetLimit(status, next.usage.tokensUsed, next.tokenBudget);
-  next.updatedAt = unixSeconds();
+  next.status = "paused";
+  next.pausedBy = pause.pausedBy;
+  next.pauseReason = pause.reason;
+  next.updatedAt = Math.max(unixSeconds(), current.updatedAt);
   return next;
 }
 
-function requireSameGoalId(current: ThreadGoal, nextGoal: ThreadGoal, kind: string): void {
-  if (current.goalId !== nextGoal.goalId) {
-    throw transitionInvariantError(
-      kind,
-      `goalId mismatch (current=${current.goalId}, next=${nextGoal.goalId})`,
-    );
-  }
+function deriveResumedGoal(current: ThreadGoal): ThreadGoal {
+  const next = cloneGoal(current);
+  next.status = "active";
+  next.pausedBy = null;
+  next.pauseReason = null;
+  next.updatedAt = Math.max(unixSeconds(), current.updatedAt);
+  return next;
 }
 
-function requireUnchangedObjective(current: ThreadGoal, nextGoal: ThreadGoal, kind: string): void {
-  if (current.objective !== nextGoal.objective) {
-    throw transitionInvariantError(kind, "objective must be unchanged");
-  }
-}
-
-function requireUnchangedTokenBudget(
+function requireUnchanged<K extends keyof ThreadGoal>(
   current: ThreadGoal,
   nextGoal: ThreadGoal,
+  field: K,
   kind: string,
 ): void {
-  if (current.tokenBudget !== nextGoal.tokenBudget) {
-    throw transitionInvariantError(kind, "tokenBudget must be unchanged");
+  if (current[field] !== nextGoal[field]) {
+    throw transitionInvariantError(kind, `${field} must be unchanged`);
   }
 }
 
-function requireUnchangedCreatedAt(current: ThreadGoal, nextGoal: ThreadGoal, kind: string): void {
-  if (current.createdAt !== nextGoal.createdAt) {
-    throw transitionInvariantError(kind, "createdAt must be unchanged");
-  }
-}
-
-function requireRuntimeAccountingChange(
-  current: ThreadGoal,
-  nextGoal: ThreadGoal,
-  kind: string,
-): void {
-  const usageIncreased =
-    nextGoal.usage.tokensUsed > current.usage.tokensUsed ||
-    nextGoal.usage.activeSeconds > current.usage.activeSeconds;
-  const statusChanged = current.status !== nextGoal.status;
-  if (!usageIncreased && !statusChanged) {
-    throw transitionInvariantError(kind, "runtime accounting must increase usage or change status");
-  }
-}
-
-function requireNonDecreasingUsage(current: ThreadGoal, nextGoal: ThreadGoal, kind: string): void {
-  if (nextGoal.usage.tokensUsed < current.usage.tokensUsed) {
-    throw transitionInvariantError(kind, "usage.tokensUsed must not decrease");
-  }
-  if (nextGoal.usage.activeSeconds < current.usage.activeSeconds) {
-    throw transitionInvariantError(kind, "usage.activeSeconds must not decrease");
-  }
-}
-
-function requireBudgetLimitedUsageAtOrOverBudget(nextGoal: ThreadGoal, kind: string): void {
-  if (nextGoal.tokenBudget === null) {
-    throw transitionInvariantError(
-      kind,
-      "tokenBudget must be set when next status is budgetLimited",
-    );
-  }
-  if (nextGoal.usage.tokensUsed < nextGoal.tokenBudget) {
-    throw transitionInvariantError(
-      kind,
-      "usage.tokensUsed must be at or above tokenBudget when next status is budgetLimited",
-    );
-  }
-}
-
-function requireNonRewindingUpdatedAt(
-  current: ThreadGoal,
-  nextGoal: ThreadGoal,
-  kind: string,
-): void {
-  if (nextGoal.updatedAt < current.updatedAt) {
-    throw transitionInvariantError(kind, "updatedAt must not decrease");
-  }
-}
-
-function planDerivedActiveToPausedTransition(
+function planRuntimePauseTransition(
   kind: "abort_pause" | "recovery_pause" | "recovery_shutdown_pause",
   current: ThreadGoal | null,
+  reason: string,
   extraBefore: readonly GoalTransitionEffect[],
 ): GoalTransitionPlan {
   requireCurrentGoal(current, kind);
   requireStatus(current, "active", kind);
-  const nextGoal = deriveGoalWithStatus(current, "paused");
+  const nextGoal = derivePausedGoal(current, { pausedBy: "runtime", reason });
 
   return {
     persist: "set",
@@ -255,11 +188,11 @@ function planDerivedActiveToPausedTransition(
   };
 }
 
-function planDerivedResumeActiveTransition(current: ThreadGoal | null): GoalTransitionPlan {
+function planResumeActiveTransition(current: ThreadGoal | null): GoalTransitionPlan {
   const kind = "resume_active";
   requireCurrentGoal(current, kind);
   requireStatus(current, "paused", kind);
-  const nextGoal = deriveGoalWithStatus(current, "active");
+  const nextGoal = deriveResumedGoal(current);
 
   return {
     persist: "set",
@@ -276,33 +209,27 @@ function planDerivedResumeActiveTransition(current: ThreadGoal | null): GoalTran
 function validateRuntimeAccounting(current: ThreadGoal | null, nextGoal: ThreadGoal): void {
   const kind = "runtime_accounting";
   requireCurrentGoal(current, kind);
-  requireSameGoalId(current, nextGoal, kind);
-  if (!RUNTIME_ACCOUNTING_STATUSES.has(current.status)) {
-    throw transitionInvariantError(
-      kind,
-      `current status must be active or budgetLimited (got ${current.status})`,
-    );
+  requireStatus(current, "active", kind);
+  if (nextGoal.status !== "active") {
+    throw transitionInvariantError(kind, `next status must be active (got ${nextGoal.status})`);
   }
-  if (!RUNTIME_ACCOUNTING_STATUSES.has(nextGoal.status)) {
-    throw transitionInvariantError(
-      kind,
-      `next status must be active or budgetLimited (got ${nextGoal.status})`,
-    );
+  for (const field of [
+    "goalId",
+    "objective",
+    "revision",
+    "createdAt",
+    "pauseReason",
+    "pausedBy",
+    "amendedAt",
+    "amendedBy",
+  ] as const) {
+    requireUnchanged(current, nextGoal, field, kind);
   }
-  if (current.status === "budgetLimited" && nextGoal.status === "active") {
-    throw transitionInvariantError(
-      kind,
-      "budgetLimited goals cannot transition to active via runtime accounting",
-    );
+  if (nextGoal.updatedAt < current.updatedAt) {
+    throw transitionInvariantError(kind, "updatedAt must not decrease");
   }
-  requireUnchangedObjective(current, nextGoal, kind);
-  requireUnchangedTokenBudget(current, nextGoal, kind);
-  requireUnchangedCreatedAt(current, nextGoal, kind);
-  requireNonRewindingUpdatedAt(current, nextGoal, kind);
-  requireNonDecreasingUsage(current, nextGoal, kind);
-  requireRuntimeAccountingChange(current, nextGoal, kind);
-  if (nextGoal.status === "budgetLimited") {
-    requireBudgetLimitedUsageAtOrOverBudget(nextGoal, kind);
+  if (nextGoal.usage.activeSeconds <= current.usage.activeSeconds) {
+    throw transitionInvariantError(kind, "runtime accounting must increase usage.activeSeconds");
   }
 }
 
@@ -321,56 +248,49 @@ export function planGoalTransition(
       };
 
     case "abort_pause":
-      return planDerivedActiveToPausedTransition("abort_pause", current, [
+      return planRuntimePauseTransition("abort_pause", current, request.reason, [
         { type: "clearContinuation" },
         { type: "clearActiveAccounting" },
         { type: "resetRecovery" },
-        { type: "clearBudgetWarning" },
       ]);
 
     case "resume_active":
-      return planDerivedResumeActiveTransition(current);
+      return planResumeActiveTransition(current);
 
     case "recovery_pause":
-      return planDerivedActiveToPausedTransition("recovery_pause", current, [
+      return planRuntimePauseTransition("recovery_pause", current, request.recoveryReason, [
         { type: "clearContinuation" },
         { type: "setRecoveryPausedAttention", reason: request.recoveryReason },
       ]);
 
     case "recovery_shutdown_pause":
-      return planDerivedActiveToPausedTransition("recovery_shutdown_pause", current, [
-        { type: "clearContinuation" },
-        { type: "clearHostOverflowRecovery" },
-        { type: "setRecoveryPausedAttention", reason: request.recoveryReason },
-      ]);
+      return planRuntimePauseTransition(
+        "recovery_shutdown_pause",
+        current,
+        request.recoveryReason,
+        [
+          { type: "clearContinuation" },
+          { type: "clearHostOverflowRecovery" },
+          { type: "setRecoveryPausedAttention", reason: request.recoveryReason },
+        ],
+      );
 
     case "runtime_accounting": {
       const { nextGoal } = request;
       validateRuntimeAccounting(current, nextGoal);
-      const beforePersist = memoryEffectsFromGoalChange(current, nextGoal);
-      if (crossedBudgetTransition(current, nextGoal)) {
-        return {
-          persist: "set",
-          nextGoal,
-          source: "runtime",
-          beforePersist,
-          afterPersist: [],
-        };
-      }
       return {
         persist: "defer",
         nextGoal,
         source: "runtime",
-        beforePersist,
+        beforePersist: memoryEffectsFromGoalChange(current, nextGoal),
         afterPersist: [],
       };
     }
 
     case "set": {
       const { nextGoal, source } = request;
-      const wasPausedBefore = current?.status === "paused";
       const afterPersist =
-        source === "command" ? commandAfterPersistEffects(current, nextGoal, wasPausedBefore) : [];
+        source === "command" ? commandAfterPersistEffects(current, nextGoal) : [];
       if (current && goalsEquivalent(current, nextGoal)) {
         return {
           persist: "skip",

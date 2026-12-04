@@ -1,10 +1,14 @@
 export const CUSTOM_ENTRY_TYPE = "pi-codex-goal";
+export const GOAL_ENTRY_VERSION = 2;
 export const MAX_OBJECTIVE_CHARS = 8000;
 
-export type GoalStatus = "active" | "paused" | "budgetLimited" | "complete";
+export type GoalStatus = "active" | "paused" | "complete";
+
+export type GoalPausedBy = "user" | "agent" | "runtime";
+
+export type GoalAmendedBy = "user" | "agent";
 
 export interface GoalUsage {
-  tokensUsed: number;
   activeSeconds: number;
 }
 
@@ -12,43 +16,50 @@ export interface ThreadGoal {
   goalId: string;
   objective: string;
   status: GoalStatus;
-  tokenBudget: number | null;
+  revision: number;
   usage: GoalUsage;
   createdAt: number;
   updatedAt: number;
+  pauseReason: string | null;
+  pausedBy: GoalPausedBy | null;
+  amendedAt: number | null;
+  amendedBy: GoalAmendedBy | null;
+}
+
+export interface GoalPause {
+  pausedBy: GoalPausedBy;
+  reason: string | null;
 }
 
 export type GoalEntrySource = "command" | "tool" | "runtime";
 
-export type RuntimeUsageGoalStatus = Extract<GoalStatus, "active" | "budgetLimited">;
-
 export type GoalCustomEntry =
   | {
-      version: 1;
+      version: typeof GOAL_ENTRY_VERSION;
       kind: "set";
       source: GoalEntrySource;
       goal: ThreadGoal;
       at: number;
     }
   | {
-      version: 1;
+      version: typeof GOAL_ENTRY_VERSION;
       kind: "usage";
       source: "runtime";
       goalId: string;
-      status: RuntimeUsageGoalStatus;
+      status: "active";
       usage: GoalUsage;
       updatedAt: number;
       at: number;
     }
   | {
-      version: 1;
+      version: typeof GOAL_ENTRY_VERSION;
       kind: "clear";
       source: GoalEntrySource;
       clearedGoalId: string | null;
       at: number;
     }
   | {
-      version: 1;
+      version: typeof GOAL_ENTRY_VERSION;
       kind: "host_overflow_cap_reset";
       active: boolean;
       at: number;

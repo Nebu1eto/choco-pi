@@ -189,15 +189,17 @@ export function summarizeToolInput(name: string, value: BoundaryValue): string {
         stringField(args, "after_cursor") ? "after cursor" : undefined,
       ]);
     case "create_goal":
-      return join([
-        compact(stringField(args, "objective") ?? "", 100),
-        numberField(args, "token_budget")
-          ? `${numberField(args, "token_budget")} tokens`
-          : undefined,
-        booleanField(args, "replace_existing") ? "replace existing" : undefined,
-      ]);
+      return compact(stringField(args, "objective") ?? "", 100);
     case "update_goal":
-      return stringField(args, "status") ?? "Complete current goal";
+      return (
+        join([
+          stringField(args, "status"),
+          compact(stringField(args, "reason") ?? "", 60),
+          stringField(args, "objective")
+            ? `objective ${compact(stringField(args, "objective")!, 70)}`
+            : undefined,
+        ]) || "Current goal"
+      );
     case "get_goal":
       return "Current goal";
     case "web_search": {
@@ -381,9 +383,14 @@ export function summarizeToolResult(
     return summarizeRecord(details) || "Session operation complete";
   if (name.endsWith("goal")) {
     const goal = record(details?.["goal"]);
-    return goal
-      ? join([stringField(goal, "status"), compact(stringField(goal, "objective") ?? "", 110)])
-      : "No active goal";
+    if (!goal) return "No goal";
+    const status = stringField(goal, "status");
+    const pauseReason = status === "paused" ? stringField(goal, "pause_reason") : undefined;
+    return join([
+      status,
+      pauseReason ? compact(pauseReason, 60) : undefined,
+      compact(stringField(goal, "objective") ?? "", 110),
+    ]);
   }
   const detailSummary = details ? summarizeRecord(details) : "";
   if (detailSummary) return detailSummary;
