@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession } from "../src/acp/session.ts";
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from "./helpers-fakes.ts";
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  asAgentConn,
+  waitUntil,
+} from "./helpers-fakes.ts";
 
 type PiEvent = Parameters<FakePiRpcProcess["emit"]>[0];
 type Step = { event: PiEvent } | { write: readonly [string, string] };
@@ -50,6 +55,15 @@ function rawText(text: string) {
   return { content: [{ type: "text", text }] };
 }
 
+function hasToolUpdate(conn: FakeAgentSideConnection, toolCallId: string, terminal: boolean) {
+  return conn.updates.some(
+    ({ update }) =>
+      "toolCallId" in update &&
+      update.toolCallId === toolCallId &&
+      (!terminal || update.status === "completed" || update.status === "failed"),
+  );
+}
+
 async function recordUpdates(steps: readonly Step[]): Promise<RecordedUpdates> {
   const cwd = await mkdtemp(join(tmpdir(), "acp-tool-lifecycle-"));
   const conn = new FakeAgentSideConnection();
@@ -63,10 +77,23 @@ async function recordUpdates(steps: readonly Step[]): Promise<RecordedUpdates> {
     fileCommands: [],
   });
   try {
+    const started: string[] = [];
+    const ended: string[] = [];
+    const delivered = () =>
+      started.every((id) => hasToolUpdate(conn, id, false)) &&
+      ended.every((id) => hasToolUpdate(conn, id, true));
     for (const step of steps) {
-      if ("write" in step) await writeFile(join(cwd, step.write[0]), step.write[1]);
-      else proc.emit(step.event);
+      if ("write" in step) {
+        await waitUntil(delivered);
+        await writeFile(join(cwd, step.write[0]), step.write[1]);
+        continue;
+      }
+      proc.emit(step.event);
+      const event = step.event;
+      if (event.type === "tool_execution_start" && event.toolCallId) started.push(event.toolCallId);
+      if (event.type === "tool_execution_end" && event.toolCallId) ended.push(event.toolCallId);
     }
+    await waitUntil(delivered);
     await new Promise((resolve) => setTimeout(resolve, 0));
     return { updates: conn.updates.map((notification) => notification.update), cwd };
   } finally {

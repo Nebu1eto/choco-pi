@@ -6,7 +6,12 @@ import { join } from "node:path";
 import type { SessionNotification, SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession } from "../src/acp/session.ts";
 import { decodePiRpcEvent } from "../src/pi-rpc/protocol.ts";
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from "./helpers-fakes.ts";
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  asAgentConn,
+  waitUntil,
+} from "./helpers-fakes.ts";
 
 type ToolCallStart = Extract<SessionUpdate, { sessionUpdate: "tool_call" }>;
 type ToolCallProgress = Extract<SessionUpdate, { sessionUpdate: "tool_call_update" }>;
@@ -612,7 +617,7 @@ test("PiAcpSession: emits edit tool line when oldText matches uniquely", async (
     args: { path: "a.txt", oldText: "needle" },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => conn.updates.length > 0);
 
   assert.equal(conn.updates.length, 1);
   assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
@@ -644,7 +649,7 @@ test("PiAcpSession: emits edit tool line from edits array when oldText matches u
     args: { path: "a.txt", edits: [{ oldText: "needle", newText: "replacement" }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => conn.updates.length > 0);
 
   assert.equal(conn.updates.length, 1);
   assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
@@ -676,7 +681,7 @@ test("PiAcpSession: emits edit tool line from stringified edits array", async ()
     args: { path: "a.txt", edits: JSON.stringify([{ oldText: "needle", newText: "replacement" }]) },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => conn.updates.length > 0);
 
   assert.equal(conn.updates.length, 1);
   assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
@@ -708,7 +713,7 @@ test("PiAcpSession: omits edit tool line when oldText matches multiple times", a
     args: { path: "a.txt", oldText: "needle" },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => conn.updates.length > 0);
 
   assert.equal(conn.updates.length, 1);
   assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");

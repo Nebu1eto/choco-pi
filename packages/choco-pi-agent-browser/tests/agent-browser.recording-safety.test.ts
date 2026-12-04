@@ -95,7 +95,7 @@ test("restores version-two extra recording destinations and closes them", () => 
   assert.equal(closed.terminal.size, 1);
 });
 
-test("general artifact guards reserve recording contact sheets without blocking cleanup", () => {
+test("general artifact guards reserve recording contact sheets without blocking cleanup", async () => {
   const reservation = {
     absolutePath: "/tmp/take.webm",
     additionalDestinations: [
@@ -112,28 +112,31 @@ test("general artifact guards reserve recording contact sheets without blocking 
   };
   const common = { activeRecordingReservations: [reservation], cwd: "/tmp" };
   assert.match(
-    getArtifactPreflightValidationError({
+    (await getArtifactPreflightValidationError({
       ...common,
       args: ["snapshot"],
       outputPath: "/tmp/take.contact-sheet.png",
-    }) ?? "",
+    })) ?? "",
     /reserved by an active recording/u,
   );
   assert.match(
-    getArtifactPreflightValidationError({
+    (await getArtifactPreflightValidationError({
       ...common,
       args: ["batch"],
       stdin: '[["screenshot","/tmp/take.contact-sheet.png"]]',
-    }) ?? "",
+    })) ?? "",
     /reserved by an active recording/u,
   );
   assert.equal(
-    getArtifactPreflightValidationError({ ...common, args: ["record", "stop"] }),
+    await getArtifactPreflightValidationError({ ...common, args: ["record", "stop"] }),
     undefined,
   );
-  assert.equal(getArtifactPreflightValidationError({ ...common, args: ["close"] }), undefined);
   assert.equal(
-    getArtifactPreflightValidationError({
+    await getArtifactPreflightValidationError({ ...common, args: ["close"] }),
+    undefined,
+  );
+  assert.equal(
+    await getArtifactPreflightValidationError({
       ...common,
       args: ["snapshot"],
       outputPath: "/tmp/distinct.json",

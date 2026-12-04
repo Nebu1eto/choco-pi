@@ -142,7 +142,8 @@ async function startHarness(store: PromptStashStore): Promise<Harness> {
       },
     }),
   });
-  harness.emit("session_start", { type: "session_start", reason: "startup" });
+  const started = harness.emit("session_start", { type: "session_start", reason: "startup" });
+  if (started instanceof Promise) await started;
   return harness;
 }
 

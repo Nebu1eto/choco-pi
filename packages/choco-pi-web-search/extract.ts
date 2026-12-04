@@ -26,6 +26,7 @@ import {
 import {
   fetchRemoteUrl,
   loadFetchContentDomainPolicy,
+  loadFreshFetchPolicy,
   loadSsrfConfig,
   validateRemoteUrl,
   type DomainPolicy,
@@ -524,8 +525,7 @@ async function remoteUrlRejection(
   options: ExtractOptions | undefined,
 ): Promise<ExtractedContent | null> {
   try {
-    const ssrf = loadSsrfConfig();
-    const domainPolicy = loadFetchContentDomainPolicy();
+    const { ssrf, domainPolicy } = await loadFreshFetchPolicy();
     await validateRemoteUrl(
       remoteUrl,
       remoteValidationOptions(ssrf, domainPolicy, options?.lookup),

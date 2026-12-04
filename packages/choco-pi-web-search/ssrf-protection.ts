@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import net from "node:net";
-import { getCachedWebSearchConfig } from "./config-loader.ts";
+import { getCachedWebSearchConfig, loadWebSearchConfig } from "./config-loader.ts";
 import { getWebSearchConfigLocation } from "./utils.ts";
 import { nonEmptyString } from "./value-guards.ts";
 import {
@@ -63,9 +63,22 @@ export interface DomainPolicy {
 
 const DEFAULT_DOMAIN_POLICY: DomainPolicy = { allow: [], deny: [] };
 
+export interface FetchPolicy {
+  ssrf: SsrfConfig;
+  domainPolicy: DomainPolicy;
+}
+
+export async function loadFreshFetchPolicy(): Promise<FetchPolicy> {
+  const root = await loadWebSearchConfig({ fresh: true });
+  return { ssrf: ssrfConfigOf(root), domainPolicy: domainPolicyOf(root) };
+}
+
 export function loadFetchContentDomainPolicy(): DomainPolicy {
-  const parsed = loadConfigRoot();
-  const fetchContent = parsed.fetchContent;
+  return domainPolicyOf(loadConfigRoot());
+}
+
+function domainPolicyOf(root: JsonObject): DomainPolicy {
+  const fetchContent = root.fetchContent;
   if (fetchContent === undefined || fetchContent === null) return { ...DEFAULT_DOMAIN_POLICY };
   if (!isJsonObject(fetchContent)) {
     throw new Error(`fetchContent in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
@@ -119,8 +132,11 @@ function normalizeDomainEntry(entry: string): string | null {
 }
 
 export function loadSsrfConfig(): SsrfConfig {
-  const parsed = loadConfigRoot();
-  const ssrf = parsed.ssrf;
+  return ssrfConfigOf(loadConfigRoot());
+}
+
+function ssrfConfigOf(root: JsonObject): SsrfConfig {
+  const ssrf = root.ssrf;
   if (ssrf === undefined || ssrf === null) return { allowRanges: [], trustEnvProxy: false };
   if (!isJsonObject(ssrf)) {
     throw new Error(`ssrf in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);

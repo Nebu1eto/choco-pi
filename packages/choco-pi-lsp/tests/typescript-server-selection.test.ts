@@ -17,9 +17,9 @@ async function makeFixtureRoot(t: test.TestContext): Promise<string> {
   return dir;
 }
 
-async function writeFileWithDirs(file: string, content: string): Promise<void> {
+async function writeFileWithDirs(file: string, content: string, mode?: number): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, content);
+  await writeFile(file, content, { mode });
 }
 
 async function writeTsrsPackage(packageDir: string): Promise<void> {
@@ -36,7 +36,7 @@ async function writePlatformPackage(nodeModulesDir: string): Promise<void> {
     path.join(platformDir, "package.json"),
     JSON.stringify({ version: TSRS_VERSION }),
   );
-  await writeFileWithDirs(path.join(platformDir, EXE_NAME), "");
+  await writeFileWithDirs(path.join(platformDir, EXE_NAME), "", 0o755);
 }
 
 async function installFlatTsrs(projectDir: string, options: { binary: boolean }): Promise<void> {
@@ -131,6 +131,17 @@ test("a nearest tsrs launcher without its platform binary falls through without 
   await installFlatTsrs(inner, { binary: false });
 
   const launch = await resolveTypeScriptProtocolLaunch(inner, {});
+
+  assert.equal(launch?.backend, "tsc");
+  assert.equal(launch?.command, tsc);
+});
+
+test("a TSRS_BINARY override naming a directory falls through to native TypeScript 7", async (t) => {
+  const root = await makeFixtureRoot(t);
+  const tsc = await installTypeScript(root, "7.0.2");
+  await installFlatTsrs(root, { binary: true });
+
+  const launch = await resolveTypeScriptProtocolLaunch(root, { TSRS_BINARY: root });
 
   assert.equal(launch?.backend, "tsc");
   assert.equal(launch?.command, tsc);

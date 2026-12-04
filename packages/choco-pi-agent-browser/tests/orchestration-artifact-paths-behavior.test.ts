@@ -53,11 +53,11 @@ test("existing artifact destinations canonicalize to their inode identity", asyn
   await withDirectory(async (directory) => {
     await writeFile(join(directory, "shot.png"), "png");
     await symlink(join(directory, "shot.png"), join(directory, "alias.png"));
-    const identity = canonicalizeExplicitArtifactDestination(directory, "shot.png", "linux");
+    const identity = await canonicalizeExplicitArtifactDestination(directory, "shot.png", "linux");
     const stats = await stat(join(directory, "shot.png"), { bigint: true });
     assert.equal(identity, "inode:" + String(stats.dev) + ":" + String(stats.ino));
     assert.equal(
-      canonicalizeExplicitArtifactDestination(directory, "alias.png", "linux"),
+      await canonicalizeExplicitArtifactDestination(directory, "alias.png", "linux"),
       identity,
     );
   });
@@ -68,12 +68,12 @@ test("missing artifact destinations canonicalize through their nearest existing 
     await mkdir(join(directory, "real"));
     await symlink(join(directory, "real"), join(directory, "link"));
     assert.equal(
-      canonicalizeExplicitArtifactDestination(directory, "link/new/out.png", "linux"),
+      await canonicalizeExplicitArtifactDestination(directory, "link/new/out.png", "linux"),
       join(directory, "real", "new", "out.png"),
     );
     await symlink(join(directory, "missing-target"), join(directory, "dangling"));
     assert.equal(
-      canonicalizeExplicitArtifactDestination(directory, "dangling/out.png", "linux"),
+      await canonicalizeExplicitArtifactDestination(directory, "dangling/out.png", "linux"),
       join(directory, "missing-target", "out.png"),
     );
   });
@@ -83,8 +83,8 @@ test("symlink loops in artifact destinations are rejected", async () => {
   await withDirectory(async (directory) => {
     await symlink(join(directory, "b"), join(directory, "a"));
     await symlink(join(directory, "a"), join(directory, "b"));
-    assert.throws(
-      () => canonicalizeExplicitArtifactDestination(directory, "a/out.png", "linux"),
+    await assert.rejects(
+      canonicalizeExplicitArtifactDestination(directory, "a/out.png", "linux"),
       /Artifact destination contains a symlink loop: /u,
     );
   });

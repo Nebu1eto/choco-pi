@@ -54,7 +54,7 @@ import {
 import { bashResultText, bashOutputDelta, isBashTool, bashExitCode } from "./translate/bash.ts";
 import { maybeAuthRequiredError } from "./auth-required.ts";
 import { isAbsolute, resolve as resolvePath } from "node:path";
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { toolResultToText } from "./translate/pi-tools.ts";
 import { isFiniteNumber } from "../boundary.ts";
 import {
@@ -106,7 +106,7 @@ export class PiAcpSession {
   private turnQueueClosedError: Error | null = null;
   private readonly currentToolCalls = new Map<string, "pending" | "in_progress">();
 
-  private readonly fileSnapshots = new Map<string, { path: string; oldText: string | null }>();
+  private readonly fileSnapshots = new Map<string, FileSnapshot>();
   private readonly fileMutationToolCallIds = new Set<string>();
   private readonly bashToolCallIds = new Set<string>();
   private readonly bashOutputSnapshots = new Map<string, string>();
@@ -356,6 +356,21 @@ export class PiAcpSession {
       .then(() => {
         if (drain.abandoned) return undefined;
         return conn.sessionUpdate({ sessionId, update: prepared });
+      })
+      .catch(() => {});
+  }
+
+  private emitWhenReady(kind: ToolCallStart["kind"], pending: Promise<SessionUpdate>): void {
+    const drain = this.emitDrain;
+    if (drain.abandoned) return;
+    if (kind === "tool_call") this.textBoundary.reset();
+    const conn = this.conn;
+    const sessionId = this.sessionId;
+    this.lastEmit = this.lastEmit
+      .then(async () => {
+        const update = await pending;
+        if (drain.abandoned) return undefined;
+        return conn.sessionUpdate({ sessionId, update });
       })
       .catch(() => {});
   }
@@ -697,15 +712,24 @@ export class PiAcpSession {
       return;
     }
 
-    const line =
+    const snapshot =
       toolName === "edit" || toolName === "write"
-        ? this.snapshotFileMutation(toolCallId, toolName, args)
+        ? this.snapshotFileMutation(toolCallId, args)
         : undefined;
-    const locations =
-      line === undefined
-        ? (normalized.presentation.locations ?? toToolCallLocations(args, this.cwd))
-        : toToolCallLocations(args, this.cwd, line);
-    this.emitToolCallStart(toolCallId, toolName, args, locations, normalized.presentation);
+    const fallbackLocations =
+      normalized.presentation.locations ?? toToolCallLocations(args, this.cwd);
+    const start = this.beginToolCall(toolCallId, toolName, args, normalized.presentation);
+    if (!snapshot) {
+      this.emit(start.build(fallbackLocations));
+      return;
+    }
+    const cwd = this.cwd;
+    const located = snapshot.oldText.then((oldText) => {
+      const line =
+        toolName === "edit" && oldText !== null ? firstUniqueEditLine(oldText, args) : undefined;
+      return line === undefined ? fallbackLocations : toToolCallLocations(args, cwd, line);
+    });
+    this.emitWhenReady(start.kind, located.then(start.build));
   }
 
   private startBashToolCall(
@@ -731,54 +755,54 @@ export class PiAcpSession {
 
   private snapshotFileMutation(
     toolCallId: string,
-    toolName: string,
     args: PiToolArguments | undefined,
-  ): number | undefined {
+  ): FileSnapshot | undefined {
     this.fileMutationToolCallIds.add(toolCallId);
-    const p = getToolPath(args);
-    if (!p) return undefined;
-    try {
-      const abs = isAbsolute(p) ? p : resolvePath(this.cwd, p);
-      const oldText = readFileSync(abs, "utf8");
-      this.fileSnapshots.set(toolCallId, { path: p, oldText });
-      return toolName === "edit" ? firstUniqueEditLine(oldText, args) : undefined;
-    } catch {
-      this.fileSnapshots.set(toolCallId, { path: p, oldText: null });
-      return undefined;
-    }
+    const path = getToolPath(args);
+    if (!path) return undefined;
+    const absolutePath = isAbsolute(path) ? path : resolvePath(this.cwd, path);
+    const snapshot = { path, absolutePath, oldText: readTextOrNull(absolutePath) };
+    this.fileSnapshots.set(toolCallId, snapshot);
+    return snapshot;
   }
 
-  private emitToolCallStart(
+  private beginToolCall(
     toolCallId: string,
     toolName: string,
     args: PiToolArguments | undefined,
-    locations: ReturnType<typeof toToolCallLocations>,
     presentation: EditorToolPresentation,
-  ): void {
+  ): ToolCallStart {
     const boundedInput = boundedToolRawInput(args);
     const alreadySurfaced = this.currentToolCalls.has(toolCallId);
     this.currentToolCalls.set(toolCallId, "in_progress");
+    const rawInput = boundedInput.rawInput;
+    const meta = toolCallMeta(presentation, boundedInput);
     if (alreadySurfaced) {
-      this.emit({
-        sessionUpdate: "tool_call_update",
+      return {
+        kind: "tool_call_update",
+        build: (locations) => ({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "in_progress",
+          locations,
+          rawInput,
+          _meta: meta,
+        }),
+      };
+    }
+    return {
+      kind: "tool_call",
+      build: (locations) => ({
+        sessionUpdate: "tool_call",
         toolCallId,
+        title: presentation.title ?? toolName,
+        kind: toToolKind(toolName),
         status: "in_progress",
         locations,
-        rawInput: boundedInput.rawInput,
-        _meta: toolCallMeta(presentation, boundedInput),
-      });
-      return;
-    }
-    this.emit({
-      sessionUpdate: "tool_call",
-      toolCallId,
-      title: presentation.title ?? toolName,
-      kind: toToolKind(toolName),
-      status: "in_progress",
-      locations,
-      rawInput: boundedInput.rawInput,
-      _meta: toolCallMeta(presentation, boundedInput),
-    });
+        rawInput,
+        _meta: meta,
+      }),
+    };
   }
 
   private handleToolExecutionUpdate(ev: PiToolExecutionUpdateEvent): void {
@@ -897,37 +921,73 @@ export class PiAcpSession {
     isError: boolean,
     normalized: ToolPresentationResult | undefined,
   ): void {
-    const text = toolResultToText(result);
-    const diff = isError ? undefined : this.realizedFileDiff(toolCallId);
-    const content =
-      diff ??
-      (text
-        ? ([{ type: "content", content: { type: "text", text } }] satisfies ToolCallContent[])
-        : undefined);
-    const update: ToolCallUpdateNotification = {
-      sessionUpdate: "tool_call_update",
-      toolCallId,
-      status: isError ? "failed" : "completed",
-      content,
-      locations: normalized?.presentation.locations,
-      _meta: normalized ? { editorToolPresentation: normalized.presentation } : undefined,
-    };
-    if (!diff) update.rawOutput = result;
-    this.emit(update);
-  }
-
-  private realizedFileDiff(toolCallId: string): ToolCallContent[] | undefined {
-    const snapshot = this.fileSnapshots.get(toolCallId);
-    if (!snapshot) return undefined;
-    try {
-      const abs = isAbsolute(snapshot.path) ? snapshot.path : resolvePath(this.cwd, snapshot.path);
-      const newText = readFileSync(abs, "utf8");
-      if (snapshot.oldText !== null && newText === snapshot.oldText) return undefined;
-      return [{ type: "diff", path: snapshot.path, oldText: snapshot.oldText, newText }];
-    } catch {
-      return undefined;
+    const outcome = { toolCallId, result, isError, normalized };
+    const snapshot = isError ? undefined : this.fileSnapshots.get(toolCallId);
+    if (!snapshot) {
+      this.emit(toolResultUpdate(outcome, undefined));
+      return;
     }
+    const update = realizedFileDiff(snapshot).then((diff) => toolResultUpdate(outcome, diff));
+    this.emitWhenReady("tool_call_update", update);
   }
+}
+
+type FileSnapshot = {
+  path: string;
+  absolutePath: string;
+  oldText: Promise<string | null>;
+};
+
+type ToolCallLocations = ReturnType<typeof toToolCallLocations>;
+
+type ToolCallStart = {
+  kind: "tool_call" | "tool_call_update";
+  build: (locations: ToolCallLocations) => SessionUpdate;
+};
+
+type ToolOutcome = {
+  toolCallId: string;
+  result: PiToolResult | undefined;
+  isError: boolean;
+  normalized: ToolPresentationResult | undefined;
+};
+
+async function readTextOrNull(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function realizedFileDiff(snapshot: FileSnapshot): Promise<ToolCallContent[] | undefined> {
+  const oldText = await snapshot.oldText;
+  const newText = await readTextOrNull(snapshot.absolutePath);
+  if (newText === null) return undefined;
+  if (oldText !== null && newText === oldText) return undefined;
+  return [{ type: "diff", path: snapshot.path, oldText, newText }];
+}
+
+function toolResultUpdate(
+  { toolCallId, result, isError, normalized }: ToolOutcome,
+  diff: ToolCallContent[] | undefined,
+): ToolCallUpdateNotification {
+  const text = toolResultToText(result);
+  const content =
+    diff ??
+    (text
+      ? ([{ type: "content", content: { type: "text", text } }] satisfies ToolCallContent[])
+      : undefined);
+  const update: ToolCallUpdateNotification = {
+    sessionUpdate: "tool_call_update",
+    toolCallId,
+    status: isError ? "failed" : "completed",
+    content,
+    locations: normalized?.presentation.locations,
+    _meta: normalized ? { editorToolPresentation: normalized.presentation } : undefined,
+  };
+  if (!diff) update.rawOutput = result;
+  return update;
 }
 
 type ToolExecutionEvent =

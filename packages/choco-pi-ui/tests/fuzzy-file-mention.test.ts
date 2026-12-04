@@ -171,31 +171,31 @@ test("mention extraction and completion preserve surrounding multiline text", ()
   });
 });
 
-test("feature setting is off by default and requires literal true", () => {
+test("feature setting is off by default and requires literal true", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "fuzzy-mention-setting-"));
   try {
-    assert.equal(fuzzyFileMentionsEnabled(agentDir), false);
+    assert.equal(await fuzzyFileMentionsEnabled(agentDir), false);
     writeFileSync(join(agentDir, "settings.json"), '{"fuzzyFileMentions":false}\n');
-    assert.equal(fuzzyFileMentionsEnabled(agentDir), false);
+    assert.equal(await fuzzyFileMentionsEnabled(agentDir), false);
     writeFileSync(join(agentDir, "settings.json"), '{"fuzzyFileMentions":true}\n');
-    assert.equal(fuzzyFileMentionsEnabled(agentDir), true);
+    assert.equal(await fuzzyFileMentionsEnabled(agentDir), true);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }
 });
 
-test("project setting wins over the agent profile when present", () => {
+test("project setting wins over the agent profile when present", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "fuzzy-mention-agent-"));
   const projectDir = mkdtempSync(join(tmpdir(), "fuzzy-mention-project-"));
   try {
     writeFileSync(join(agentDir, "settings.json"), '{"fuzzyFileMentions":true}\n');
-    assert.equal(fuzzyFileMentionsEnabled(agentDir, projectDir), true);
+    assert.equal(await fuzzyFileMentionsEnabled(agentDir, projectDir), true);
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
     writeFileSync(join(projectDir, ".pi", "settings.json"), '{"fuzzyFileMentions":false}\n');
-    assert.equal(fuzzyFileMentionsEnabled(agentDir, projectDir), false);
+    assert.equal(await fuzzyFileMentionsEnabled(agentDir, projectDir), false);
     writeFileSync(join(projectDir, ".pi", "settings.json"), '{"fuzzyFileMentions":true}\n');
     writeFileSync(join(agentDir, "settings.json"), '{"fuzzyFileMentions":false}\n');
-    assert.equal(fuzzyFileMentionsEnabled(agentDir, projectDir), true);
+    assert.equal(await fuzzyFileMentionsEnabled(agentDir, projectDir), true);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
     rmSync(projectDir, { recursive: true, force: true });

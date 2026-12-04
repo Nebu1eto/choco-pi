@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import type { AssistantMessageEvent, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { AntigravityErrorKind } from "../src/errors.ts";
-import { abortRejection } from "../src/abort.ts";
+import { abortError } from "../src/abort.ts";
 import {
   RETRYABLE_ANTIGRAVITY_ERROR_KINDS,
   antigravityErrorFromHttp,
@@ -351,11 +351,11 @@ describe("stalls and timeouts", () => {
 
   it("times out waiting for response headers as a network error", async () => {
     const fetch: typeof globalThis.fetch = (_input, init) =>
-      new Promise((resolve) => {
+      new Promise((_resolve, reject) => {
         init?.signal?.addEventListener(
           "abort",
           () => {
-            if (init.signal) resolve(abortRejection(init.signal));
+            if (init.signal) reject(abortError(init.signal));
           },
           { once: true },
         );

@@ -178,6 +178,33 @@ test("every test file runs against its own temporary profile and none of the cal
   }
 });
 
+test("a quoted NODE_OPTIONS isolation override cannot put the test files on one profile", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "choco-pi-test-runner-quoted-"));
+  try {
+    const profileRoot = path.join(scratch, "profiles");
+    const files = [path.join(scratch, "a.test.mjs"), path.join(scratch, "b.test.mjs")];
+    const probe = profileProbeSource();
+    await Promise.all([...files.map((file) => writeFile(file, probe)), mkdir(profileRoot)]);
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      isolatedProfileArgs(ROOT, ["--test", "--test-reporter=spec", ...files]),
+      {
+        cwd: ROOT,
+        env: {
+          ...isolatedProfileEnv(liveCallerEnv(), profileRoot),
+          NODE_OPTIONS: '"--test-isolation=none"',
+        },
+      },
+    );
+    const seen = probedProfiles(stdout);
+    assert.equal(seen.length, 2, stdout);
+    for (const profile of seen) assert.equal(profile.root, "unset");
+    assert.notEqual(seen[0]?.home, seen[1]?.home);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
 test("the runner refuses a test isolation mode that would put every file on one profile", () => {
   for (const args of [
     ["--test-isolation=none"],

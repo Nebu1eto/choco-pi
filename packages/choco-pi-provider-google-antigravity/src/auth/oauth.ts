@@ -4,7 +4,7 @@ import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { compile, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import type { FetchLike } from "../client/http.ts";
-import { abortRejection } from "../abort.ts";
+import { abortError } from "../abort.ts";
 import {
   AGY_CLIENT_IDENTITY,
   AntigravityConfigError,
@@ -156,12 +156,12 @@ interface AuthorizationInput {
 
 function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return promise;
-  return new Promise<T>((resolve) => {
+  return new Promise<T>((resolve, reject) => {
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      resolve(abortRejection(signal));
+      reject(abortError(signal));
     };
     if (signal.aborted) {
       onAbort();

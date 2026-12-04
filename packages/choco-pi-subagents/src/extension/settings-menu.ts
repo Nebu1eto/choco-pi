@@ -79,6 +79,11 @@ const _settingsSnapshotIsComplete: _NoMissingSettingsKeys = true;
 
 type ApplySetting = (id: string, value: string) => void;
 
+function sessionOwnership(rt: SubagentsRuntime): () => boolean {
+  const generation = rt.state.revivalGeneration;
+  return () => generation === rt.state.revivalGeneration && rt.state.currentCtx !== undefined;
+}
+
 function notifySettingsApplied(
   pi: ExtensionAPI,
   rt: SubagentsRuntime,
@@ -86,9 +91,7 @@ function notifySettingsApplied(
   setting: SubagentSettingKey,
   successMsg: string,
 ): void {
-  const generation = rt.state.revivalGeneration;
-  const current = () =>
-    generation === rt.state.revivalGeneration && rt.state.currentCtx !== undefined;
+  const current = sessionOwnership(rt);
   void saveAndEmitChanged(setting, snapshotSettings(rt), successMsg, (event, payload) => {
     if (current()) pi.events.emit(event, payload);
   })
@@ -203,13 +206,14 @@ async function promptNumericSetting(
   id: string,
   items: SettingItem[],
   applyValue: ApplySetting,
+  isCurrent: () => boolean,
 ): Promise<boolean> {
   const definition = items.find((item) => item.id === id);
   const current = definition?.values?.[0] ?? "";
   const label = getSubagentNumericSettingRange(id)?.inputLabel ?? definition?.label ?? id;
 
   let input: string | undefined = await ctx.ui.input(label, current);
-  while (input != null) {
+  while (input != null && isCurrent()) {
     const trimmed = input.trim();
     const n = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(n)) {
@@ -226,17 +230,32 @@ async function showSettings(
   rt: SubagentsRuntime,
   ctx: ExtensionCommandContext,
 ): Promise<void> {
+  await openSettings(pi, rt, ctx, sessionOwnership(rt));
+}
+
+async function openSettings(
+  pi: ExtensionAPI,
+  rt: SubagentsRuntime,
+  ctx: ExtensionCommandContext,
+  isCurrent: () => boolean,
+): Promise<void> {
   const controller = createSettingsController(pi, rt, ctx);
   const buildItems = (): SettingItem[] => buildSubagentSettingItems(controller);
   const applyValue: ApplySetting = (id, value) => {
-    applySubagentSetting(id, value, controller);
+    if (isCurrent()) applySubagentSetting(id, value, controller);
   };
 
   if (ctx.mode !== "tui") {
-    await editSettingsWithDialogs(ctx.ui, buildItems, applyValue, {
-      ids: SUBAGENT_NUMERIC_SETTING_IDS,
-      label: (item) => getSubagentNumericSettingRange(item.id)?.inputLabel ?? item.label,
-    });
+    await editSettingsWithDialogs(
+      ctx.ui,
+      buildItems,
+      applyValue,
+      {
+        ids: SUBAGENT_NUMERIC_SETTING_IDS,
+        label: (item) => getSubagentNumericSettingRange(item.id)?.inputLabel ?? item.label,
+      },
+      isCurrent,
+    );
     return;
   }
 
@@ -244,9 +263,9 @@ async function showSettings(
     settingsListComponent(buildItems(), applyValue, done),
   );
 
-  if (!result || !SUBAGENT_NUMERIC_SETTING_IDS.has(result)) return;
-  if (await promptNumericSetting(ctx, result, buildItems(), applyValue)) {
-    await showSettings(pi, rt, ctx);
+  if (!isCurrent() || !result || !SUBAGENT_NUMERIC_SETTING_IDS.has(result)) return;
+  if (await promptNumericSetting(ctx, result, buildItems(), applyValue, isCurrent)) {
+    await openSettings(pi, rt, ctx, isCurrent);
   }
 }
 

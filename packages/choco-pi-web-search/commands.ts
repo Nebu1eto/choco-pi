@@ -26,7 +26,7 @@ async function browseStoredResults(ctx: ExtensionCommandContext): Promise<void> 
   if (!selected) return;
   const action = await ctx.ui.select(`Result ${shortId(selected)}`, ["View details", "Delete"]);
   if (action === "Delete") {
-    deleteResult(selected.id);
+    await deleteResult(selected.id);
     ctx.ui.notify(`Deleted ${shortId(selected)}`, "info");
     return;
   }

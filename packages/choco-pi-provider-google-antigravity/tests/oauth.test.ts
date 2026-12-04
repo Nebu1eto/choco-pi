@@ -401,6 +401,25 @@ test("login: an abort before the browser step never shows the URL or prompts", a
   await rm(dir, { recursive: true });
 });
 
+test("login: a non-Error abort reason rejects with an Error that keeps the reason as its cause", async () => {
+  const dir = await agentDirWith();
+  const { deps: d } = deps(googleRoute("{}"), dir, ENV);
+  const controller = new AbortController();
+  const h = harness(
+    () => {
+      setTimeout(() => {
+        controller.abort("cancelled");
+      }, 5);
+      return new Promise<string>(() => undefined);
+    },
+    { signal: controller.signal, manual: true },
+  );
+  const login = createAntigravityOAuth(d).login(h.callbacks);
+  await assert.rejects(login, Error);
+  await assert.rejects(login, { name: "AbortError", cause: "cancelled" });
+  await rm(dir, { recursive: true });
+});
+
 test("login: a userinfo failure is not fatal; the account key falls back to the refresh token", async () => {
   const dir = await agentDirWith();
   const load = await fixture("load-code-assist.json");

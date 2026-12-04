@@ -225,31 +225,31 @@ test("semantic action and electron compilers name snake_case fields in errors", 
   );
 });
 
-test("top-level snake_case fields drive validation messages", () => {
+test("top-level snake_case fields drive validation messages", async () => {
   const resolve = (params: Parameters<typeof resolveAgentBrowserInput>[0]["params"]) =>
     resolveAgentBrowserInput({
-      getBatchPreflightValidationError: () => undefined,
+      getBatchPreflightValidationError: () => Promise.resolve(undefined),
       managedSessionActive: false,
       params,
     });
   assert.equal(
-    resolve({ args: ["snapshot"], timeout_ms: 0 }).validationError,
+    (await resolve({ args: ["snapshot"], timeout_ms: 0 })).validationError,
     "timeout_ms must be a positive integer when provided.",
   );
   assert.equal(
-    resolve({ args: ["snapshot"], output_path: " " }).validationError,
+    (await resolve({ args: ["snapshot"], output_path: " " })).validationError,
     "output_path must be a non-empty string when provided.",
   );
   assert.equal(
-    resolve({ electron: { action: "probe" }, timeout_ms: 5 }).validationError,
+    (await resolve({ electron: { action: "probe" }, timeout_ms: 5 })).validationError,
     "Use electron.timeout_ms for electron actions; top-level timeout_ms applies only to browser CLI subprocess calls.",
   );
   assert.equal(
-    resolve({ semantic_action: { action: "click", locator: "text", value: "Go" } }).kind,
+    (await resolve({ semantic_action: { action: "click", locator: "text", value: "Go" } })).kind,
     "semanticAction",
   );
   assert.equal(
-    resolve({}).validationError,
+    (await resolve({})).validationError,
     "Provide exactly one of script, args, semantic_action, job, qa, source_lookup, network_source_lookup, or electron.",
   );
 });

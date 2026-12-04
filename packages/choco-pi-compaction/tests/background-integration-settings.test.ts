@@ -178,12 +178,12 @@ test("the legacy global sidecar moves into chocoPi.backgroundCompaction once", a
   });
 });
 
-test("an invalid legacy sidecar stays in place and still disables the feature", async () => {
+test("a structurally invalid legacy sidecar stays in place and still disables the feature", async () => {
   await withDir(async (dir) => {
     const agentDir = join(dir, "agent");
     const legacy = globalBackgroundSettingsPath(agentDir);
     await mkdir(dirname(legacy), { recursive: true });
-    await writeFile(legacy, JSON.stringify({ enabled: true, prepareAt: 0.2, hysteresis: 0.3 }));
+    await writeFile(legacy, JSON.stringify({ enabled: true, prepareAt: "soon" }));
     assert.equal((await migrateGlobalBackgroundSettings(agentDir)).kind, "legacy-invalid");
     assert.equal(await readSection(agentDir), undefined);
     assert.ok((await stat(legacy)).isFile(), "left in place");
@@ -196,6 +196,39 @@ test("an invalid legacy sidecar stays in place and still disables the feature", 
       (error) => error instanceof SidecarRefusedError,
     );
     assert.equal(await readSection(agentDir), undefined, "the refused write adds no section");
+  });
+});
+
+test("a legacy sidecar with inconsistent thresholds migrates and accepts edits but stays disabled", async () => {
+  await withDir(async (dir) => {
+    const agentDir = join(dir, "agent");
+    const legacy = globalBackgroundSettingsPath(agentDir);
+    const document = { enabled: true, prepareAt: 0.5, hysteresis: 0.5 };
+    await mkdir(dirname(legacy), { recursive: true });
+    await writeFile(legacy, JSON.stringify(document));
+    assert.equal((await migrateGlobalBackgroundSettings(agentDir)).kind, "migrated");
+    assert.deepEqual(await readSection(agentDir), document);
+    const sectionLocation = backgroundSettingsSectionLocation(agentDir);
+    const loaded = await loadAgentBackgroundSettings(agentDir);
+    assert.equal(loaded.settings.enabled, false);
+    assert.ok(loaded.diagnostic?.startsWith(sectionLocation), loaded.diagnostic);
+
+    await writeGlobalBackgroundEnabled(agentDir, false);
+    assert.deepEqual(await readSection(agentDir), { ...document, enabled: false });
+  });
+});
+
+test("a global edit migrates a legacy sidecar with inconsistent thresholds first", async () => {
+  await withDir(async (dir) => {
+    const agentDir = join(dir, "agent");
+    const legacy = globalBackgroundSettingsPath(agentDir);
+    const document = { enabled: false, prepareAt: 0.5, hysteresis: 0.5 };
+    await mkdir(dirname(legacy), { recursive: true });
+    await writeFile(legacy, JSON.stringify(document));
+    await writeGlobalBackgroundEnabled(agentDir, true);
+    assert.deepEqual(await readSection(agentDir), { ...document, enabled: true, text: true });
+    await assert.rejects(stat(legacy), { code: "ENOENT" });
+    assert.equal((await loadAgentBackgroundSettings(agentDir)).settings.enabled, false);
   });
 });
 

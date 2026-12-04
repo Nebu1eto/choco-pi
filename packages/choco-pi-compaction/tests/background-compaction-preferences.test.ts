@@ -189,7 +189,11 @@ function compactionExtension(probe: Probe, realMode: boolean): ExtensionFactory 
 async function withSession(
   project: string,
   run: (rig: Rig) => Promise<void>,
-  options: { readonly realMode?: boolean } = {},
+  options: {
+    readonly realMode?: boolean;
+    readonly projectTrusted?: boolean;
+    readonly interactive?: boolean;
+  } = {},
 ): Promise<void> {
   const probe: Probe = {
     ctx: undefined,
@@ -203,6 +207,8 @@ async function withSession(
     respond: (index) =>
       Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 })),
     extensions: [recordSession(probe), compactionExtension(probe, options.realMode === true)],
+    projectTrusted: options.projectTrusted,
+    interactive: options.interactive,
   });
   try {
     await run({ host, ownerKey: mainOwnerKey(host.manager.getSessionId()), probe });
@@ -435,6 +441,37 @@ test("a trusted project sidecar is no longer read", { timeout: 20_000 }, async (
     assert.deepEqual(JSON.parse(await readFile(projectSidecar, "utf8")), SWITCHED_OFF);
   });
 });
+
+test(
+  "an untrusted project sidecar is announced once to an interactive session",
+  { timeout: 20_000 },
+  async () => {
+    await withFreshDirs(async ({ project }) => {
+      const projectSidecar = projectBackgroundSettingsPath(project);
+      await writeSidecar(projectSidecar, JSON.stringify(SWITCHED_OFF));
+      const untrustedUI = { projectTrusted: false, interactive: true };
+      await withSession(
+        project,
+        (rig) => {
+          assert.equal(rig.probe.ctx?.isProjectTrusted(), false, "the project is untrusted");
+          assert.equal(rig.probe.notices.length, 1, rig.probe.notices.join("\n"));
+          assert.ok(rig.probe.notices[0]?.includes(`${projectSidecar} is no longer read`));
+          return Promise.resolve();
+        },
+        untrustedUI,
+      );
+      await withSession(
+        project,
+        (rig) => {
+          assert.deepEqual(rig.probe.notices, [], "the notice is acknowledged");
+          return Promise.resolve();
+        },
+        untrustedUI,
+      );
+      assert.deepEqual(JSON.parse(await readFile(projectSidecar, "utf8")), SWITCHED_OFF);
+    });
+  },
+);
 
 test(
   "a malformed global sidecar keeps the row off, warns once and is never overwritten",

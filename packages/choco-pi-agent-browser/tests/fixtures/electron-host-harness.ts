@@ -58,8 +58,8 @@ export async function runElectronHostStep(
 ): Promise<ElectronHostOutcome> {
   seedLaunchRecords(harness, step);
   await harness.stageResponses(step.responses ?? []);
-  const input = resolveAgentBrowserInput({
-    getBatchPreflightValidationError: () => undefined,
+  const input = await resolveAgentBrowserInput({
+    getBatchPreflightValidationError: () => Promise.resolve(undefined),
     managedSessionActive: harness.state.managedSessionActive,
     params: { electron: step.electron },
   });

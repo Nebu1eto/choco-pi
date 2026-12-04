@@ -1,20 +1,5 @@
-import {
-  closeSync,
-  constants,
-  fchmodSync,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  type Stats,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { lstat, open, type FileHandle } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import {
   arr,
   compile,
@@ -68,7 +53,7 @@ interface CacheFile {
 }
 
 interface OpenedRegularFile {
-  fd: number;
+  handle: FileHandle;
   info: Stats;
 }
 
@@ -129,6 +114,17 @@ export type DiskLookupStatus = "hit" | "miss" | "expired";
 
 let lastResetReason: ResultsResetReason = "unknown";
 let cacheGeneration = 0;
+let sessionEpoch = 0;
+let cacheMutation: Promise<void> = Promise.resolve();
+
+function serializeCacheMutation<Result>(task: () => Promise<Result>): Promise<Result> {
+  const run = cacheMutation.then(task);
+  cacheMutation = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 function recordReset(reason: ResultsResetReason, dropped: number): void {
   cacheGeneration++;
@@ -232,9 +228,9 @@ function cacheFileFromStats(name: string, info: Stats): CacheFile {
   return { name, size: info.size, mtimeMs: info.mtimeMs, dev: info.dev, ino: info.ino };
 }
 
-function closeQuietly(fd: number): void {
+async function closeQuietly(handle: FileHandle): Promise<void> {
   try {
-    closeSync(fd);
+    await handle.close();
   } catch {}
 }
 
@@ -262,17 +258,17 @@ function cacheLimits(limits?: Partial<FetchCacheLimits>): FetchCacheLimits {
   return resolved;
 }
 
-function enforceDirectoryMode(fd: number): void {
+async function enforceDirectoryMode(handle: FileHandle): Promise<void> {
   try {
-    fchmodSync(fd, 0o700);
+    await handle.chmod(0o700);
   } catch (err) {
     if (process.platform !== "win32") throw err;
   }
 }
 
-function enforceFileMode(fd: number): void {
+async function enforceFileMode(handle: FileHandle): Promise<void> {
   try {
-    fchmodSync(fd, 0o600);
+    await handle.chmod(0o600);
   } catch (err) {
     if (process.platform !== "win32") throw err;
   }
@@ -282,75 +278,75 @@ function errorCode(cause: unknown): string | undefined {
   return cause instanceof Error && "code" in cause && isString(cause.code) ? cause.code : undefined;
 }
 
-function safeFetchCacheDir(create: true): string;
-function safeFetchCacheDir(create: false): string | null;
-function safeFetchCacheDir(create: boolean): string | null {
+async function safeFetchCacheDir(create: true): Promise<string>;
+async function safeFetchCacheDir(create: false): Promise<string | null>;
+async function safeFetchCacheDir(create: boolean): Promise<string | null> {
   const dir = getFetchCacheDir();
-  if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const before = lstatCacheDir(dir, create);
+  if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
+  const before = await lstatCacheDir(dir, create);
   if (!before) return null;
   if (before.isSymbolicLink() || !before.isDirectory()) {
     throw new Error("Fetched content cache path is not a safe directory");
   }
-  if (process.platform !== "win32") secureCacheDirHandle(dir, before);
-  const after = lstatSync(dir);
+  if (process.platform !== "win32") await secureCacheDirHandle(dir, before);
+  const after = await lstat(dir);
   if (after.isSymbolicLink() || !after.isDirectory() || !isSameInode(after, before)) {
     throw new Error("Fetched content cache directory changed while securing it");
   }
   return dir;
 }
 
-function lstatCacheDir(dir: string, create: boolean): Stats | null {
+async function lstatCacheDir(dir: string, create: boolean): Promise<Stats | null> {
   try {
-    return lstatSync(dir);
+    return await lstat(dir);
   } catch (cause) {
     if (!create && errorCode(cause) === "ENOENT") return null;
     throw cause;
   }
 }
 
-function secureCacheDirHandle(dir: string, before: Stats): void {
-  const fd = openSync(dir, constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+async function secureCacheDirHandle(dir: string, before: Stats): Promise<void> {
+  const handle = await open(dir, constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   try {
-    const opened = fstatSync(fd);
+    const opened = await handle.stat();
     if (!opened.isDirectory() || !isSameInode(opened, before)) {
       throw new Error("Fetched content cache directory changed while opening");
     }
-    enforceDirectoryMode(fd);
+    await enforceDirectoryMode(handle);
   } catch (cause) {
-    closeQuietly(fd);
+    await closeQuietly(handle);
     throw cause;
   }
-  closeSync(fd);
+  await handle.close();
 }
 
-function openRegularFile(path: string): OpenedRegularFile {
-  const before = lstatSync(path);
+async function openRegularFile(path: string): Promise<OpenedRegularFile> {
+  const before = await lstat(path);
   if (before.isSymbolicLink() || !before.isFile())
     throw new Error("Fetched content cache entry is not a regular file");
-  const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW);
+  const handle = await open(path, constants.O_RDONLY | O_NOFOLLOW);
   try {
-    const info = fstatSync(fd);
+    const info = await handle.stat();
     if (!info.isFile() || !isSameInode(info, before)) {
       throw new Error("Fetched content cache entry changed while opening");
     }
-    return { fd, info };
+    return { handle, info };
   } catch (err) {
-    closeSync(fd);
+    await handle.close();
     throw err;
   }
 }
 
 type CacheUnlinkResult = "removed" | "missing" | "changed" | "error";
 
-function unlinkCacheFile(dir: string, file: CacheFile): CacheUnlinkResult {
+async function unlinkCacheFile(dir: string, file: CacheFile): Promise<CacheUnlinkResult> {
   try {
-    const root = lstatSync(dir);
+    const root = await lstat(dir);
     if (root.isSymbolicLink() || !root.isDirectory()) return "changed";
     const path = join(dir, file.name);
     let current: Stats;
     try {
-      current = lstatSync(path);
+      current = await lstat(path);
     } catch (err) {
       return errorCode(err) === "ENOENT" ? "missing" : "error";
     }
@@ -362,7 +358,7 @@ function unlinkCacheFile(dir: string, file: CacheFile): CacheUnlinkResult {
     )
       return "changed";
     try {
-      unlinkSync(path);
+      await unlink(path);
       return "removed";
     } catch (err) {
       return errorCode(err) === "ENOENT" ? "missing" : "error";
@@ -387,30 +383,30 @@ type CacheListing =
   | { status: "absent" }
   | { status: "failed" };
 
-function pruneFetchCache(
+async function pruneFetchCache(
   now: number,
   limits: FetchCacheLimits,
   preferredKey?: string,
   reservation?: CacheReservation,
-): boolean {
-  const listing = listCacheDirectory();
+): Promise<boolean> {
+  const listing = await listCacheDirectory();
   if (listing.status !== "listed") return listing.status === "absent";
-  const files = collectLiveCacheFiles(listing.dir, listing.entries, now);
+  const files = await collectLiveCacheFiles(listing.dir, listing.entries, now);
   if (!files) return false;
   files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
   return evictOldestCacheFiles(listing.dir, files, limits, preferredKey, reservation);
 }
 
-function listCacheDirectory(): CacheListing {
+async function listCacheDirectory(): Promise<CacheListing> {
   let dir: string | null;
   try {
-    dir = safeFetchCacheDir(false);
+    dir = await safeFetchCacheDir(false);
   } catch {
     return { status: "failed" };
   }
   if (!dir) return { status: "absent" };
   try {
-    return { status: "listed", dir, entries: readdirSync(dir) };
+    return { status: "listed", dir, entries: await readdir(dir) };
   } catch {
     return { status: "failed" };
   }
@@ -420,14 +416,18 @@ function isUnlinked(result: CacheUnlinkResult): boolean {
   return result === "removed" || result === "missing";
 }
 
-function collectLiveCacheFiles(dir: string, entries: string[], now: number): CacheFile[] | null {
+async function collectLiveCacheFiles(
+  dir: string,
+  entries: string[],
+  now: number,
+): Promise<CacheFile[] | null> {
   const files: CacheFile[] = [];
   for (const entry of entries) {
     if (!CACHE_KEY_PATTERN.test(entry) && !CACHE_TMP_PATTERN.test(entry)) continue;
-    const file = statCacheEntry(dir, entry);
+    const file = await statCacheEntry(dir, entry);
     if (!file) continue;
     if (now - file.mtimeMs >= CACHE_TTL_MS) {
-      if (!isUnlinked(unlinkCacheFile(dir, file))) return null;
+      if (!isUnlinked(await unlinkCacheFile(dir, file))) return null;
       continue;
     }
     if (CACHE_KEY_PATTERN.test(entry)) files.push(file);
@@ -435,20 +435,20 @@ function collectLiveCacheFiles(dir: string, entries: string[], now: number): Cac
   return files;
 }
 
-function statCacheEntry(dir: string, entry: string): CacheFile | null {
+async function statCacheEntry(dir: string, entry: string): Promise<CacheFile | null> {
   let opened: OpenedRegularFile;
   try {
-    opened = openRegularFile(join(dir, entry));
+    opened = await openRegularFile(join(dir, entry));
   } catch {
     return null;
   }
   try {
-    enforceFileMode(opened.fd);
+    await enforceFileMode(opened.handle);
   } catch {
-    closeSync(opened.fd);
+    await opened.handle.close();
     return null;
   }
-  closeSync(opened.fd);
+  await opened.handle.close();
   return cacheFileFromStats(entry, opened.info);
 }
 
@@ -466,13 +466,13 @@ function isWithinCacheLimits(usage: CacheUsage, limits: FetchCacheLimits): boole
   return usage.entries <= limits.maxEntries && usage.bytes <= limits.maxBytes;
 }
 
-function evictOldestCacheFiles(
+async function evictOldestCacheFiles(
   dir: string,
   files: CacheFile[],
   limits: FetchCacheLimits,
   preferredKey?: string,
   reservation?: CacheReservation,
-): boolean {
+): Promise<boolean> {
   const attempted = new Set<string>();
   let usage = projectedCacheUsage(files, reservation);
   while (!isWithinCacheLimits(usage, limits)) {
@@ -482,59 +482,55 @@ function evictOldestCacheFiles(
     if (index < 0) break;
     const file = files[index];
     attempted.add(file.name);
-    if (isUnlinked(unlinkCacheFile(dir, file))) files.splice(index, 1);
+    if (isUnlinked(await unlinkCacheFile(dir, file))) files.splice(index, 1);
     usage = projectedCacheUsage(files, reservation);
   }
   return isWithinCacheLimits(usage, limits);
 }
 
-function writeFetchCache(data: StoredSearchData & { urls: ExtractedContent[] }): FetchCacheRef {
+async function writeFetchCache(data: InlineFetchData): Promise<FetchCacheRef> {
   const limits = DEFAULT_CACHE_LIMITS;
   const serialized = JSON.stringify(data);
   const size = Buffer.byteLength(serialized);
   if (size > limits.maxBytes)
     throw new Error(`Fetched content cache entry exceeds ${limits.maxBytes} bytes`);
 
-  const dir = safeFetchCacheDir(true);
+  const dir = await safeFetchCacheDir(true);
   const key = cacheKeyForId(data.id);
-  if (!pruneFetchCache(Date.now(), limits, key, { key, bytes: size })) {
+  if (!(await pruneFetchCache(Date.now(), limits, key, { key, bytes: size }))) {
     throw new Error("Fetched content cache could not reserve space for a new entry");
   }
   const finalPath = join(dir, key);
   const tmpName = `${key}.${process.pid}.${Date.now()}.${randomBytes(16).toString("hex")}.tmp`;
   const tmpPath = join(dir, tmpName);
-  let fd: number | null = null;
+  let handle: FileHandle | null = null;
   let tmpFile: CacheFile | null = null;
   let renamed = false;
   try {
-    fd = openSync(
+    handle = await open(
       tmpPath,
       constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | O_NOFOLLOW,
       0o600,
     );
-    const tmpInfo = fstatSync(fd);
-    tmpFile = cacheFileFromStats(tmpName, tmpInfo);
-    enforceFileMode(fd);
-    writeFileSync(fd, serialized, "utf8");
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = null;
-    safeFetchCacheDir(false);
-    renameSync(tmpPath, finalPath);
+    tmpFile = cacheFileFromStats(tmpName, await handle.stat());
+    await enforceFileMode(handle);
+    await handle.writeFile(serialized, "utf8");
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await safeFetchCacheDir(false);
+    await rename(tmpPath, finalPath);
     renamed = true;
-    const written = lstatSync(finalPath);
+    const written = await lstat(finalPath);
     if (!written.isFile() || !isSameInode(written, tmpFile)) {
       throw new Error("Fetched content cache entry changed after writing");
     }
-    if (!pruneFetchCache(Date.now(), limits, key)) {
+    if (!(await pruneFetchCache(Date.now(), limits, key))) {
       throw new Error("Fetched content cache could not meet its limits after writing");
     }
   } catch (err) {
-    if (fd !== null)
-      try {
-        closeSync(fd);
-      } catch {}
-    if (tmpFile) unlinkCacheFile(dir, { ...tmpFile, name: renamed ? key : tmpName });
+    if (handle) await closeQuietly(handle);
+    if (tmpFile) await unlinkCacheFile(dir, { ...tmpFile, name: renamed ? key : tmpName });
     throw err;
   }
   return { version: FETCH_CACHE_VERSION, key, storedAt: Date.now() };
@@ -587,7 +583,10 @@ const CACHE_MISSING_OR_EXPIRED = "Cached fetched content is missing or expired";
 
 type InlineFetchData = StoredSearchData & { urls: ExtractedContent[] };
 
-function readCachedFetchData(data: StoredSearchData, now = Date.now()): StoredSearchData {
+async function readCachedFetchData(
+  data: StoredSearchData,
+  now = Date.now(),
+): Promise<StoredSearchData> {
   if (data.type !== "fetch") return data;
   if (now - data.timestamp >= CACHE_TTL_MS) {
     return unavailableFetchData(data, CACHE_MISSING_OR_EXPIRED);
@@ -602,12 +601,17 @@ function readCachedFetchData(data: StoredSearchData, now = Date.now()): StoredSe
   return readFetchCacheEntry(data, data.fetchCache);
 }
 
-function readFetchCacheEntry(data: StoredSearchData, ref: FetchCacheRef): StoredSearchData {
+async function readFetchCacheEntry(
+  data: StoredSearchData,
+  ref: FetchCacheRef,
+): Promise<StoredSearchData> {
   const path = fetchCachePath(ref.key);
   if (!path) return unavailableFetchData(data, CACHE_MISSING_OR_EXPIRED);
   try {
-    if (!safeFetchCacheDir(false)) return unavailableFetchData(data, CACHE_MISSING_OR_EXPIRED);
-    const parsed: unknown = JSON.parse(readCacheFileText(path));
+    if (!(await safeFetchCacheDir(false))) {
+      return unavailableFetchData(data, CACHE_MISSING_OR_EXPIRED);
+    }
+    const parsed: unknown = JSON.parse(await readCacheFileText(path));
     if (!isCachedFetchEntry(parsed, data.id)) {
       return unavailableFetchData(data, "Cached fetched content is invalid");
     }
@@ -617,13 +621,13 @@ function readFetchCacheEntry(data: StoredSearchData, ref: FetchCacheRef): Stored
   }
 }
 
-function readCacheFileText(path: string): string {
-  const opened = openRegularFile(path);
+async function readCacheFileText(path: string): Promise<string> {
+  const opened = await openRegularFile(path);
   try {
-    enforceFileMode(opened.fd);
-    return readFileSync(opened.fd, "utf8");
+    await enforceFileMode(opened.handle);
+    return await opened.handle.readFile("utf8");
   } finally {
-    closeQuietly(opened.fd);
+    await closeQuietly(opened.handle);
   }
 }
 
@@ -642,13 +646,13 @@ function cacheReadFailureReason(cause: unknown): string {
   return `Cached fetched content could not be read: ${message}`;
 }
 
-export function pruneExpiredFetchCache(
+export async function pruneExpiredFetchCache(
   now = Date.now(),
   requestedLimits?: Partial<FetchCacheLimits>,
-): void {
+): Promise<void> {
   const limits = cacheLimits(requestedLimits);
   try {
-    pruneFetchCache(now, limits);
+    await serializeCacheMutation(() => pruneFetchCache(now, limits));
   } catch {}
 }
 
@@ -656,17 +660,19 @@ export function storeResult(id: string, data: StoredSearchData): void {
   storedResults.set(id, data);
 }
 
-export function storeFetchedContentResult(
+export async function storeFetchedContentResult(
   id: string,
   data: StoredSearchData & { type: "fetch"; urls: ExtractedContent[] },
-): StoredSearchData {
+): Promise<StoredSearchData | null> {
+  const epoch = sessionEpoch;
   let ref: FetchCacheRef | null = null;
   let cacheError: string | undefined;
   try {
-    ref = writeFetchCache(data);
+    ref = await serializeCacheMutation(() => writeFetchCache(data));
   } catch (err) {
     cacheError = cacheWriteError(err);
   }
+  if (epoch !== sessionEpoch) return null;
   storedResults.set(
     id,
     ref
@@ -676,11 +682,19 @@ export function storeFetchedContentResult(
   return createFetchSessionData(data, ref, cacheError);
 }
 
-export function getResult(id: string): StoredSearchData | null {
+export function getMemoryResult(id: string): StoredSearchData | null {
+  return storedResults.get(id) ?? null;
+}
+
+export async function getResult(id: string): Promise<StoredSearchData | null> {
   const data = storedResults.get(id);
   if (!data) return null;
-  const loaded = readCachedFetchData(data);
-  if (loaded !== data) storedResults.set(id, loaded);
+  return loadMemoryResult(id, data);
+}
+
+async function loadMemoryResult(id: string, data: StoredSearchData): Promise<StoredSearchData> {
+  const loaded = await readCachedFetchData(data);
+  if (loaded !== data && storedResults.get(id) === data) storedResults.set(id, loaded);
   return loaded;
 }
 
@@ -742,9 +756,9 @@ export type StoredResultLookup =
 
 export async function resolveStoredResult(id: string): Promise<StoredResultLookup> {
   const reset = lastResetReason;
-  const memory = getResult(id);
-  if (memory) return { data: memory, source: "memory" };
   const generation = cacheGeneration;
+  const memory = storedResults.get(id);
+  if (memory) return { data: await loadMemoryResult(id, memory), source: "memory" };
   const disk = await readFetchCacheFromDisk(id, Date.now());
   if (generation !== cacheGeneration) {
     if (disk.status === "hit") {
@@ -762,8 +776,8 @@ export async function resolveStoredResult(id: string): Promise<StoredResultLooku
       message: `not in memory (reset by ${lastResetReason}); disk: ${disk.status}`,
     };
   }
-  const raced = getResult(id);
-  if (raced) return { data: raced, source: "memory" };
+  const raced = storedResults.get(id);
+  if (raced) return { data: await loadMemoryResult(id, raced), source: "memory" };
   if (disk.status === "hit") {
     storedResults.set(id, disk.data);
     return { data: disk.data, source: "disk", cached: true, message: "disk: hit" };
@@ -780,26 +794,27 @@ export function getAllResults(): StoredSearchData[] {
   return Array.from(storedResults.values());
 }
 
-export function deleteResult(id: string): boolean {
+export async function deleteResult(id: string): Promise<boolean> {
   const ref = storedResults.get(id)?.fetchCache;
-  if (ref) removeCachedFetchFile(ref);
+  if (ref) await serializeCacheMutation(() => removeCachedFetchFile(ref));
   const deleted = storedResults.delete(id);
   recordReset("delete", deleted ? 1 : 0);
   return deleted;
 }
 
-function removeCachedFetchFile(ref: FetchCacheRef): void {
+async function removeCachedFetchFile(ref: FetchCacheRef): Promise<void> {
   try {
-    const dir = safeFetchCacheDir(false);
+    const dir = await safeFetchCacheDir(false);
     const path = fetchCachePath(ref.key);
     if (!dir || !path) return;
-    const info = lstatSync(path);
+    const info = await lstat(path);
     if (info.isSymbolicLink() || !info.isFile()) return;
-    unlinkCacheFile(dir, cacheFileFromStats(ref.key, info));
+    await unlinkCacheFile(dir, cacheFileFromStats(ref.key, info));
   } catch {}
 }
 
 export function clearResults(reason: ResultsResetReason = "unknown"): void {
+  sessionEpoch++;
   const dropped = storedResults.size;
   storedResults.clear();
   recordReset(reason, dropped);
@@ -880,6 +895,7 @@ export function restoreFromSession(
   ctx: ExtensionContext,
   reason: ResultsResetReason = "unknown",
 ): void {
+  sessionEpoch++;
   const previousIds = new Set(storedResults.keys());
   try {
     restoreBranchResults(ctx);
@@ -893,7 +909,7 @@ export function restoreFromSession(
 function restoreBranchResults(ctx: ExtensionContext): void {
   storedResults.clear();
   const now = Date.now();
-  pruneExpiredFetchCache(now);
+  void pruneExpiredFetchCache(now);
 
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type === "custom" && entry.customType === "web-search-results") {

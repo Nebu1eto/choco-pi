@@ -149,8 +149,8 @@ test("the shipped seed validates, and every seeded value is accepted by its read
     assert.equal(read(manager), expected, `Pi reads ${key}`);
     assert.notEqual(read(pristine), expected, `${key} is not Pi's default`);
   }
-  assert.equal(fuzzyFileMentionsEnabled(agentDir), true, "choco-pi reads fuzzyFileMentions");
-  assert.equal(fuzzyFileMentionsEnabled(path.join(directory, "empty")), false);
+  assert.equal(await fuzzyFileMentionsEnabled(agentDir), true, "choco-pi reads fuzzyFileMentions");
+  assert.equal(await fuzzyFileMentionsEnabled(path.join(directory, "empty")), false);
   const themeName = values.theme;
   assert.ok(isString(themeName));
   const theme: unknown = JSON.parse(

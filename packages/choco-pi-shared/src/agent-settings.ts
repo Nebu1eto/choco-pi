@@ -514,17 +514,23 @@ async function changeAgentSettings<Result>(
   const settingsPath = agentSettingsPath(agentDir);
   await mkdir(path.dirname(settingsPath), { recursive: true });
   let lockLost: Error | undefined;
-  const release = await acquireSettingsLock(settingsPath, (error) => {
+  const onCompromised = (error: Error): void => {
     lockLost = error;
-  });
+  };
+  const releases = [await acquireSettingsLock(settingsPath, onCompromised)];
   try {
+    const target = await resolveWriteTarget(settingsPath);
+    const canonicalTarget = await canonicalFilePath(target);
+    if (canonicalTarget !== (await canonicalFilePath(settingsPath))) {
+      releases.push(await acquireSettingsLock(canonicalTarget, onCompromised));
+    }
     const current = await readSettingsDocument(settingsPath);
     if (current.kind === "invalid") {
       throw new AgentSettingsInvalidError(`${settingsPath}: ${current.reason}`);
     }
     const { document, result } = await change(current.kind === "ok" ? current.document : undefined);
     if (document !== undefined) {
-      await writeSettingsDocument(settingsPath, document, () => {
+      await writeSettingsDocument(target, document, () => {
         if (lockLost !== undefined) {
           throw new AgentSettingsLockError(`${settingsPath}: settings lock lost before write`, {
             cause: lockLost,
@@ -534,8 +540,12 @@ async function changeAgentSettings<Result>(
     }
     return result;
   } finally {
-    await releaseSettingsLock(release);
+    for (const release of releases.toReversed()) await releaseSettingsLock(release);
   }
+}
+
+async function canonicalFilePath(filePath: string): Promise<string> {
+  return path.join(await realpath(path.dirname(filePath)), path.basename(filePath));
 }
 
 async function acquireSettingsLock(
@@ -632,11 +642,10 @@ function jsonFailureDetail(detail: string, kind: string): string {
 }
 
 async function writeSettingsDocument(
-  settingsPath: string,
+  target: string,
   document: SettingsObject,
   assertLockHeld: () => void,
 ): Promise<void> {
-  const target = await resolveWriteTarget(settingsPath);
   const mode = await existingMode(target);
   const tempPath = path.join(
     path.dirname(target),

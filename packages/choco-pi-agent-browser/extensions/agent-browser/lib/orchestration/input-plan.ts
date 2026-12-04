@@ -278,7 +278,7 @@ interface InputResolutionOptions {
   getBatchPreflightValidationError: (
     args: string[],
     stdin: string | undefined,
-  ) => string | undefined;
+  ) => Promise<string | undefined>;
   managedSessionActive: boolean;
   params: AgentBrowserExecuteParams;
 }
@@ -431,24 +431,24 @@ function getCompileError(compiled: CompiledInputModes): string | undefined {
   );
 }
 
-function getToolArgsError(
+async function getToolArgsError(
   options: InputResolutionOptions,
   modes: ResolvedInputModes,
   toolInput: ResolvedAgentBrowserInputBase,
-): string | undefined {
+): Promise<string | undefined> {
   if (modes.compiledElectron || modes.compiledScript) return undefined;
   return (
     validateToolArgs(toolInput.toolArgs) ??
-    options.getBatchPreflightValidationError(toolInput.toolArgs, toolInput.toolStdin)
+    (await options.getBatchPreflightValidationError(toolInput.toolArgs, toolInput.toolStdin))
   );
 }
 
-function getInputValidationError(
+async function getInputValidationError(
   options: InputResolutionOptions,
   compiled: CompiledInputModes,
   modes: ResolvedInputModes,
   toolInput: ResolvedAgentBrowserInputBase,
-): string | undefined {
+): Promise<string | undefined> {
   const { params } = options;
   const inputModeError =
     countInputModes(compiled, modes.hasExplicitArgs) !== 1 ? INPUT_MODE_ERROR : undefined;
@@ -460,7 +460,7 @@ function getInputValidationError(
     getTimeoutMsError(params, modes) ??
     getScriptSessionModeError(params, modes) ??
     getAttachedQaSessionError(params, modes, options.managedSessionActive) ??
-    getToolArgsError(options, modes, toolInput)
+    (await getToolArgsError(options, modes, toolInput))
   );
 }
 
@@ -609,13 +609,13 @@ function buildValidInput(
   return { ...resolvedBase, kind: "args", status: "valid" };
 }
 
-export function resolveAgentBrowserInput(
+export async function resolveAgentBrowserInput(
   options: InputResolutionOptions,
-): ResolvedAgentBrowserInput {
+): Promise<ResolvedAgentBrowserInput> {
   const compiled = compileInputModes(options.params);
   const modes = resolveInputModes(options.params, compiled);
   const resolvedBase = resolveToolInput(options.params, modes);
-  const validationError = getInputValidationError(options, compiled, modes, resolvedBase);
+  const validationError = await getInputValidationError(options, compiled, modes, resolvedBase);
   const redacted = redactInputModes(modes);
   if (validationError) return buildInvalidInput(resolvedBase, modes, redacted, validationError);
   return buildValidInput(resolvedBase, modes, redacted);

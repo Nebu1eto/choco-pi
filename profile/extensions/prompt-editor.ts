@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { FuzzyMentionEditor } from "../../packages/choco-pi-ui/extensions/fuzzy-mention/editor.ts";
 import { IgnoreAwareFileCache } from "../../packages/choco-pi-ui/extensions/fuzzy-mention/file-cache.ts";
@@ -365,10 +365,9 @@ export function installPromptEditorWhenReady(
   schedule(tryInstall, intervalMs);
 }
 
-function readFuzzyMentionsFlag(settingsPath: string): boolean | undefined {
-  if (!existsSync(settingsPath)) return undefined;
+async function readFuzzyMentionsFlag(settingsPath: string): Promise<boolean | undefined> {
   try {
-    const settings = jsonObjectOf(parseJsonValue(readFileSync(settingsPath, "utf8")));
+    const settings = jsonObjectOf(parseJsonValue(await readFile(settingsPath, "utf8")));
     if (settings === undefined) return undefined;
     const enabled = settings[FUZZY_FILE_MENTIONS_SETTING];
     return isBoolean(enabled) ? enabled : undefined;
@@ -377,13 +376,16 @@ function readFuzzyMentionsFlag(settingsPath: string): boolean | undefined {
   }
 }
 
-export function fuzzyFileMentionsEnabled(agentDir = getAgentDir(), projectDir?: string): boolean {
+export async function fuzzyFileMentionsEnabled(
+  agentDir = getAgentDir(),
+  projectDir?: string,
+): Promise<boolean> {
   const project =
     projectDir === undefined
       ? undefined
-      : readFuzzyMentionsFlag(join(projectDir, ".pi", "settings.json"));
+      : await readFuzzyMentionsFlag(join(projectDir, ".pi", "settings.json"));
   if (project !== undefined) return project;
-  return readFuzzyMentionsFlag(join(agentDir, "settings.json")) === true;
+  return (await readFuzzyMentionsFlag(join(agentDir, "settings.json"))) === true;
 }
 
 export type PromptEditorOptions = {
@@ -447,7 +449,10 @@ function resetPromptEditorSession(runtime: PromptEditorRuntime): void {
   runtime.zentuiInstall = undefined;
 }
 
-function startPromptEditorSession(runtime: PromptEditorRuntime, ctx: ExtensionContext): void {
+async function startPromptEditorSession(
+  runtime: PromptEditorRuntime,
+  ctx: ExtensionContext,
+): Promise<void> {
   const { controller, suggestions, store } = runtime;
   resetPromptEditorSession(runtime);
   const generation = controller.advance();
@@ -462,7 +467,9 @@ function startPromptEditorSession(runtime: PromptEditorRuntime, ctx: ExtensionCo
     suggestion: suggestions.slot,
   };
   showStash(store.get() !== undefined);
-  if (fuzzyFileMentionsEnabled(runtime.agentDir(), ctx.cwd)) {
+  const fuzzyMentions = await fuzzyFileMentionsEnabled(runtime.agentDir(), ctx.cwd);
+  if (!isCurrent()) return;
+  if (fuzzyMentions) {
     installFuzzyMentionEditor(runtime, ctx, state, isCurrent);
     return;
   }
@@ -517,9 +524,7 @@ export function createPromptEditor(options: PromptEditorOptions = {}): (pi: Exte
     };
     const { controller, suggestions } = runtime;
 
-    pi.on("session_start", (_event, ctx) => {
-      startPromptEditorSession(runtime, ctx);
-    });
+    pi.on("session_start", (_event, ctx) => startPromptEditorSession(runtime, ctx));
     pi.on("input", (event, ctx) => {
       suggestions.invalidate();
       if (event.source !== "interactive") return undefined;

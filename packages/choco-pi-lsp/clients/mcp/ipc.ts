@@ -14,7 +14,7 @@ import {
 import type { RuntimeGuard, RuntimeValue } from "../../tools/runtime-values.ts";
 import { isRuntimeNumber, isRuntimeString } from "../../tools/runtime-values.ts";
 import { isObjectRecord, type LspBoundaryValue } from "../runtime-guards.ts";
-import { LspDiagnosticSchema } from "../lsp/client/schemas.ts";
+import { LspDiagnosticSchema, LspWireDiagnosticSchema } from "../lsp/client/schemas.ts";
 import { isMcpAnalyzeResult } from "./analyze-result-schema.ts";
 
 import * as crypto from "node:crypto";
@@ -114,7 +114,7 @@ const LspCodeActionSchema = obj(
   {
     title: str(),
     kind: opt(str()),
-    diagnostics: opt(arr(LspDiagnosticSchema)),
+    diagnostics: opt(arr(LspWireDiagnosticSchema)),
     edit: opt(unknown()),
     command: opt(unknown()),
     data: opt(unknown()),

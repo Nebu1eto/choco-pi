@@ -37,9 +37,10 @@ async function editNumericSetting(
   item: SettingItem,
   label: NumericLabel,
   applyValue: (id: string, value: string) => void,
+  isCurrent: () => boolean,
 ): Promise<void> {
   let input = await ui.input(label(item), item.currentValue);
-  while (input !== undefined) {
+  while (input !== undefined && isCurrent()) {
     const trimmed = input.trim();
     if (trimmed !== "" && Number.isInteger(Number(trimmed))) {
       applyValue(item.id, String(Number(trimmed)));
@@ -54,11 +55,12 @@ async function editChoiceSetting(
   ui: HeadlessUI,
   item: SettingItem,
   applyValue: (id: string, value: string) => void,
+  isCurrent: () => boolean,
 ): Promise<void> {
   const values = item.values ?? [];
   if (values.length === 0) return;
   const value = await ui.select(`${item.label} (current: ${item.currentValue})`, values);
-  if (value !== undefined) applyValue(item.id, value);
+  if (value !== undefined && isCurrent()) applyValue(item.id, value);
 }
 
 export async function editSettingsWithDialogs(
@@ -66,17 +68,21 @@ export async function editSettingsWithDialogs(
   buildItems: () => SettingItem[],
   applyValue: (id: string, value: string) => void,
   numeric: { ids: ReadonlySet<string>; label: NumericLabel },
+  isCurrent: () => boolean,
 ): Promise<void> {
-  for (;;) {
+  while (isCurrent()) {
     const item = await selectItem(
       ui,
       "Subagent settings",
       buildItems(),
       (entry) => `${entry.label}: ${entry.currentValue}`,
     );
-    if (!item) return;
-    if (numeric.ids.has(item.id)) await editNumericSetting(ui, item, numeric.label, applyValue);
-    else await editChoiceSetting(ui, item, applyValue);
+    if (!item || !isCurrent()) return;
+    if (numeric.ids.has(item.id)) {
+      await editNumericSetting(ui, item, numeric.label, applyValue, isCurrent);
+    } else {
+      await editChoiceSetting(ui, item, applyValue, isCurrent);
+    }
   }
 }
 

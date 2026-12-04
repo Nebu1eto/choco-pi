@@ -50,7 +50,7 @@ const { clearCloneCache, extractGitHub } = await import("../github-extract.ts");
 
 after(async () => {
   globalThis.fetch = originalFetch;
-  clearCloneCache();
+  await clearCloneCache();
   await chmod(join(fixtureRepo, "locked.txt"), 0o600).catch(() => undefined);
   await rm(root, { recursive: true, force: true });
 });

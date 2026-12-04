@@ -59,15 +59,23 @@ export type JsonValue = string | number | boolean | null | JsonObject | JsonValu
 
 const LspPositionSchema = obj({ line: finiteNum(), character: finiteNum() }, { open: true });
 
+const LspDiagnosticSeveritySchema = oneOf([1, 2, 3, 4]);
+
+const lspDiagnosticFields = {
+  message: str(),
+  range: obj({ start: LspPositionSchema, end: LspPositionSchema }, { open: true }),
+  code: opt(union([str(), finiteNum()])),
+  source: opt(str()),
+  serverId: opt(str()),
+};
+
 export const LspDiagnosticSchema = obj(
-  {
-    severity: oneOf([1, 2, 3, 4]),
-    message: str(),
-    range: obj({ start: LspPositionSchema, end: LspPositionSchema }, { open: true }),
-    code: opt(union([str(), finiteNum()])),
-    source: opt(str()),
-    serverId: opt(str()),
-  },
+  { severity: LspDiagnosticSeveritySchema, ...lspDiagnosticFields },
+  { open: true },
+);
+
+export const LspWireDiagnosticSchema = obj(
+  { severity: opt(LspDiagnosticSeveritySchema), ...lspDiagnosticFields },
   { open: true },
 );
 

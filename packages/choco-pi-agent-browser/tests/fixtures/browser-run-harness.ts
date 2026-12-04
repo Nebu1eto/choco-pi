@@ -154,8 +154,8 @@ export async function createBrowserRunHarness(): Promise<BrowserRunHarness> {
 
   const run = async (scenario: RunScenario): Promise<RunOutcome> => {
     await stageResponses(scenario.responses ?? []);
-    const input = resolveAgentBrowserInput({
-      getBatchPreflightValidationError: () => undefined,
+    const input = await resolveAgentBrowserInput({
+      getBatchPreflightValidationError: () => Promise.resolve(undefined),
       managedSessionActive: state.managedSessionActive,
       params: scenario.params,
     });

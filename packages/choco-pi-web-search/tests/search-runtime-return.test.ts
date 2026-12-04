@@ -86,7 +86,7 @@ const QUERY_FAILED = {
 };
 const QUERY_BARE_FAILURE = { query: "third", answer: "", results: [], error: "plain" };
 
-test("buildSearchReturn renders results, summaries, stored content, and details", (t) => {
+test("buildSearchReturn renders results, summaries, stored content, and details", async (t) => {
   const variants: ReturnOptions[] = [
     { queryList: ["first"], results: [QUERY_OK], urls: [], includeContent: false },
     {
@@ -136,14 +136,17 @@ test("buildSearchReturn renders results, summaries, stored content, and details"
       approvedSummary: "   ",
     },
   ];
-  const outcomes = variants.map((variant) => {
+  const outcomes = [];
+  for (const variant of variants) {
     const payloadStart = harness.appendedPayloads.length;
-    const result = searchRuntime().buildSearchReturn(variant);
+    const result = await searchRuntime().buildSearchReturn(variant);
     const entries = harness.appendedPayloads.slice(payloadStart);
     const details = result.details;
     assert.ok(isReturnIds(details));
-    return normalizeIds(JSON.stringify({ result, entries }), [details.searchId, details.fetchId]);
-  });
+    outcomes.push(
+      normalizeIds(JSON.stringify({ result, entries }), [details.searchId, details.fetchId]),
+    );
+  }
   t.assert.snapshot(outcomes);
 });
 

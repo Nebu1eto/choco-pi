@@ -28,6 +28,12 @@ async function readText(path: string): Promise<string> {
   return readFile(path, "utf-8");
 }
 
+async function tempDirWithCopy(t: TestContext, source: string): Promise<string> {
+  const dir = await tempDir(t);
+  await copyFile(source, join(dir, "subagents.json"));
+  return dir;
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await lstat(path);
@@ -116,35 +122,53 @@ test("an existing chocoPi.subagents section wins over a regular legacy file", as
   });
 });
 
-test("a symlinked subagents.json is read-only defaults that chocoPi.subagents overrides", async (t) => {
+test("the installer link to the bundled defaults is read-only defaults that chocoPi.subagents overrides", async (t) => {
   const agentDir = await tempDir(t);
-  const profileDir = await tempDir(t);
-  const defaultsFile = join(profileDir, "subagents.json");
   const link = join(agentDir, "subagents.json");
   const settingsPath = join(agentDir, "settings.json");
-  const defaults = { maxConcurrent: 10, fleetView: true, fallbackSubagent: "general" };
-  await writeFile(defaultsFile, JSON.stringify(defaults));
-  await symlink(defaultsFile, link);
+  const defaultsText = await readText(BUNDLED_DEFAULTS);
+  const defaults = await loadSettings(await tempDirWithCopy(t, BUNDLED_DEFAULTS));
+  await symlink(BUNDLED_DEFAULTS, link);
   await writeFile(settingsPath, JSON.stringify({ chocoPi: { subagents: { maxConcurrent: 4 } } }));
 
   assert.deepEqual(await loadSettings(agentDir), { ...defaults, maxConcurrent: 4 });
   assert.equal((await lstat(link)).isSymbolicLink(), true);
   assert.equal(await exists(`${link}.migrated`), false);
-  assert.deepEqual(JSON.parse(await readText(defaultsFile)), defaults);
 
   assert.equal(
     await saveSettings(
-      ["maxConcurrent", "fleetView", "fallbackSubagent"],
-      { maxConcurrent: 4, fleetView: false, fallbackSubagent: "general" },
+      ["maxConcurrent", "fleetView"],
+      { maxConcurrent: 4, fleetView: !defaults.fleetView },
       agentDir,
     ),
     true,
   );
   assert.deepEqual(JSON.parse(await readText(settingsPath)), {
-    chocoPi: { subagents: { maxConcurrent: 4, fleetView: false } },
+    chocoPi: { subagents: { maxConcurrent: 4, fleetView: !defaults.fleetView } },
   });
-  assert.deepEqual(JSON.parse(await readText(defaultsFile)), defaults);
+  assert.equal(await readText(BUNDLED_DEFAULTS), defaultsText);
   assert.equal((await lstat(link)).isSymbolicLink(), true);
+});
+
+test("a user-managed subagents.json link migrates once and leaves its target alone", async (t) => {
+  const agentDir = await tempDir(t);
+  const dotfiles = await tempDir(t);
+  const userFile = join(dotfiles, "subagents.json");
+  const link = join(agentDir, "subagents.json");
+  const settingsPath = join(agentDir, "settings.json");
+  await writeFile(userFile, JSON.stringify({ maxConcurrent: 3 }));
+  await symlink(userFile, link);
+
+  assert.deepEqual(await loadSettings(agentDir), { maxConcurrent: 3 });
+  assert.deepEqual(JSON.parse(await readText(settingsPath)), {
+    chocoPi: { subagents: { maxConcurrent: 3 } },
+  });
+  assert.equal(await exists(link), false);
+  assert.equal((await lstat(`${link}.migrated`)).isSymbolicLink(), true);
+  assert.deepEqual(JSON.parse(await readText(userFile)), { maxConcurrent: 3 });
+
+  await writeFile(userFile, JSON.stringify({ maxConcurrent: 4 }));
+  assert.deepEqual(await loadSettings(agentDir), { maxConcurrent: 3 });
 });
 
 test("a regular copy of the bundled defaults stays in place as defaults", async (t) => {

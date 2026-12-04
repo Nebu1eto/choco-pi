@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { arr, bool, compile, lit, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { generateId, getResult, storeResult } from "./storage.ts";
+import { generateId, getMemoryResult, storeResult } from "./storage.ts";
 import type { SearchResult } from "./search-types.ts";
 import type { ExtractedContent } from "./extract.ts";
 import { nonEmptyString } from "./value-guards.ts";
@@ -481,7 +481,7 @@ function isResearchArtifact<Value>(value: Value): value is Value & ResearchArtif
 }
 
 export function getResearchArtifact(id: string): ResearchArtifact | null {
-  const data = getResult(id);
+  const data = getMemoryResult(id);
   if (data?.type !== "research" || !isResearchArtifact(data.artifact)) return null;
   return data.artifact;
 }

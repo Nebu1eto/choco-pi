@@ -142,7 +142,12 @@ function watchIfPresent(
   try {
     return start(directory);
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    )
+      return undefined;
     throw error;
   }
 }

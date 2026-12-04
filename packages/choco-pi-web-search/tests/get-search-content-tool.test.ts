@@ -103,7 +103,7 @@ function storeSearchFixtures(): void {
   storeResult("badsearch", { id: "badsearch", type: "search", timestamp: 1 });
 }
 
-function storeFetchFixtures(): void {
+async function storeFetchFixtures(): Promise<void> {
   const urls = [
     {
       url: "https://a.test/doc",
@@ -114,8 +114,13 @@ function storeFetchFixtures(): void {
     { url: "https://b.test/x", title: "", content: "", error: "HTTP 404: Not Found" },
     { url: "https://c.test/short", title: "", content: "short body", error: null },
   ];
-  storeFetchedContentResult("fetch1", { id: "fetch1", type: "fetch", timestamp: Date.now(), urls });
-  storeFetchedContentResult("fetch0", {
+  await storeFetchedContentResult("fetch1", {
+    id: "fetch1",
+    type: "fetch",
+    timestamp: Date.now(),
+    urls,
+  });
+  await storeFetchedContentResult("fetch0", {
     id: "fetch0",
     type: "fetch",
     timestamp: Date.now(),
@@ -125,7 +130,7 @@ function storeFetchFixtures(): void {
 
 storeResearchFixtures();
 storeSearchFixtures();
-storeFetchFixtures();
+await storeFetchFixtures();
 
 function observe(result: AgentToolResult<unknown>) {
   return {

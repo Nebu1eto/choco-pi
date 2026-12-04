@@ -88,16 +88,16 @@ function isCleanupOnlySteps(steps: string[][]): boolean {
   );
 }
 
-function collectActiveRecordingDestinations(
-  reservations: Iterable<ActiveRecordingReservation>,
+async function collectActiveRecordingDestinations(
+  reservations: readonly ActiveRecordingReservation[],
   cleanupOnly: boolean,
-): ActiveRecordingDestinationsResult {
+): Promise<ActiveRecordingDestinationsResult> {
   const destinations = new Set<string>();
   for (const reservation of reservations) {
     try {
       for (const destination of enumerateRecordingReservationDestinations(reservation))
         destinations.add(
-          canonicalizeExplicitArtifactDestination(reservation.cwd, destination.absolutePath),
+          await canonicalizeExplicitArtifactDestination(reservation.cwd, destination.absolutePath),
         );
     } catch (canonicalizationError) {
       if (!cleanupOnly) {
@@ -114,14 +114,14 @@ function collectActiveRecordingDestinations(
   return { destinations };
 }
 
-function canonicalizeOutputPath(
+async function canonicalizeOutputPath(
   options: ArtifactPreflightOptions,
   activeRecordingDestinations: Set<string>,
-): CanonicalPathResult {
+): Promise<CanonicalPathResult> {
   if (!options.outputPath) return {};
   let path: string;
   try {
-    path = canonicalizeExplicitArtifactDestination(
+    path = await canonicalizeExplicitArtifactDestination(
       options.cwd,
       normalizeRequestedOutputPath(options.outputPath),
     );
@@ -161,11 +161,11 @@ class ArtifactStepPreflight {
     this.canonicalOutputPath = canonicalOutputPath;
   }
 
-  getStepError(step: string[], index: number): string | undefined {
+  async getStepError(step: string[], index: number): Promise<string | undefined> {
     const commandStep = extractUpstreamCommandTokens(step);
     const batchError = this.batch ? this.getBatchStepError(step, commandStep, index) : undefined;
     if (batchError) return batchError;
-    const destinationError = this.getDestinationError(commandStep, index);
+    const destinationError = await this.getDestinationError(commandStep, index);
     if (destinationError) return destinationError;
     if (this.batch && commandStep[0] === "screenshot" && step.includes("--annotate")) {
       return [
@@ -194,12 +194,15 @@ class ArtifactStepPreflight {
     return undefined;
   }
 
-  private getDestinationError(commandStep: string[], index: number): string | undefined {
+  private async getDestinationError(
+    commandStep: string[],
+    index: number,
+  ): Promise<string | undefined> {
     const artifactDestination = getExplicitArtifactDestination(commandStep);
     if (!artifactDestination) return undefined;
     let canonicalDestination: string;
     try {
-      canonicalDestination = canonicalizeExplicitArtifactDestination(
+      canonicalDestination = await canonicalizeExplicitArtifactDestination(
         this.options.cwd,
         artifactDestination,
       );
@@ -227,17 +230,18 @@ class ArtifactStepPreflight {
   }
 }
 
-export function getArtifactPreflightValidationError(
+export async function getArtifactPreflightValidationError(
   options: ArtifactPreflightOptions,
-): string | undefined {
+): Promise<string | undefined> {
+  const activeRecordingReservations = Array.from(options.activeRecordingReservations ?? []);
   const { batch, error, steps } = getArtifactCommandSteps(options.args, options.stdin);
   if (error) return error;
-  const active = collectActiveRecordingDestinations(
-    options.activeRecordingReservations ?? [],
+  const active = await collectActiveRecordingDestinations(
+    activeRecordingReservations,
     isCleanupOnlySteps(steps),
   );
   if (active.error) return active.error;
-  const outputPath = canonicalizeOutputPath(options, active.destinations);
+  const outputPath = await canonicalizeOutputPath(options, active.destinations);
   if (outputPath.error) return outputPath.error;
   const stepPreflight = new ArtifactStepPreflight(
     options,
@@ -246,7 +250,7 @@ export function getArtifactPreflightValidationError(
     outputPath.path,
   );
   for (const [index, step] of steps.entries()) {
-    const stepError = stepPreflight.getStepError(step, index);
+    const stepError = await stepPreflight.getStepError(step, index);
     if (stepError) return stepError;
   }
   return undefined;
@@ -267,7 +271,7 @@ export async function getRecordingDestinationPreflightError(options: {
       activeAbsolutePaths.add(destination.absolutePath);
   }
   const outputAbsolutePath = options.outputPath
-    ? canonicalizeExplicitArtifactDestination(
+    ? await canonicalizeExplicitArtifactDestination(
         options.cwd,
         normalizeRequestedOutputPath(options.outputPath),
       )
@@ -279,13 +283,13 @@ export async function getRecordingDestinationPreflightError(options: {
     const videoPath = getExplicitArtifactDestination(command);
     if (!videoPath) continue;
     destinations.push({
-      absolutePath: canonicalizeExplicitArtifactDestination(options.cwd, videoPath),
+      absolutePath: await canonicalizeExplicitArtifactDestination(options.cwd, videoPath),
       path: videoPath,
     });
     const contactSheet = getRecordingContactSheetRequest(command, options.cwd).destination;
     if (contactSheet)
       destinations.push({
-        absolutePath: canonicalizeExplicitArtifactDestination(
+        absolutePath: await canonicalizeExplicitArtifactDestination(
           options.cwd,
           contactSheet.absolutePath,
         ),

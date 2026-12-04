@@ -1,5 +1,5 @@
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readlink, realpath } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -259,7 +259,9 @@ async function inspectAgentDirSettingsFile(agentDir: string): Promise<AgentDirSe
   } catch {
     return { kind: "absent" };
   }
-  if (isSymbolicLink) return { kind: "defaults", settings: await readSettingsFile(path) };
+  if (isSymbolicLink && (await linksToBundledDefaults(path))) {
+    return { kind: "defaults", settings: await readSettingsFile(path) };
+  }
   const text = await readTextIfExists(path).catch(() => undefined);
   const settings = text === undefined ? undefined : settingsFromText(text);
   if (settings === undefined) return { kind: "user" };
@@ -267,6 +269,20 @@ async function inspectAgentDirSettingsFile(agentDir: string): Promise<AgentDirSe
   return bundled !== undefined && isDeepStrictEqual(settings, bundled)
     ? { kind: "defaults", settings }
     : { kind: "user" };
+}
+
+async function linksToBundledDefaults(link: string): Promise<boolean> {
+  try {
+    const destination = resolve(dirname(link), await readlink(link));
+    if (destination === BUNDLED_DEFAULTS_PATH) return true;
+    const [linkTarget, bundledTarget] = await Promise.all([
+      realpath(link),
+      realpath(BUNDLED_DEFAULTS_PATH),
+    ]);
+    return linkTarget === bundledTarget;
+  } catch {
+    return false;
+  }
 }
 
 async function loadDefaultSettings(agentDir: string): Promise<SubagentsSettings> {

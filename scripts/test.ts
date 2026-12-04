@@ -130,7 +130,12 @@ export function isolatedProfileEnv(
 }
 
 export function isolatedProfileArgs(root: string, args: readonly string[]): string[] {
-  return ["--import", pathToFileURL(path.join(root, PROFILE_ISOLATION_MODULE)).href, ...args];
+  return [
+    "--import",
+    pathToFileURL(path.join(root, PROFILE_ISOLATION_MODULE)).href,
+    "--test-isolation=process",
+    ...args,
+  ];
 }
 
 export function testNiceness(current: number, requested: string | undefined): number | undefined {

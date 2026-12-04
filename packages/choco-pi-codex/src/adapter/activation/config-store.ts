@@ -68,6 +68,7 @@ let globalWrites: Promise<CodexConversionConfigCommit> = Promise.resolve({
 });
 const pendingConfigWarnings: string[] = [];
 const queuedConfigWarnings = new Set<string>();
+const projectConfigWrites = new Map<string, Promise<void>>();
 
 function isRecord(value: BoundaryValue): value is JsonObject {
   return isJsonObject(value);
@@ -121,6 +122,20 @@ async function writeConfigTextAtomic(configPath: string, text: string): Promise<
 
 function writeConfigDocumentAtomic(configPath: string, document: JsonObject): Promise<void> {
   return writeConfigTextAtomic(configPath, `${JSON.stringify(document, null, 2)}\n`);
+}
+
+function serializeProjectConfigWrite<T>(configPath: string, write: () => Promise<T>): Promise<T> {
+  const previous = projectConfigWrites.get(configPath) ?? Promise.resolve();
+  const result = previous.then(write);
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  projectConfigWrites.set(configPath, settled);
+  void settled.then(() => {
+    if (projectConfigWrites.get(configPath) === settled) projectConfigWrites.delete(configPath);
+  });
+  return result;
 }
 
 function withoutProjectOnlyConfig(config: CodexConversionConfig): CodexConversionConfig {
@@ -440,19 +455,21 @@ export async function setProjectCodexCacheKeepalive(
   if (!projectTrusted)
     return { ok: false, error: "Trust this folder before changing project cache keepalive" };
   const path = getProjectCodexConversionConfigPath(cwd);
-  try {
-    const existing = await loadConfigDocument(path);
-    if (existing !== undefined && !isRecord(existing))
-      return { ok: false, error: "Project config is not a JSON object" };
-    await writeOrRemoveProjectDocument(path, withProjectCacheKeepalive(existing ?? {}, enabled));
-    return { ok: true };
-  } catch (error) {
-    const message = errorMessage(error);
-    console.warn(
-      `[pi-codex-conversion] Failed to write project cache keepalive ${path}: ${message}`,
-    );
-    return { ok: false, error: message };
-  }
+  return serializeProjectConfigWrite(path, async () => {
+    try {
+      const existing = await loadConfigDocument(path);
+      if (existing !== undefined && !isRecord(existing))
+        return { ok: false, error: "Project config is not a JSON object" };
+      await writeOrRemoveProjectDocument(path, withProjectCacheKeepalive(existing ?? {}, enabled));
+      return { ok: true };
+    } catch (error) {
+      const message = errorMessage(error);
+      console.warn(
+        `[pi-codex-conversion] Failed to write project cache keepalive ${path}: ${message}`,
+      );
+      return { ok: false, error: message };
+    }
+  });
 }
 
 async function writeFolderConfig(
@@ -477,7 +494,9 @@ export async function materializeFolderCodexConversionConfig(
   if (projectConfigAliasesGlobal(cwd, globalConfigPath)) {
     return { ok: false, error: ALIASED_FOLDER_ERROR };
   }
-  return writeFolderConfig(cwd, await loadLayeredCodexConversionConfig(cwd, globalConfigPath));
+  return serializeProjectConfigWrite(getProjectCodexConversionConfigPath(cwd), async () =>
+    writeFolderConfig(cwd, await loadLayeredCodexConversionConfig(cwd, globalConfigPath)),
+  );
 }
 
 export async function updateFolderCodexConversionConfig(
@@ -488,13 +507,15 @@ export async function updateFolderCodexConversionConfig(
   if (!projectTrusted)
     return { ok: false, error: "Trust this folder before changing folder settings" };
   if (projectConfigAliasesGlobal(cwd)) return { ok: false, error: ALIASED_FOLDER_ERROR };
-  let config: CodexConversionConfig;
-  try {
-    config = update(await loadLayeredCodexConversionConfig(cwd));
-  } catch (error) {
-    return { ok: false, error: errorMessage(error) };
-  }
-  return writeFolderConfig(cwd, config);
+  return serializeProjectConfigWrite(getProjectCodexConversionConfigPath(cwd), async () => {
+    let config: CodexConversionConfig;
+    try {
+      config = update(await loadLayeredCodexConversionConfig(cwd));
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+    return writeFolderConfig(cwd, config);
+  });
 }
 
 function withoutOwnedFolderKeys(project: JsonObject): JsonObject {
@@ -519,16 +540,18 @@ export async function clearFolderCodexConversionConfig(
     return { ok: false, error: "Trust this folder before changing folder settings" };
   if (projectConfigAliasesGlobal(cwd)) return { ok: true };
   const path = getProjectCodexConversionConfigPath(cwd);
-  const project = await loadProjectCodexConversionDocument(cwd);
-  if (!project) return { ok: true };
-  try {
-    await writeOrRemoveProjectDocument(path, withoutOwnedFolderKeys(project));
-    return { ok: true };
-  } catch (error) {
-    const message = errorMessage(error);
-    console.warn(`[pi-codex-conversion] Failed to clear folder config ${path}: ${message}`);
-    return { ok: false, error: message };
-  }
+  return serializeProjectConfigWrite(path, async () => {
+    const project = await loadProjectCodexConversionDocument(cwd);
+    if (!project) return { ok: true };
+    try {
+      await writeOrRemoveProjectDocument(path, withoutOwnedFolderKeys(project));
+      return { ok: true };
+    } catch (error) {
+      const message = errorMessage(error);
+      console.warn(`[pi-codex-conversion] Failed to clear folder config ${path}: ${message}`);
+      return { ok: false, error: message };
+    }
+  });
 }
 
 export async function writeProjectCodexConversionText(

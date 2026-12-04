@@ -66,7 +66,7 @@ export function abortPendingFetches(): void {
 
 export function handleSessionChange(ctx: ExtensionContext, reason: ResultsResetReason): void {
   abortPendingFetches();
-  clearCloneCache();
+  void clearCloneCache();
   sessionActive = true;
   restoreFromSession(ctx, reason);
   widgetUnsubscribe?.();
@@ -97,7 +97,7 @@ export function toggleActivityWidget(ctx: ExtensionContext): void {
 export function shutdownSessionState(): void {
   sessionActive = false;
   abortPendingFetches();
-  clearCloneCache();
+  void clearCloneCache();
   clearResults("shutdown");
   widgetUnsubscribe?.();
   widgetUnsubscribe = null;
@@ -184,7 +184,7 @@ function startBackgroundFetch(pi: ExtensionAPI, urls: string[]): string | null {
   pendingFetches.set(fetchId, controller);
   const isCurrentFetch = () => sessionActive && pendingFetches.has(fetchId);
   fetchAllContent(urls, controller.signal)
-    .then((fetched) => {
+    .then(async (fetched) => {
       if (!isCurrentFetch()) return;
       const data = {
         id: fetchId,
@@ -192,7 +192,9 @@ function startBackgroundFetch(pi: ExtensionAPI, urls: string[]): string | null {
         timestamp: Date.now(),
         urls: stripThumbnails(fetched),
       } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
-      pi.appendEntry("web-search-results", storeFetchedContentResult(fetchId, data));
+      const sessionData = await storeFetchedContentResult(fetchId, data);
+      if (!sessionData || !isCurrentFetch()) return;
+      pi.appendEntry("web-search-results", sessionData);
       const ok = fetched.filter((f) => !f.error).length;
       pi.sendMessage(
         {
@@ -389,7 +391,10 @@ interface ContentAttachment {
   hasInlineReady: boolean;
 }
 
-function attachFetchedContent(pi: ExtensionAPI, opts: SearchReturnOptions): ContentAttachment {
+async function attachFetchedContent(
+  pi: ExtensionAPI,
+  opts: SearchReturnOptions,
+): Promise<ContentAttachment> {
   const hasInlineReady = hasFullInlineCoverage(opts.urls, opts.inlineContent);
   if (hasInlineReady && opts.inlineContent) {
     const fetchId = generateId();
@@ -399,7 +404,8 @@ function attachFetchedContent(pi: ExtensionAPI, opts: SearchReturnOptions): Cont
       timestamp: Date.now(),
       urls: opts.inlineContent,
     } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
-    pi.appendEntry("web-search-results", storeFetchedContentResult(fetchId, data));
+    const sessionData = await storeFetchedContentResult(fetchId, data);
+    if (sessionData) pi.appendEntry("web-search-results", sessionData);
     const text = `\n\n---\nFull content for ${opts.inlineContent.length} sources available [${fetchId}].`;
     return { text, fetchId, hasInlineReady };
   }
@@ -437,11 +443,11 @@ function approvedSummaryDetails(
   };
 }
 
-function buildSearchReturn(
+async function buildSearchReturn(
   pi: ExtensionAPI,
   toolNames: ToolNames,
   opts: SearchReturnOptions,
-): AgentToolResult<DetailObject> {
+): Promise<AgentToolResult<DetailObject>> {
   const approvedSummary = isStringValue(opts.approvedSummary) ? opts.approvedSummary.trim() : "";
   const hasApprovedSummary = approvedSummary.length > 0;
   const searchId = storeAndPublishSearch(
@@ -454,7 +460,7 @@ function buildSearchReturn(
   let output = hasApprovedSummary
     ? approvedSummary
     : opts.results.map((queryData) => queryResultText(queryData, multipleQueries)).join("");
-  const attachment = attachFetchedContent(pi, opts);
+  const attachment = await attachFetchedContent(pi, opts);
   output += attachment.text;
   if (hasApprovedSummary && opts.getSearchContentEnabled !== false) {
     output += storedResultsHint(toolNames, searchId, opts.results.length);

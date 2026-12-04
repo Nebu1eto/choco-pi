@@ -276,3 +276,21 @@ test("rename events report add or unlink in arrival order and stop after dispose
   await new Promise<void>((resolve) => setTimeout(resolve, 50));
   assert.equal(reported.length, 3, "a classification that finishes after dispose is dropped");
 });
+
+test("a dynamic watch path under a non-directory parent is skipped instead of throwing", async (t) => {
+  const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hook-watch-notdir-"));
+  t.after(() => fs.promises.rm(cwd, { recursive: true, force: true }));
+  const watcher = createHookWatchers({
+    cwd,
+    ctx: host.makeContext({ hasUI: false, ui: host.makeUi({ notify() {} }) }),
+    sources: [],
+    dispatch: () => Promise.resolve(emptyResult()),
+    onAllowedConfigChange: () => undefined,
+  });
+  t.after(() => {
+    watcher.dispose();
+  });
+  assert.doesNotThrow(() => {
+    watcher.replaceDynamicPaths(["/dev/null/subdir/watchme"]);
+  });
+});

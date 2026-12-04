@@ -298,7 +298,7 @@ test("configured priority falls back automatically, runs multi-query in parallel
   const textOut = multiResult.content.find((part) => part.type === "text")?.text ?? "";
   const idMatch = /\[response_id: ([^\]]+)\]/.exec(textOut);
   assert.ok(idMatch?.[1], "default summarized output must include response_id footer");
-  const stored = getResult(idMatch[1]);
+  const stored = await getResult(idMatch[1]);
   assert.ok(stored?.summary && stored.summary.length > 0, "stored record must keep summary");
   assert.deepEqual(
     stored?.queries?.map((q) => q.query),

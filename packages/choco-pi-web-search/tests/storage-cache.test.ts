@@ -45,35 +45,43 @@ function restore(entries: StoredSearchData[]): void {
   storage.restoreFromSession(harness.context(), "session_tree");
 }
 
-function urlErrors(id: string): Array<string | null> {
-  const result = storage.getResult(id);
+async function urlErrors(id: string): Promise<Array<string | null>> {
+  const result = await storage.getResult(id);
   assert.ok(result?.urls);
   return result.urls.map((url) => url.error);
 }
 
-test("fetch cache entries restored from the session are read back from disk", () => {
-  const session = storage.storeFetchedContentResult("cachehit", fetchData("cachehit", "disk body"));
+async function storeFetched(id: string, content?: string): Promise<StoredSearchData> {
+  const session = await storage.storeFetchedContentResult(id, fetchData(id, content));
+  assert.ok(session);
+  return session;
+}
+
+test("fetch cache entries restored from the session are read back from disk", async () => {
+  const session = await storeFetched("cachehit", "disk body");
   assert.equal(session.urls, undefined);
   restore([session]);
-  const result = storage.getResult("cachehit");
+  const result = await storage.getResult("cachehit");
   assert.equal(result?.urls?.[0]?.content, "disk body");
   assert.deepEqual(result?.fetchCache, session.fetchCache);
 });
 
 test("unreadable fetch cache entries degrade to per-URL errors", async () => {
-  const corrupt = storage.storeFetchedContentResult("cachecorrupt", fetchData("cachecorrupt"));
-  const wrongId = storage.storeFetchedContentResult("cachewrongid", fetchData("cachewrongid"));
-  const missing = storage.storeFetchedContentResult("cachemissing", fetchData("cachemissing"));
+  const corrupt = await storeFetched("cachecorrupt");
+  const wrongId = await storeFetched("cachewrongid");
+  const missing = await storeFetched("cachemissing");
   await writeFile(cachePath("cachecorrupt"), "{not json", { mode: 0o600 });
   await writeFile(cachePath("cachewrongid"), JSON.stringify(fetchData("someoneelse")), {
     mode: 0o600,
   });
   await unlink(cachePath("cachemissing"));
   restore([corrupt, wrongId, missing]);
-  const [corruptError] = urlErrors("cachecorrupt");
+  const [corruptError] = await urlErrors("cachecorrupt");
   assert.match(corruptError ?? "", /^Cached fetched content could not be read: /);
-  assert.deepEqual(urlErrors("cachewrongid"), ["Cached fetched content is invalid"]);
-  assert.deepEqual(urlErrors("cachemissing"), ["Cached fetched content is missing or expired"]);
+  assert.deepEqual(await urlErrors("cachewrongid"), ["Cached fetched content is invalid"]);
+  assert.deepEqual(await urlErrors("cachemissing"), [
+    "Cached fetched content is missing or expired",
+  ]);
 });
 
 function metadataOnly(id: string, extra: Partial<StoredSearchData> = {}): StoredSearchData {
@@ -95,7 +103,7 @@ function metadataOnly(id: string, extra: Partial<StoredSearchData> = {}): Stored
   };
 }
 
-test("metadata-only fetch entries explain why content is unavailable", () => {
+test("metadata-only fetch entries explain why content is unavailable", async () => {
   storage.storeResult("nocache", metadataOnly("nocache"));
   storage.storeResult("cacheerror", metadataOnly("cacheerror", { fetchCacheError: "disk full" }));
   storage.storeResult(
@@ -103,11 +111,11 @@ test("metadata-only fetch entries explain why content is unavailable", () => {
     metadataOnly("badkey", { fetchCache: { version: 1, key: "../escape", storedAt: 1 } }),
   );
   storage.storeResult("expired", metadataOnly("expired", { timestamp: Date.now() - 2 * HOUR_MS }));
-  assert.deepEqual(urlErrors("nocache"), ["Cached fetched content is unavailable"]);
-  assert.deepEqual(urlErrors("cacheerror"), ["disk full"]);
-  assert.deepEqual(urlErrors("badkey"), ["Cached fetched content is missing or expired"]);
-  assert.deepEqual(urlErrors("expired"), ["Cached fetched content is missing or expired"]);
-  const unavailable = storage.getResult("nocache")?.urls?.[0];
+  assert.deepEqual(await urlErrors("nocache"), ["Cached fetched content is unavailable"]);
+  assert.deepEqual(await urlErrors("cacheerror"), ["disk full"]);
+  assert.deepEqual(await urlErrors("badkey"), ["Cached fetched content is missing or expired"]);
+  assert.deepEqual(await urlErrors("expired"), ["Cached fetched content is missing or expired"]);
+  const unavailable = (await storage.getResult("nocache"))?.urls?.[0];
   assert.deepEqual(unavailable, {
     url: "https://m.test/nocache",
     title: "M",
@@ -119,16 +127,16 @@ test("metadata-only fetch entries explain why content is unavailable", () => {
 });
 
 test("an unsafe or missing cache directory makes cached content unavailable", async () => {
-  const session = storage.storeFetchedContentResult("cachedir", fetchData("cachedir"));
+  const session = await storeFetched("cachedir");
   const dir = storage.getFetchCacheDir();
   const moved = dir + ".moved";
   await rename(dir, moved);
   restore([session]);
-  assert.deepEqual(urlErrors("cachedir"), ["Cached fetched content is missing or expired"]);
+  assert.deepEqual(await urlErrors("cachedir"), ["Cached fetched content is missing or expired"]);
   await symlink(moved, dir);
   storage.clearResults("unknown");
   restore([session]);
-  assert.deepEqual(urlErrors("cachedir"), [
+  assert.deepEqual(await urlErrors("cachedir"), [
     "Cached fetched content could not be read: Fetched content cache path is not a safe directory",
   ]);
   await unlink(dir);
@@ -136,9 +144,9 @@ test("an unsafe or missing cache directory makes cached content unavailable", as
 });
 
 test("resolveStoredResult reads valid disk entries and reports misses and expiry", async () => {
-  storage.storeFetchedContentResult("diskhit", fetchData("diskhit", "from disk"));
-  storage.storeFetchedContentResult("diskold", fetchData("diskold"));
-  storage.storeFetchedContentResult("diskwrong", fetchData("diskwrong"));
+  await storeFetched("diskhit", "from disk");
+  await storeFetched("diskold");
+  await storeFetched("diskwrong");
   await writeFile(cachePath("diskwrong"), JSON.stringify(fetchData("other")), { mode: 0o600 });
   const old = new Date(Date.now() - 2 * HOUR_MS);
   await utimes(cachePath("diskold"), old, old);
@@ -160,9 +168,9 @@ test("resolveStoredResult reads valid disk entries and reports misses and expiry
 });
 
 test("pruning removes expired entries and evicts the oldest beyond the limits", async () => {
-  storage.pruneExpiredFetchCache(Date.now() + 2 * HOUR_MS);
+  await storage.pruneExpiredFetchCache(Date.now() + 2 * HOUR_MS);
   for (const id of ["prune1", "prune2", "prune3", "prune4"]) {
-    storage.storeFetchedContentResult(id, fetchData(id));
+    await storeFetched(id);
   }
   const base = Date.now() / 1000;
   for (const [index, id] of ["prune1", "prune2", "prune3", "prune4"].entries()) {
@@ -170,17 +178,18 @@ test("pruning removes expired entries and evicts the oldest beyond the limits", 
   }
   await writeFile(join(storage.getFetchCacheDir(), "orphan.json.1.2.tmp"), "x", { mode: 0o600 });
   await writeFile(join(storage.getFetchCacheDir(), "ignored.txt"), "x", { mode: 0o600 });
-  storage.pruneExpiredFetchCache(Date.now(), { maxEntries: 2 });
+  await storage.pruneExpiredFetchCache(Date.now(), { maxEntries: 2 });
   const remaining = (await readdir(storage.getFetchCacheDir())).filter((name) =>
     name.startsWith("prune"),
   );
   assert.deepEqual(remaining.sort(), ["prune3.json", "prune4.json"]);
-  storage.pruneExpiredFetchCache(Date.now() + 2 * HOUR_MS);
+  await storage.pruneExpiredFetchCache(Date.now() + 2 * HOUR_MS);
   const afterExpiry = (await readdir(storage.getFetchCacheDir())).sort();
   assert.deepEqual(afterExpiry, ["ignored.txt"]);
-  assert.throws(() => {
-    storage.pruneExpiredFetchCache(Date.now(), { maxEntries: 0 });
-  }, /Fetched content cache limits must be finite positive integers/);
+  await assert.rejects(
+    storage.pruneExpiredFetchCache(Date.now(), { maxEntries: 0 }),
+    /Fetched content cache limits must be finite positive integers/,
+  );
 });
 
 const VALID_QUERY = {

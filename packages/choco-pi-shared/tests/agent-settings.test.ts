@@ -20,6 +20,7 @@ import {
   AgentSettingsInvalidError,
   agentSettingsPath,
   CHOCO_PI_SETTINGS_KEY,
+  patchChocoPiSection,
   readAgentSettings,
   readTopLevelAgentSetting,
   updateChocoPiSection,
@@ -165,6 +166,24 @@ describe("agent settings file identity", () => {
     assert.deepEqual(await readDocument(), { theme: "light", chocoPi: { codex: { fast: true } } });
     assert.deepEqual((await readdir(dotfiles)).sort(), ["pi-settings.json"]);
     assert.deepEqual((await readdir(agentDir)).sort(), ["settings.json"]);
+  });
+
+  test("keeps concurrent writes made through two aliases of one settings file", async () => {
+    const dotfiles = path.join(root, "dotfiles");
+    await mkdir(dotfiles);
+    const target = path.join(dotfiles, "pi-settings.json");
+    await writeFile(target, "{}\n");
+    const otherAgentDir = path.join(root, "other-agent");
+    await mkdir(otherAgentDir);
+    await symlink(target, settingsPath);
+    await symlink(target, agentSettingsPath(otherAgentDir));
+    await Promise.all([
+      patchChocoPiSection(agentDir, "advisor", { enabled: true }),
+      patchChocoPiSection(otherAgentDir, "synthetic", { enabled: false }),
+    ]);
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), {
+      chocoPi: { advisor: { enabled: true }, synthetic: { enabled: false } },
+    });
   });
 });
 

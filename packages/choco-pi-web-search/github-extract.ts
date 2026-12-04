@@ -1,18 +1,17 @@
 import { nonEmptyString } from "./value-guards.ts";
+import type { Stats } from "node:fs";
 import {
-  closeSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -316,15 +315,18 @@ function cacheKey(owner: string, repo: string, ref?: string): string {
   return ref ? `${owner}/${repo}@${ref}` : `${owner}/${repo}`;
 }
 
-function cloneDestination(
+let pendingCloneRemovals: Promise<void> = Promise.resolve();
+
+async function cloneDestination(
   config: GitHubCloneConfig,
   owner: string,
   repo: string,
   ref?: string,
-): CloneDestination | null {
+): Promise<CloneDestination | null> {
   try {
-    mkdirSync(resolvePath(config.clonePath), { recursive: true });
-    const rootPath = realpathSync(resolvePath(config.clonePath));
+    await pendingCloneRemovals;
+    await mkdir(resolvePath(config.clonePath), { recursive: true });
+    const rootPath = await realpath(resolvePath(config.clonePath));
     const digest = createHash("sha256")
       .update(JSON.stringify([owner, repo, ref ?? null]))
       .digest("hex");
@@ -336,14 +338,14 @@ function cloneDestination(
   }
 }
 
-function removeCloneDestination(destination: CloneDestination): boolean {
+async function removeCloneDestination(destination: CloneDestination): Promise<boolean> {
   const rootPath = resolvePath(destination.rootPath);
   const localPath = resolvePath(destination.localPath);
   if (dirname(localPath) !== rootPath || !/^[0-9a-f]{64}$/.test(basename(localPath))) return false;
   try {
-    const entry = lstatSync(localPath);
-    if (entry.isSymbolicLink()) unlinkSync(localPath);
-    else rmSync(localPath, { recursive: true, force: true });
+    const entry = await lstat(localPath);
+    if (entry.isSymbolicLink()) await unlink(localPath);
+    else await rm(localPath, { recursive: true, force: true });
     return true;
   } catch (err) {
     if (err instanceof Error && "code" in err && err.code === "ENOENT") return true;
@@ -405,8 +407,9 @@ function execClone(
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 
       if (!success) {
-        removeCloneDestination(destination);
-        resolve(null);
+        void removeCloneDestination(destination).then(() => {
+          resolve(null);
+        });
         return;
       }
       resolve(localPath);
@@ -456,7 +459,7 @@ async function cloneRepo(
   signal?: AbortSignal,
 ): Promise<string | null> {
   const { localPath } = destination;
-  if (!removeCloneDestination(destination)) return null;
+  if (!(await removeCloneDestination(destination))) return null;
 
   const timeoutMs = config.cloneTimeoutSeconds * 1000;
   const hasGh = await checkGhAvailable();
@@ -486,29 +489,38 @@ async function cloneRepo(
   return execClone(args, destination, timeoutMs, signal);
 }
 
-function isBinaryFile(filePath: string): boolean {
+async function isBinaryFile(filePath: string): Promise<boolean> {
   const ext = extname(filePath).toLowerCase();
   if (BINARY_EXTENSIONS.has(ext)) return true;
 
-  let fd: number;
+  let handle: FileHandle;
   try {
-    fd = openSync(filePath, "r");
+    handle = await open(filePath, "r");
   } catch {
     return false;
   }
   try {
     const buf = Buffer.alloc(512);
-    const bytesRead = readSync(fd, buf, 0, 512, 0);
+    const { bytesRead } = await handle.read(buf, 0, 512, 0);
     for (let i = 0; i < bytesRead; i++) {
       if (buf[i] === 0) return true;
     }
   } catch {
     return false;
   } finally {
-    closeSync(fd);
+    await handle.close();
   }
 
   return false;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function formatFileSize(bytes: number): string {
@@ -517,7 +529,7 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function resolveWithinRepo(rootPath: string, relativePath: string): string | null {
+async function resolveWithinRepo(rootPath: string, relativePath: string): Promise<string | null> {
   const normalizedRoot = resolvePath(rootPath);
   const candidate = resolvePath(normalizedRoot, relativePath);
   if (candidate !== normalizedRoot) {
@@ -525,11 +537,11 @@ function resolveWithinRepo(rootPath: string, relativePath: string): string | nul
     if (!candidate.startsWith(rootPrefix)) return null;
   }
 
-  if (!existsSync(candidate)) return candidate;
+  if (!(await pathExists(candidate))) return candidate;
 
   try {
-    const realRoot = realpathSync(normalizedRoot);
-    const realCandidate = realpathSync(candidate);
+    const realRoot = await realpath(normalizedRoot);
+    const realCandidate = await realpath(candidate);
     if (realCandidate === realRoot) return candidate;
     const realRootPrefix = realRoot.endsWith(pathSep) ? realRoot : realRoot + pathSep;
     return realCandidate.startsWith(realRootPrefix) ? candidate : null;
@@ -538,23 +550,23 @@ function resolveWithinRepo(rootPath: string, relativePath: string): string | nul
   }
 }
 
-function readTextFile(path: string): string | null {
+async function readTextFile(path: string): Promise<string | null> {
   try {
-    return readFileSync(path, "utf-8");
+    return await readFile(path, "utf-8");
   } catch {
     return null;
   }
 }
 
-function buildTree(rootPath: string): string {
+async function buildTree(rootPath: string): Promise<string> {
   const entries: string[] = [];
 
-  function walk(dir: string, relPath: string): void {
+  async function walk(dir: string, relPath: string): Promise<void> {
     if (entries.length >= MAX_TREE_ENTRIES) return;
 
     let items: string[];
     try {
-      items = readdirSync(dir).sort();
+      items = (await readdir(dir)).sort();
     } catch {
       return;
     }
@@ -564,33 +576,33 @@ function buildTree(rootPath: string): string {
       if (item === ".git") continue;
 
       const rel = relPath ? `${relPath}/${item}` : item;
-      const safePath = resolveWithinRepo(rootPath, rel);
+      const safePath = await resolveWithinRepo(rootPath, rel);
       if (!safePath) {
         entries.push(`${rel}  [outside repo skipped]`);
         continue;
       }
 
-      let stat;
+      let entryStat: Stats;
       try {
-        stat = statSync(safePath);
+        entryStat = await stat(safePath);
       } catch {
         continue;
       }
 
-      if (stat.isDirectory()) {
+      if (entryStat.isDirectory()) {
         if (NOISE_DIRS.has(item)) {
           entries.push(`${rel}/  [skipped]`);
           continue;
         }
         entries.push(`${rel}/`);
-        walk(safePath, rel);
+        await walk(safePath, rel);
       } else {
         entries.push(rel);
       }
     }
   }
 
-  walk(rootPath, "");
+  await walk(rootPath, "");
 
   if (entries.length >= MAX_TREE_ENTRIES) {
     entries.push(`... (truncated at ${MAX_TREE_ENTRIES} entries)`);
@@ -599,14 +611,14 @@ function buildTree(rootPath: string): string {
   return entries.join("\n");
 }
 
-function buildDirListing(rootPath: string, subPath: string): string {
-  const targetPath = resolveWithinRepo(rootPath, subPath);
+async function buildDirListing(rootPath: string, subPath: string): Promise<string> {
+  const targetPath = await resolveWithinRepo(rootPath, subPath);
   if (!targetPath) return "(path escapes repository root)";
   const lines: string[] = [];
 
   let items: string[];
   try {
-    items = readdirSync(targetPath).sort();
+    items = (await readdir(targetPath)).sort();
   } catch {
     return "(directory not readable)";
   }
@@ -614,17 +626,17 @@ function buildDirListing(rootPath: string, subPath: string): string {
   for (const item of items) {
     if (item === ".git") continue;
     const rel = subPath ? `${subPath}/${item}` : item;
-    const safePath = resolveWithinRepo(rootPath, rel);
+    const safePath = await resolveWithinRepo(rootPath, rel);
     if (!safePath) {
       lines.push(`  ${item}  (outside repo)`);
       continue;
     }
     try {
-      const stat = statSync(safePath);
-      if (stat.isDirectory()) {
+      const entryStat = await stat(safePath);
+      if (entryStat.isDirectory()) {
         lines.push(`  ${item}/`);
       } else {
-        lines.push(`  ${item}  (${formatFileSize(stat.size)})`);
+        lines.push(`  ${item}  (${formatFileSize(entryStat.size)})`);
       }
     } catch {
       lines.push(`  ${item}  (unreadable)`);
@@ -634,13 +646,13 @@ function buildDirListing(rootPath: string, subPath: string): string {
   return lines.join("\n");
 }
 
-function readReadme(localPath: string): string | null {
+async function readReadme(localPath: string): Promise<string | null> {
   const candidates = ["README.md", "readme.md", "README", "README.txt", "README.rst"];
   for (const name of candidates) {
     const readmePath = join(localPath, name);
-    if (existsSync(readmePath)) {
+    if (await pathExists(readmePath)) {
       try {
-        const content = readFileSync(readmePath, "utf-8");
+        const content = await readFile(readmePath, "utf-8");
         return content.length > 8192
           ? content.slice(0, 8192) + "\n\n[README truncated at 8K chars]"
           : content;
@@ -654,33 +666,33 @@ function readReadme(localPath: string): string | null {
 
 const EXPLORE_HINT = "Use `read` and `bash` tools at the path above to explore further.";
 
-function missingPathLines(localPath: string, path: string): string[] {
+async function missingPathLines(localPath: string, path: string): Promise<string[]> {
   return [
     `Path \`${path}\` not found in clone. Showing repository root instead.`,
     "",
     "## Structure",
-    buildTree(localPath),
+    await buildTree(localPath),
   ];
 }
 
-function rootContentLines(localPath: string): string[] {
-  const tree = buildTree(localPath);
-  const readme = readReadme(localPath);
+async function rootContentLines(localPath: string): Promise<string[]> {
+  const tree = await buildTree(localPath);
+  const readme = await readReadme(localPath);
   const readmeLines = readme ? ["## README.md", readme, ""] : [];
   return ["## Structure", tree, "", ...readmeLines, EXPLORE_HINT];
 }
 
-function treeContentLines(localPath: string, dirPath: string): string[] {
-  const fullDirPath = resolveWithinRepo(localPath, dirPath);
+async function treeContentLines(localPath: string, dirPath: string): Promise<string[]> {
+  const fullDirPath = await resolveWithinRepo(localPath, dirPath);
   const listing =
-    !fullDirPath || !existsSync(fullDirPath)
-      ? missingPathLines(localPath, dirPath)
-      : [`## ${dirPath || "/"}`, buildDirListing(localPath, dirPath)];
+    !fullDirPath || !(await pathExists(fullDirPath))
+      ? await missingPathLines(localPath, dirPath)
+      : [`## ${dirPath || "/"}`, await buildDirListing(localPath, dirPath)];
   return [...listing, "", EXPLORE_HINT];
 }
 
-function fileTextLines(fullFilePath: string, filePath: string): string[] {
-  const content = readTextFile(fullFilePath);
+async function fileTextLines(fullFilePath: string, filePath: string): Promise<string[]> {
+  const content = await readTextFile(fullFilePath);
   if (content === null) {
     return [`Could not read \`${filePath}\` as UTF-8 text.`, "", EXPLORE_HINT];
   }
@@ -695,46 +707,52 @@ function fileTextLines(fullFilePath: string, filePath: string): string[] {
   return [`## ${filePath}`, ...body, "", EXPLORE_HINT];
 }
 
-function blobContentLines(localPath: string, filePath: string): string[] {
-  const fullFilePath = resolveWithinRepo(localPath, filePath);
-  if (!fullFilePath || !existsSync(fullFilePath)) {
-    return [...missingPathLines(localPath, filePath), "", EXPLORE_HINT];
+async function blobContentLines(localPath: string, filePath: string): Promise<string[]> {
+  const fullFilePath = await resolveWithinRepo(localPath, filePath);
+  if (!fullFilePath || !(await pathExists(fullFilePath))) {
+    return [...(await missingPathLines(localPath, filePath)), "", EXPLORE_HINT];
   }
-  let stat: ReturnType<typeof statSync>;
+  let fileStat: Stats;
   try {
-    stat = statSync(fullFilePath);
+    fileStat = await stat(fullFilePath);
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);
     return [`Could not inspect \`${filePath}\`: ${message}`, "", EXPLORE_HINT];
   }
-  if (stat.isDirectory()) {
-    return [`## ${filePath || "/"}`, buildDirListing(localPath, filePath), "", EXPLORE_HINT];
+  if (fileStat.isDirectory()) {
+    const listing = await buildDirListing(localPath, filePath);
+    return [`## ${filePath || "/"}`, listing, "", EXPLORE_HINT];
   }
-  if (isBinaryFile(fullFilePath)) {
+  if (await isBinaryFile(fullFilePath)) {
     const ext = extname(filePath).replace(".", "");
     return [
       `## ${filePath}`,
-      `Binary file (${ext}, ${formatFileSize(stat.size)}). Use \`read\` or \`bash\` tools at the path above to inspect.`,
+      `Binary file (${ext}, ${formatFileSize(fileStat.size)}). Use \`read\` or \`bash\` tools at the path above to inspect.`,
     ];
   }
   return fileTextLines(fullFilePath, filePath);
 }
 
-function contentLinesFor(localPath: string, info: GitHubUrlInfo): string[] {
+function contentLinesFor(localPath: string, info: GitHubUrlInfo): Promise<string[]> {
   if (info.type === "root") return rootContentLines(localPath);
   if (info.type === "tree") return treeContentLines(localPath, info.path ?? "");
   return blobContentLines(localPath, info.path ?? "");
 }
 
-function generateContent(localPath: string, info: GitHubUrlInfo): string {
-  return [`Repository cloned to: ${localPath}`, "", ...contentLinesFor(localPath, info)].join("\n");
+async function generateContent(localPath: string, info: GitHubUrlInfo): Promise<string> {
+  const lines = await contentLinesFor(localPath, info);
+  return [`Repository cloned to: ${localPath}`, "", ...lines].join("\n");
 }
 
-function clonedContent(url: string, localPath: string, info: GitHubUrlInfo): ExtractedContent {
+async function clonedContent(
+  url: string,
+  localPath: string,
+  info: GitHubUrlInfo,
+): Promise<ExtractedContent> {
   const title = info.path
     ? `${info.owner}/${info.repo} - ${info.path}`
     : `${info.owner}/${info.repo}`;
-  return { url, title, content: generateContent(localPath, info), error: null };
+  return { url, title, content: await generateContent(localPath, info), error: null };
 }
 
 async function awaitCachedClone(
@@ -817,11 +835,15 @@ async function cloneAndRender(
   activityId: string,
   signal: AbortSignal | undefined,
 ): Promise<ExtractedContent | null> {
-  const destination = cloneDestination(config, info.owner, info.repo, info.ref);
+  const destination = await cloneDestination(config, info.owner, info.repo, info.ref);
   if (!destination) {
     return settleWithApiFallback(url, info, activityId, "invalid clone destination");
   }
   const key = cacheKey(info.owner, info.repo, info.ref);
+  const concurrent = cloneCache.get(key);
+  if (concurrent) {
+    return awaitCachedCloneWithActivity(concurrent, url, info, activityId, signal);
+  }
   const clonePromise = cloneRepo(info.owner, info.repo, info.ref, config, destination, signal);
   cloneCache.set(key, { destination, clonePromise });
 
@@ -882,11 +904,15 @@ export async function extractGitHub(
   return extractClonedRepository(url, info, config, forceClone, signal);
 }
 
-export function clearCloneCache(): void {
-  for (const entry of cloneCache.values()) {
-    removeCloneDestination(entry.destination);
-  }
+export function clearCloneCache(): Promise<void> {
+  const removals = Array.from(cloneCache.values(), (entry) =>
+    removeCloneDestination(entry.destination),
+  );
+  pendingCloneRemovals = Promise.all([pendingCloneRemovals, Promise.all(removals)]).then(
+    () => undefined,
+  );
   cloneCache.clear();
   cachedConfig = null;
+  return pendingCloneRemovals;
 }
 import { getCachedWebSearchConfig, isConfigObject, type ConfigValue } from "./config-loader.ts";

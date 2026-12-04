@@ -88,10 +88,9 @@ export function migrateGlobalBackgroundSettings(agentDir: string): Promise<Legac
 }
 
 function convertLegacyBackgroundSettings(legacy: SettingsValue): LegacyConversion {
-  const checked = checkBackgroundSettings(legacy);
-  return checked.kind === "valid"
+  return backgroundCompactionSidecarValidator.check(legacy)
     ? { kind: "converted", value: legacy }
-    : { kind: "rejected", reason: checked.problem };
+    : { kind: "rejected", reason: sidecarViolation(legacy) };
 }
 
 export async function writeGlobalBackgroundEnabled(
@@ -248,16 +247,20 @@ type BackgroundSettingsCheck =
 
 function checkBackgroundSettings(parsed: SettingsValue): BackgroundSettingsCheck {
   if (!backgroundCompactionSidecarValidator.check(parsed)) {
-    const first = backgroundCompactionSidecarValidator.errors(parsed)[0];
-    const where = first?.path ? ` at ${first.path}` : "";
-    const why = first?.message ? `: ${first.message}` : "";
-    return { kind: "invalid", problem: `failed validation${where}${why}`, separator: " " };
+    return { kind: "invalid", problem: sidecarViolation(parsed), separator: " " };
   }
   const merged: BackgroundCompactionSettings = { ...defaults(), ...parsed };
   const problem = crossFieldProblem(merged);
   return problem === undefined
     ? { kind: "valid", settings: merged }
     : { kind: "invalid", problem, separator: ": " };
+}
+
+function sidecarViolation(parsed: SettingsValue): string {
+  const first = backgroundCompactionSidecarValidator.errors(parsed)[0];
+  const where = first?.path ? ` at ${first.path}` : "";
+  const why = first?.message ? `: ${first.message}` : "";
+  return `failed validation${where}${why}`;
 }
 
 function validateBackgroundSettings(

@@ -1,4 +1,4 @@
-import { access, readFile, realpath, stat } from "node:fs/promises";
+import { access, constants, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { compile, obj, opt, str } from "@earendil-works/pi-schema";
 import { isAtOrAboveHomeDir } from "../path-utils.ts";
@@ -57,18 +57,20 @@ export function resolveTsrsPlatformPackageName(): Promise<string> {
   return tsrsPlatformPackageName;
 }
 
-async function isExistingPath(candidate: string): Promise<boolean> {
+async function isRegularFile(candidate: string): Promise<boolean> {
   try {
-    await access(candidate);
-    return true;
+    return (await stat(candidate)).isFile();
   } catch {
     return false;
   }
 }
 
-async function isRegularFile(candidate: string): Promise<boolean> {
+async function isExecutableFile(candidate: string): Promise<boolean> {
+  if (!(await isRegularFile(candidate))) return false;
+  if (process.platform === "win32") return /\.(?:exe|cmd)$/i.test(candidate);
   try {
-    return (await stat(candidate)).isFile();
+    await access(candidate, constants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -95,7 +97,7 @@ async function resolveTsrsBinary(
   const override = env.TSRS_BINARY;
   if (override) {
     const overridePath = path.resolve(cwd, override);
-    return (await isExistingPath(overridePath)) ? overridePath : undefined;
+    return (await isExecutableFile(overridePath)) ? overridePath : undefined;
   }
   let realPackageDir: string;
   try {
@@ -115,7 +117,7 @@ async function resolveTsrsBinary(
       return undefined;
     }
     const binary = path.join(platformPackageDir, exeName);
-    return (await isExistingPath(binary)) ? binary : undefined;
+    return (await isExecutableFile(binary)) ? binary : undefined;
   }
   return undefined;
 }

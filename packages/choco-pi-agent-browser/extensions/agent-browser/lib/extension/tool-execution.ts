@@ -125,7 +125,7 @@ type AgentBrowserExecuteParams = Parameters<AgentBrowserExecute>[1];
 type AgentBrowserOnUpdate = Parameters<AgentBrowserExecute>[3];
 type AgentBrowserExecuteContext = Parameters<AgentBrowserExecute>[4];
 type ResolvedAgentBrowserInput = Exclude<
-  ReturnType<typeof resolveAgentBrowserInput>,
+  Awaited<ReturnType<typeof resolveAgentBrowserInput>>,
   { status: "invalid" }
 >;
 type ResolvedScriptInput = Extract<ResolvedAgentBrowserInput, { kind: "script" }>;
@@ -626,7 +626,7 @@ class AgentBrowserToolExecution {
     )
       return result;
     return state.artifactExecutionQueue.run(async () => {
-      const reservationError = getArtifactPreflightValidationError({
+      const reservationError = await getArtifactPreflightValidationError({
         activeRecordingReservations: state.activeRecordingReservations.values(),
         args: [],
         cwd: this.invocation.ctx.cwd,
@@ -683,7 +683,7 @@ class AgentBrowserToolExecution {
     const { outputPath, state } = this;
     return state.artifactExecutionQueue.run(async () => {
       const reservationError = outputPath
-        ? getArtifactPreflightValidationError({
+        ? await getArtifactPreflightValidationError({
             activeRecordingReservations: state.activeRecordingReservations.values(),
             args: [],
             cwd: this.invocation.ctx.cwd,
@@ -861,7 +861,7 @@ class AgentBrowserToolExecution {
     if (!commandTouchesArtifactLifecycle(toolArgs, toolStdin, outputPath))
       return this.appendCompatibilityWarnings(await this.runWithinSessionQueue(plan));
     return state.artifactExecutionQueue.run(async () => {
-      const artifactValidationError = getArtifactPreflightValidationError({
+      const artifactValidationError = await getArtifactPreflightValidationError({
         activeRecordingReservations: state.activeRecordingReservations.values(),
         args: toolArgs,
         cwd: this.invocation.ctx.cwd,
@@ -1217,7 +1217,7 @@ export async function executeAgentBrowserTool(
   const admission = getCurrentToolCallAdmission();
   const promptPolicy = buildPromptPolicy(getLatestUserPrompt(ctx.sessionManager.getBranch()));
   const outputPath = getRequestedOutputPath(params);
-  const resolvedInput = resolveAgentBrowserInput({
+  const resolvedInput = await resolveAgentBrowserInput({
     getBatchPreflightValidationError: (args, stdin) =>
       getArtifactPreflightValidationError({ args, cwd: ctx.cwd, outputPath, stdin }),
     managedSessionActive: state.managedSessionActive,

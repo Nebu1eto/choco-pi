@@ -440,14 +440,16 @@ export function stripThumbnails(results: ExtractedContent[]): ExtractedContent[]
   return results.map(({ thumbnail: _thumbnail, ...rest }) => rest);
 }
 
-export function storeFetchResult(
+export async function storeFetchResult(
   pi: Pick<ExtensionAPI, "appendEntry">,
   responseId: string,
   data: StoredSearchData & { type: "fetch"; urls: ExtractedContent[] },
   authProfile?: AuthFetchProfile,
-): boolean {
+): Promise<boolean> {
   if (authProfile?.cache === "off") return false;
-  pi.appendEntry("web-search-results", storeFetchedContentResult(responseId, data));
+  const sessionData = await storeFetchedContentResult(responseId, data);
+  if (!sessionData) return false;
+  pi.appendEntry("web-search-results", sessionData);
   return true;
 }
 

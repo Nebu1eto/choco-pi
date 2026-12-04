@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
-import { abortRejection } from "../src/abort.ts";
+import { abortError } from "../src/abort.ts";
 import {
   bindSearchSession,
   createSearchScope,
@@ -453,12 +453,12 @@ test("a missing or malformed credential is an auth error before any request", as
 function hangingFetch() {
   let observed: AbortSignal | undefined;
   const fetch: FetchLike = (_url, init) =>
-    new Promise<Response>((resolve) => {
+    new Promise<Response>((_resolve, reject) => {
       observed = init.signal ?? undefined;
       init.signal?.addEventListener(
         "abort",
         () => {
-          if (init.signal) resolve(abortRejection(init.signal));
+          if (init.signal) reject(abortError(init.signal));
         },
         { once: true },
       );

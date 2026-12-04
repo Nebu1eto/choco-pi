@@ -305,7 +305,7 @@ export async function runFetchRequest(
   };
   const stored: StoredFetch = {
     responseId,
-    storedContent: storeFetchResult(env.pi, responseId, data, request.authFetchProfile),
+    storedContent: await storeFetchResult(env.pi, responseId, data, request.authFetchProfile),
   };
   if (request.urlList.length === 1) {
     return singleUrlResult(env, request, presented[0], stored, prompt);

@@ -45,6 +45,13 @@ export class FakeAgentSideConnection implements AcpConnectionLike {
   }
 }
 
+export async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
 export class FakePiRpcProcess implements PiRpcProcessLike {
   private handlers: Array<(ev: PiRpcEvent) => void> = [];
 

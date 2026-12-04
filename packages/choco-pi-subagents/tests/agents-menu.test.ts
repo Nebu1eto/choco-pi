@@ -3,10 +3,13 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
+import { agentSettingsPath } from "@choco-pi/shared/agent-settings";
 import {
   type ExtensionCommandContext,
   type ExtensionContext,
+  getAgentDir,
   type RegisteredCommand,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -25,6 +28,7 @@ interface DialogStep {
 
 interface MenuHarness {
   run(steps: DialogStep[]): Promise<void>;
+  shutdown(): Promise<void>;
   prompts: string[][];
   notices: string[];
 }
@@ -82,9 +86,10 @@ async function menuHarness(t: TestContext): Promise<MenuHarness> {
   const start = loaded.handlers.get("session_start");
   assert.ok(start);
   await start({ type: "session_start", reason: "startup" }, ctx);
-  t.after(async () => {
+  const shutdown = async (): Promise<void> => {
     await loaded.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" });
-  });
+  };
+  t.after(shutdown);
 
   const prompts: string[][] = [];
   const notices: string[] = [];
@@ -111,6 +116,7 @@ async function menuHarness(t: TestContext): Promise<MenuHarness> {
   return {
     prompts,
     notices,
+    shutdown,
     async run(steps) {
       script = [...steps];
       await agents.handler("", ctx);
@@ -186,4 +192,28 @@ test("the manual create wizard writes the chosen tools, model, and prompt", asyn
   assert.match(written, /^thinking: high$/m);
   assert.match(written, /Be brief\.\n?$/);
   assert.ok(menu.notices.includes(`Created ${target}`), menu.notices.join("\n"));
+});
+
+test("a settings dialog answered after the session ends changes nothing", async (t) => {
+  const menu = await menuHarness(t);
+  let ended: Promise<void> | undefined;
+  await menu.run([
+    { title: "Agents", pick: answer("Settings") },
+    { title: "Subagent settings", pick: containing("Max concurrency:") },
+    {
+      title: "Max concurrency (0 = unlimited)",
+      pick: () => {
+        ended = menu.shutdown();
+        return "3";
+      },
+    },
+  ]);
+  await ended;
+  await delay(50);
+  const settings = await readFile(agentSettingsPath(getAgentDir()), "utf-8").catch(() => "{}");
+  assert.doesNotMatch(settings, /maxConcurrent/);
+  assert.equal(
+    menu.notices.some((notice) => notice.includes("Max concurrency set to 3")),
+    false,
+  );
 });

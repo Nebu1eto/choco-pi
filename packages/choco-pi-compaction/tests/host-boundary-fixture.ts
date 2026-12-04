@@ -115,6 +115,8 @@ export interface HostOptions {
   readonly dir?: string;
   readonly manager?: SessionManager;
   readonly modelIdentity?: { readonly api: Api; readonly provider: string; readonly id: string };
+  readonly projectTrusted?: boolean;
+  readonly interactive?: boolean;
 }
 
 export interface Host {
@@ -293,7 +295,10 @@ export async function createHost(options: HostOptions): Promise<Host> {
     keepRecentTokens: 1,
     reserveTokens: 16_384,
   };
-  const settings = SettingsManager.inMemory({ compaction, retry: { enabled: false } });
+  const settings = SettingsManager.inMemory(
+    { compaction, retry: { enabled: false } },
+    { projectTrusted: options.projectTrusted ?? true },
+  );
   const loader = await createLoader(dir, settings, options.extensions);
   const manager = options.manager ?? seededManager(dir, options.persistent === true);
   const { session } = await createAgentSession({
@@ -306,7 +311,11 @@ export async function createHost(options: HostOptions): Promise<Host> {
     settingsManager: settings,
     noTools: "builtin",
   });
-  await session.bindExtensions({});
+  await session.bindExtensions(
+    options.interactive === true
+      ? { uiContext: { ...session.extensionRunner.getUIContext() } }
+      : {},
+  );
   const events: string[] = [];
   session.subscribe((event) => {
     events.push(event.type);

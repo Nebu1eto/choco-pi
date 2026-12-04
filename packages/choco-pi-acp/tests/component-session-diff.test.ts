@@ -6,7 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession } from "../src/acp/session.ts";
-import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from "./helpers-fakes.ts";
+import {
+  FakeAgentSideConnection,
+  FakePiRpcProcess,
+  asAgentConn,
+  waitUntil,
+} from "./helpers-fakes.ts";
 
 type ToolCallStart = Extract<SessionUpdate, { sessionUpdate: "tool_call" }>;
 type ToolCallProgress = Extract<SessionUpdate, { sessionUpdate: "tool_call_update" }>;
@@ -68,6 +73,7 @@ test("PiAcpSession: emits ACP diff content for edit tool from actual before/afte
     toolName: "edit",
     args: { path: "a.txt" },
   });
+  await waitUntil(() => startedToolCall(conn) !== undefined);
   writeFileSync(filePath, "after\n", "utf8");
   proc.emit({
     type: "tool_execution_end",
@@ -76,7 +82,7 @@ test("PiAcpSession: emits ACP diff content for edit tool from actual before/afte
     result: { content: [{ type: "text", text: "ok" }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => completedToolUpdate(conn) !== undefined);
 
   const end = completedToolUpdate(conn);
   assert.ok(end, "expected completed tool_call_update");
@@ -110,7 +116,7 @@ test("PiAcpSession: does not turn requested edit args into finalized ACP diffs a
     args: { path: "a.txt", edits: [{ oldText: "before", newText: "after" }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => startedToolCall(conn) !== undefined);
 
   const start = startedToolCall(conn);
   assert.ok(start, "expected tool_call for edit start");
@@ -124,7 +130,7 @@ test("PiAcpSession: does not turn requested edit args into finalized ACP diffs a
     result: { content: [{ type: "text", text: "ok" }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => completedToolUpdate(conn) !== undefined);
 
   const end = completedToolUpdate(conn);
   assert.ok(end, "expected completed tool_call_update");
@@ -152,6 +158,7 @@ test("PiAcpSession: edit diff uses realized fuzzy-match file contents instead of
     },
   });
 
+  await waitUntil(() => startedToolCall(conn) !== undefined);
   writeFileSync(filePath, "FULLWIDTH: ascii replacement\n", "utf8");
   proc.emit({
     type: "tool_execution_end",
@@ -160,7 +167,7 @@ test("PiAcpSession: edit diff uses realized fuzzy-match file contents instead of
     result: { content: [{ type: "text", text: "Successfully replaced 1 block(s) in fuzzy.txt." }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => completedToolUpdate(conn) !== undefined);
 
   const end = completedToolUpdate(conn);
   assert.ok(end, "expected completed tool_call_update");
@@ -185,7 +192,7 @@ test("PiAcpSession: emits write diff content from actual before/after file conte
     args: { path: "a.txt", content: "after\n" },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => startedToolCall(conn) !== undefined);
 
   const start = startedToolCall(conn);
   assert.ok(start, "expected tool_call for write start");
@@ -199,7 +206,7 @@ test("PiAcpSession: emits write diff content from actual before/after file conte
     result: { content: [{ type: "text", text: "Successfully wrote 6 bytes to a.txt" }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => completedToolUpdate(conn) !== undefined);
 
   const end = completedToolUpdate(conn);
   assert.ok(end, "expected completed tool_call_update");
@@ -229,6 +236,7 @@ test("PiAcpSession: emits write diff content for new files on completion", async
     args: { path: "new.txt", content: "created\n" },
   });
 
+  await waitUntil(() => startedToolCall(conn) !== undefined);
   writeFileSync(filePath, "created\n", "utf8");
   proc.emit({
     type: "tool_execution_end",
@@ -237,7 +245,7 @@ test("PiAcpSession: emits write diff content for new files on completion", async
     result: { content: [{ type: "text", text: "Successfully wrote 8 bytes to new.txt" }] },
   });
 
-  await new Promise((r) => setTimeout(r, 0));
+  await waitUntil(() => completedToolUpdate(conn) !== undefined);
 
   const end = completedToolUpdate(conn);
   assert.ok(end, "expected completed tool_call_update");

@@ -20,6 +20,10 @@ export interface LSPDiagnostic {
   serverId?: string;
 }
 
+export type LSPWireDiagnostic = Omit<LSPDiagnostic, "severity"> & {
+  severity?: LSPDiagnostic["severity"];
+};
+
 export interface LSPPullFailure {
   timestamp: number;
   method: "textDocument/diagnostic" | "workspace/diagnostic";
@@ -59,7 +63,7 @@ export interface LSPSignatureHelp {
 export interface LSPCodeAction {
   title: string;
   kind?: string;
-  diagnostics?: LSPDiagnostic[];
+  diagnostics?: LSPWireDiagnostic[];
   edit?: unknown;
   command?: unknown;
   data?: unknown;

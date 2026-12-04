@@ -98,7 +98,7 @@ test("search command deletes the selected result", async (t) => {
   seedResults();
   const transcript = await harness.runCommand("search", [pick("[f2dddd"), fixed("Delete")]);
   t.assert.snapshot(transcript);
-  assert.equal(storage.getResult("f2dddd"), null);
+  assert.equal(await storage.getResult("f2dddd"), null);
 });
 
 test("search command stops on cancelled or unmatched choices", async (t) => {

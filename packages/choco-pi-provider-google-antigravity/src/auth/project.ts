@@ -1,7 +1,7 @@
 import { arr, bool, compile, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import { postV1Internal, type FetchLike } from "../client/http.ts";
-import { abortRejection } from "../abort.ts";
+import { abortError } from "../abort.ts";
 import {
   AntigravityError,
   RpcErrorSchema,
@@ -178,14 +178,14 @@ function infoFrom(
 }
 
 function delay(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      resolve(abortRejection(signal));
+      reject(abortError(signal));
       return;
     }
     const onAbort = () => {
       clearTimeout(timer);
-      if (signal) resolve(abortRejection(signal));
+      if (signal) reject(abortError(signal));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);

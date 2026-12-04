@@ -30,7 +30,7 @@ interface ResolutionCase {
 function resolve(params: AgentBrowserExecuteParams, managedSessionActive = false) {
   return resolveAgentBrowserInput({
     getBatchPreflightValidationError: (args, stdin) =>
-      args[0] === "batch" && stdin === "[]" ? "empty batch rejected" : undefined,
+      Promise.resolve(args[0] === "batch" && stdin === "[]" ? "empty batch rejected" : undefined),
     managedSessionActive,
     params,
   });
@@ -201,23 +201,23 @@ const resolutionCases: ResolutionCase[] = [
 ];
 
 for (const resolutionCase of resolutionCases) {
-  test("input resolution: " + resolutionCase.name, () => {
+  test("input resolution: " + resolutionCase.name, async () => {
     const view = viewResolution(
-      resolve(resolutionCase.params, resolutionCase.managedSessionActive),
+      await resolve(resolutionCase.params, resolutionCase.managedSessionActive),
     );
     assert.deepEqual(expectedFieldsOf(view, resolutionCase.expected), resolutionCase.expected);
   });
 }
 
-test("inline eval --stdin text moves into tool stdin", () => {
-  const resolved = resolve({ args: ["eval", "--stdin", "document", ".title"] });
+test("inline eval --stdin text moves into tool stdin", async () => {
+  const resolved = await resolve({ args: ["eval", "--stdin", "document", ".title"] });
   assert.equal(resolved.status, "valid");
   assert.deepEqual(resolved.toolArgs, ["eval", "--stdin"]);
   assert.equal(resolved.toolStdin, "document .title");
 });
 
-test("generated batches carry their own stdin and redacted compiled copies", () => {
-  const resolved = resolve({ qa: { check_console: true, url: EXAMPLE_URL } }, true);
+test("generated batches carry their own stdin and redacted compiled copies", async () => {
+  const resolved = await resolve({ qa: { check_console: true, url: EXAMPLE_URL } }, true);
   assert.equal(resolved.kind, "qa");
   assert.ok(resolved.kind === "qa");
   assert.match(resolved.toolStdin ?? "", /\["open","https:\/\/example\.com\/"\]/u);

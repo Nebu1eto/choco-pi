@@ -632,7 +632,7 @@ async function settleLegacySettings(
 ): Promise<void> {
   if (isChildSession(ctx.sessionManager.getSessionId())) return;
   const location = locationOf(ctx);
-  const announceProject = ctx.hasUI && location.projectTrusted;
+  const announceProject = ctx.hasUI;
   const migration = await migrateGlobalBackgroundSettings(location.agentDir);
   if (!current()) return;
   if (migration.kind !== "legacy-invalid") {

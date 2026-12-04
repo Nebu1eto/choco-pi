@@ -173,8 +173,8 @@ async function getContent(params: {
   );
 }
 
-function storeFetch(id: string, timestamp: number, content: string): void {
-  storeFetchedContentResult(id, {
+async function storeFetch(id: string, timestamp: number, content: string): Promise<void> {
+  await storeFetchedContentResult(id, {
     id,
     type: "fetch",
     timestamp,
@@ -187,7 +187,7 @@ async function emitSessionTree(): Promise<void> {
 }
 
 test("get_search_content recovers a fetch result from disk after session_tree drops it", async () => {
-  storeFetch("recoverfromdisk1", Date.now(), "recovered body text");
+  await storeFetch("recoverfromdisk1", Date.now(), "recovered body text");
   const before = await getContent({ response_id: "recoverfromdisk1", url_index: 0 });
   assert.match(resultText(before), /recovered body text/);
 
@@ -211,16 +211,16 @@ test("missing results name the reset reason and disk status", async () => {
     /No stored results for response_id "?nowhereatall1"?: not in memory \(reset by session_tree\); disk: miss\./,
   );
 
-  storeFetch("expiredondisk1", Date.now() - 2 * 60 * 60 * 1000, "stale");
+  await storeFetch("expiredondisk1", Date.now() - 2 * 60 * 60 * 1000, "stale");
   await host.runner.emit({ type: "session_shutdown", reason: "quit" });
   const expired = await getContent({ response_id: "expiredondisk1", url_index: 0 });
   assert.match(resultText(expired), /not in memory \(reset by shutdown\); disk: expired/);
 });
 
 test("a reset during the disk read returns the data without repopulating the map", async () => {
-  storeFetch("resetduringread1", Date.now(), "raced body text");
+  await storeFetch("resetduringread1", Date.now(), "raced body text");
   clearResults("session_tree");
-  assert.equal(getResult("resetduringread1"), null);
+  assert.equal(await getResult("resetduringread1"), null);
 
   const pending = resolveStoredResult("resetduringread1");
   clearResults("shutdown");
@@ -232,7 +232,7 @@ test("a reset during the disk read returns the data without repopulating the map
   assert.equal(lookup.data.urls?.[0]?.content, "raced body text");
   assert.equal(lookup.cached, false);
   assert.match(lookup.message, /disk: hit \(not cached: reset by shutdown during read\)/);
-  assert.equal(getResult("resetduringread1"), null);
+  assert.equal(await getResult("resetduringread1"), null);
   assert.deepEqual(getAllResults(), []);
 
   const settled = await resolveStoredResult("resetduringread1");
@@ -240,7 +240,7 @@ test("a reset during the disk read returns the data without repopulating the map
     assert.fail(`expected a cached disk hit, got ${JSON.stringify(settled)}`);
   }
   assert.equal(settled.cached, true);
-  assert.ok(getResult("resetduringread1"));
+  assert.ok(await getResult("resetduringread1"));
 });
 
 test("multi-URL fetch footer prints exact per-URL continuation calls", () => {

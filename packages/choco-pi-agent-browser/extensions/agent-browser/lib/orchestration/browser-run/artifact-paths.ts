@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstat, readlink, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { foldAgentBrowserFilesystemIdentity } from "../../argv-grammar.ts";
@@ -85,32 +85,32 @@ function foldArtifactPath(path: string, platform: NodeJS.Platform): string {
 
 const MAX_ARTIFACT_SYMLINK_HOPS = 32;
 
-function readInodeIdentity(canonicalPath: string): string | undefined {
+async function readInodeIdentity(canonicalPath: string): Promise<string | undefined> {
   try {
-    const stats = statSync(canonicalPath, { bigint: true });
+    const stats = await stat(canonicalPath, { bigint: true });
     return stats.ino > 0n ? `inode:${stats.dev}:${stats.ino}` : undefined;
   } catch {
     return undefined;
   }
 }
 
-function identifyExistingArtifactPath(
+async function identifyExistingArtifactPath(
   cursor: string,
   suffix: string[],
   platform: NodeJS.Platform,
-): string | undefined {
+): Promise<string | undefined> {
   try {
-    const canonicalPath = join(realpathSync.native(cursor), ...suffix);
-    return readInodeIdentity(canonicalPath) ?? foldArtifactPath(canonicalPath, platform);
+    const canonicalPath = join(await realpath(cursor), ...suffix);
+    return (await readInodeIdentity(canonicalPath)) ?? foldArtifactPath(canonicalPath, platform);
   } catch {
     return undefined;
   }
 }
 
-function readSymlinkTarget(path: string): string | undefined {
+async function readSymlinkTarget(path: string): Promise<string | undefined> {
   try {
-    return lstatSync(path).isSymbolicLink()
-      ? resolve(dirname(path), readlinkSync(path))
+    return (await lstat(path)).isSymbolicLink()
+      ? resolve(dirname(path), await readlink(path))
       : undefined;
   } catch {
     return undefined;
@@ -125,17 +125,17 @@ function recordSymlinkHop(symlinkPath: string, absolutePath: string, seenSymlink
   seenSymlinks.add(symlinkPath);
 }
 
-function canonicalizeArtifactPath(
+async function canonicalizeArtifactPath(
   absolutePath: string,
   platform: NodeJS.Platform,
   seenSymlinks: Set<string>,
-): string {
+): Promise<string> {
   let cursor = absolutePath;
   const suffix: string[] = [];
   while (true) {
-    const identity = identifyExistingArtifactPath(cursor, suffix, platform);
+    const identity = await identifyExistingArtifactPath(cursor, suffix, platform);
     if (identity !== undefined) return identity;
-    const symlinkTarget = readSymlinkTarget(cursor);
+    const symlinkTarget = await readSymlinkTarget(cursor);
     if (symlinkTarget) {
       recordSymlinkHop(cursor, absolutePath, seenSymlinks);
       return canonicalizeArtifactPath(join(symlinkTarget, ...suffix), platform, seenSymlinks);
@@ -151,7 +151,7 @@ export function canonicalizeExplicitArtifactDestination(
   cwd: string,
   destination: string,
   platform: NodeJS.Platform = process.platform,
-): string {
+): Promise<string> {
   return canonicalizeArtifactPath(resolve(cwd, destination), platform, new Set());
 }
 

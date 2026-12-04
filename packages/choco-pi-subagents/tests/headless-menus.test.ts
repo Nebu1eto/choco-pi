@@ -65,6 +65,7 @@ test("settings dialogs apply picked values and validated numbers until cancelled
       state.set(id, value);
     },
     { ids: new Set(["limit"]), label: () => "Limit (1-10)" },
+    () => true,
   );
   assert.deepEqual(applied, ["mode=off", "limit=7"]);
   assert.deepEqual(notices, ["Limit needs a whole number."]);
